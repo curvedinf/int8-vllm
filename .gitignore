@@ -277,3 +277,6 @@ build.stale*
 
 # Benchmark outputs (bench_prod_flint --out runs/...)
 /runs/
+
+# ROCProf
+.rocprofv3/

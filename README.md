@@ -44,15 +44,16 @@ MI100_CARDS=4 MI100_XGMI=on MI100_RECIPE=qwen38 \
   docker compose -f docker/mi100/compose.yaml up --build -d
 ```
 
-Choose `qwen38`, `flint`, `bolt` or `hy4`. The launcher selects the target, draft and recipe defaults. See [Docker and native installation](docs/recipes/mi100-install.md) for supported layouts, API access and overrides. For GPU visibility, topology or startup errors, see [common issues](docs/recipes/mi100-install.md#common-issues).
+Choose `qwen38`, `flint`, `bolt`, `hy4` or `inkling2mini`. The launcher downloads the target and draft and selects the recipe defaults. See [Docker and native installation](docs/recipes/mi100-install.md) for supported layouts, API access and overrides. For GPU visibility, topology or startup errors, see [common issues](docs/recipes/mi100-install.md#common-issues).
 
-For Inkling 2 Mini, install the linked target and DSpark checkpoints, then run the native launcher from this checkout.
+For a native start from this checkout, use the same launcher after [building the environment](docs/recipes/mi100-install.md#native). This example selects Inkling 2 Mini on four XGMI-connected cards.
 
 ```bash
-scripts/serve_recipe_inkling2mini.sh start
+export MI100_RECIPE=inkling2mini MI100_CARDS=4 MI100_XGMI=on
+scripts/mi100-serve.sh start
 ```
 
-The API model name is `inkling-2-mini`. On four MI100s with XGMI, the recipe allows 1,048,576 tokens per stream. Up to 12 active streams share a GPU KV cache measured at 3,793,923 tokens.
+The API model name is `inkling-2-mini`. On four MI100s with XGMI, the recipe allows 1,048,576 tokens per stream. Up to 12 active streams share a GPU KV cache measured at 3,793,923 tokens. From the same shell, run `scripts/mi100-serve.sh status` to see the service state or `scripts/mi100-serve.sh stop` to shut it down.
 
 For a native installation managed by systemd, see [service installation and selection](docs/recipes/services.md).
 

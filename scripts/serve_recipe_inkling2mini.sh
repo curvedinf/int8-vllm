@@ -76,6 +76,11 @@ serve() {
     --ram-reserve-gib "${INKLING_HOST_RAM_RESERVE_GIB:-8}" \
     --runtime-gib "${INKLING_HOST_RUNTIME_GIB:-$runtime_gib}" \
     --host-kv-gib "${INKLING_HOST_KV_GIB:-auto}")"
+  # TP2 over PCIe replaces custom all-reduce with RCCL; on the native ROCm 10.2
+  # stack the KV allocation at 0.92 then overran free memory by about 0.13 GiB
+  # (#5). 0.91 is verified on that host and costs under 2% of TP2 KV tokens.
+  local gpu_memory_utilization="${GPU_MEMORY_UTILIZATION:-0.92}"
+  if [[ "${TPS:-4}" == 2 ]]; then gpu_memory_utilization="${GPU_MEMORY_UTILIZATION:-0.91}"; fi
   local -a args=(
     -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name"
     "${cpu_bind_args[@]}"
@@ -83,7 +88,7 @@ serve() {
     --dtype float16 --load-format "${LOAD_FORMAT:-ais}" --kv-cache-dtype int8_block_g128
     --max-model-len "${MAXLEN:-1048576}" --max-num-seqs "${C:-12}"
     --block-size "${BLOCK_SIZE:-16}" --max-num-batched-tokens "${MNBT:-4096}"
-    --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.92}"
+    --gpu-memory-utilization "$gpu_memory_utilization"
     --tokenizer-mode inkling --reasoning-parser inkling
     --enable-auto-tool-choice --tool-call-parser inkling
     --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20}'
@@ -159,10 +164,17 @@ config.update(json.loads(sys.argv[1] or "{}"))
 print(json.dumps(config))
 ' "${ADDITIONAL_CONFIG:-}")"
   args+=(--additional-config "$additional")
-  # The uneven expert split is a four-rank layout (one count per EP rank);
-  # other tensor-parallel sizes keep the model's even split.
-  if [[ "${TPS:-4}" == 4 ]]; then
-    args+=(--expert-rank-counts 36 36 20 36)
+  # Experts split evenly across ranks by default. EXPERT_RANK_COUNTS gives one
+  # count per rank in rank order, summing to the model's expert count, to move
+  # expert work off a slow card; see docs/recipes/mi100-install.md#slow-gpus-uneven-expert-ownership.
+  if [[ -n "${EXPERT_RANK_COUNTS:-}" ]]; then
+    local -a expert_counts
+    read -r -a expert_counts <<<"$EXPERT_RANK_COUNTS"
+    if (( ${#expert_counts[@]} != ${TPS:-4} )); then
+      echo "EXPERT_RANK_COUNTS needs one count per tensor-parallel rank (${TPS:-4}); got '$EXPERT_RANK_COUNTS'" >&2
+      return 1
+    fi
+    args+=(--expert-rank-counts "${expert_counts[@]}")
   fi
   [[ -z "${PROFILER_CONFIG:-}" ]] || args+=(--profiler-config "$PROFILER_CONFIG")
   if (( host_kv_gib > 0 )); then

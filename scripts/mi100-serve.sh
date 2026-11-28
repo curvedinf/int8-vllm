@@ -134,15 +134,17 @@ case "$recipe" in
     if [[ -r "${MODELS_DIR:-$HOME/models}/$mixed/model.safetensors.index.json" ]]; then
       target=$mixed
     fi
-    # The PTQR-retrained export is the recipe default; it pairs with the
-    # retrained DSpark draft the launcher selects by default.
+    # The PTQR-retrained export is the recipe default and pairs with the
+    # retrained DSpark draft resolved below.
     retrained=Inkling-2-Mini-PTQR-W4A8-Vision-PTQR-INT8-r2
     if [[ -r "${MODELS_DIR:-$HOME/models}/$retrained/model.safetensors.index.json" ]]; then
       target=$retrained
     fi
     target_repo=voodooquant/Inkling-2-Mini-INT4-PTQR
     target_rev=main
-    draft="" ;;
+    draft=Inkling-2-Mini-DSpark-PTQR-W8A8-G128-r2
+    draft_repo=voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR
+    draft_rev=main ;;
   *) echo "MI100_RECIPE must be qwen38, flint, bolt, hy4 or inkling2mini." >&2; exit 2 ;;
 esac
 if [[ "$recipe" == hy4 || "$recipe" == inkling2mini ]]; then

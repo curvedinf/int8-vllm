@@ -47,6 +47,7 @@ Set Compose variables in your shell before running `up`. Use a container env fil
 | Container env file | `VLLM_API_KEY` | Use your own API key. Keep the env file private. |
 | Container env file | `C`, `MAXLEN` (Qwen, Flint, HY4, Inkling 2 Mini), `MAX_MODEL_LEN` (Bolt) | Set concurrency and the per-request context limit. |
 | Container env file | `INKLING_IMAGE_MAX_SIDE` (Inkling 2 Mini) | Longest image side in pixels; larger images are scaled down. Defaults to 2048. Set 0 to keep original sizes, which refuses images above the encoder budget. |
+| Container env file | `EXPERT_RANK_COUNTS` (Inkling 2 Mini) | Optional. One expert count per rank in rank order, summing to the model's expert count, to shift expert work off a slow card. Defaults to an even split. See [slow GPUs](#slow-gpus-uneven-expert-ownership). |
 
 With automatic downloads the checkpoints live in the cache volume. Mounting `MODELS_DIR` supplies an alternative source for existing files. For HY4, put the actual n-gram files on SSD. [HY4 storage options](hy4-flash.md#n-gram-storage)
 
@@ -72,6 +73,28 @@ onto the next free cores once the workers are bound (eight for the API server,
 twelve for the engine core), so tokenization and scheduling never share a
 rank's cores. Set
 `MI100_PARENT_CPUS=none` to leave them to the normal CPU scheduling.
+
+### Slow GPUs: uneven expert ownership
+
+When one card is slower than the others, for example a power-throttled MI100, the other ranks wait for it at every all-reduce. Giving the slow rank fewer experts shortens that wait. The recipes split experts evenly by default: Inkling 2 Mini's 128 experts become 32 per rank at TP4. `EXPERT_RANK_COUNTS` overrides that with one count per rank in rank order. This example starts Inkling 2 Mini with rank 2 owning 20 experts and the other ranks 36 each:
+
+```bash
+export MI100_RECIPE=inkling2mini MI100_CARDS=4 MI100_XGMI=on
+EXPERT_RANK_COUNTS="36 36 20 36" scripts/mi100-serve.sh start
+```
+
+The counts must be positive and sum to the model's expert count. The launcher checks that there is one count per rank and vLLM validates the rest. Each rank still owns one contiguous range of experts, so kernel shapes and weight loading are unchanged; only the grouping of the expert sum before the all-reduce moves, which changes outputs at the rounding level. For systemd, set the variable in a drop-in for the installed unit.
+
+Which recipes can use it depends on how the model places experts:
+
+| Recipe | Experts | `EXPERT_RANK_COUNTS` |
+| --- | --- | --- |
+| Inkling 2 Mini | 128 | Honored. Its expert layer gives each TP rank a contiguous range. |
+| Flint | 256 | Only with `--enable-expert-parallel`. In the published TP layout the expert group has one rank and vLLM rejects the counts at startup. |
+| Nemotron Bolt, HY4-Flash | 512 | Not verified on these recipes. |
+| Qwen3.8-27B | none (dense) | Not applicable. |
+
+Measure on the target hardware before keeping a split. On the reference host, where rank 2 was throttled to 105 W, `36 36 20 36` raised prefill throughput from 3209 to 3451 tokens/s with decode unchanged, and `40 40 8 40` added nothing further ([ledger](surface_experiments_ledger.jsonl), `INKLING2MINI_C12_UNEVEN_EXPERTS_REMEASURED_20261124`). The gain is bounded by the slow rank's remaining share, and a routing distribution that favors the experts left on that rank can erase it.
 
 ## Native
 
@@ -103,7 +126,7 @@ docker/mi100/install-deps.sh --rocm10.2
 scripts/build_residual_g128.sh
 ```
 
-Use the native start command on your [Qwen](README.md#native-serving), [Flint](flint.md#native-serving), [Bolt](nemotron_bolt.md#native-serving) or [HY4](hy4-flash.md#native-serving) page. HY4 includes one additional package, FlyDSL. Set launcher overrides in your shell. For local checkpoints, `MODEL_DIR` and `DRAFT_MODEL_DIR` take host paths. To start a native recipe at boot, see the [systemd instructions](services.md).
+Use the native start command on your [Qwen](README.md#native-serving), [Flint](flint.md#native-serving), [Bolt](nemotron_bolt.md#native-serving), [HY4](hy4-flash.md#native-serving) or [Inkling 2 Mini](../../README.md#getting-started) page. HY4 includes one additional package, FlyDSL. Set launcher overrides in your shell. For local checkpoints, `MODEL_DIR` and `DRAFT_MODEL_DIR` take host paths. To start a native recipe at boot, see the [systemd instructions](services.md).
 
 ## API access
 
