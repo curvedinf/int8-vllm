@@ -28,7 +28,11 @@ KV_FAKE_QUANT = None  # (enabled, group, tau_fn) — set by the PTQR trainer
 
 CFG = dict(hidden=5120, inter=17408, heads=32, kv_heads=8, hd=128,
            layers=5, window=2048, eps=1e-6, vocab=248320,
-           taps=2, group=16, ns=13, mask_token=248070, rope=1e7)  # checkpoint rope_theta 10000000 (was 1e6 — replay-bisect catch)
+           # checkpoint rope_theta 10000000 (was 1e6 — replay-bisect catch)
+           taps=2, group=16, ns=13, mask_token=248070, rope=1e7,
+           # checkpoint is_causal=false: non-causal within the draft block
+           # (serving semantics)
+           block_causal=False)
 
 
 class RMSNorm(nn.Module):
@@ -142,10 +146,17 @@ class DraftAttention(nn.Module):
         else:
             k, v = kq, vq
         allowed = (k_idx[None, :] <= q_idx[:, None])
+        if not CFG.get("block_causal", True):
+            # Block-diffusion drafts with is_causal=false (serving:
+            # dflash_has_any_non_causal) let every block row attend to all
+            # block rows; the context stays fully visible.
+            allowed |= (k_idx[None, :] >= C)
         if window:
             allowed &= (q_idx[:, None] - k_idx[None, :]) < window
+        # A boolean mask excludes disallowed keys; a 0/1 float mask would be
+        # ADDED to the scores and leave future block positions unmasked.
         attn = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=allowed[None, None, :, :].to(q.dtype),
+            q, k, v, attn_mask=allowed[None, None, :, :],
             scale=1.0 / math.sqrt(self.hd), enable_gqa=True)
         out = attn.permute(2, 0, 1, 3).reshape(T, q_tok.shape[1], -1)
         return self.o_proj(out)
@@ -223,7 +234,12 @@ class DraftModel(nn.Module):
         # aux-state encoder: concat of the 5 exit hiddens (5*5120) -> 5120
         # ("encoder.fc" in origin naming); the VOCAB head is the TARGET's
         # lm_head (shared), passed in as lm_head_weight [vocab, hidden].
-        self.fc = nn.Linear(5 * CFG["hidden"], CFG["hidden"], bias=False)
+        self.fc = nn.Linear(CFG.get("exits", 5) * CFG["hidden"], CFG["hidden"],
+                            bias=False)
+        # Targets that normalize their input embeddings (Inkling2 embed_norm)
+        # install an RMSNorm here; serving embeds query tokens through the
+        # normed lookup.
+        self.embed_norm = None
         # DFlash2 head (dflash2.py 311-375): candidates from lm_head top-k,
         # edges scored via codebooks + rank projection
         self.selector_rank = 256
@@ -251,6 +267,8 @@ class DraftModel(nn.Module):
         # mask rows use mask_embedding
         h = torch.where((tokens == CFG["mask_token"])[:, None],
                         self.mask_embedding.to(h.dtype), h)
+        if self.embed_norm is not None:
+            h = self.embed_norm(h)
         h = h[:, None, :]  # [T, 1, H]
         res = None
         exit_hiddens = []
@@ -279,7 +297,14 @@ class DraftModel(nn.Module):
                           dtype=torch.long, device=h.device)
         chain = []
         chain_scores = []
-        for lh in exit_hiddens:                       # lh: [T, H]
+        # head_exit: score only that exit through the (vocabulary-wide) head;
+        # the other exits still flow through the residual stream.
+        scored = (
+            [CFG["head_exit"]] if CFG.get("head_exit") is not None
+            else range(len(exit_hiddens))
+        )
+        for li in scored:
+            lh = exit_hiddens[li]                     # lh: [T, H]
             lg = F.linear(lh.to(self.lm_head_weight.dtype), self.lm_head_weight)  # [T, V]
             topv, topi = lg.topk(self.selector_top_k, dim=-1)
             hr = self.hidden_projection(lh.to(self.hidden_projection.weight.dtype) if hasattr(self.hidden_projection, 'weight') else lh)

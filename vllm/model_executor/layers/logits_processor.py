@@ -153,7 +153,10 @@ class LogitsProcessor(PluggableLayer):
         ):
             raise ValueError(
                 "A head_dtype different from the model dtype is only "
-                "supported for an unquantized lm_head."
+                "supported for an unquantized lm_head "
+                f"(head_dtype={self.head_dtype}, hidden_states.dtype="
+                f"{hidden_states.dtype}, lm_head quant_method="
+                f"{type(lm_head.quant_method).__name__})."
             )
         if (
             self.head_dtype == torch.float32

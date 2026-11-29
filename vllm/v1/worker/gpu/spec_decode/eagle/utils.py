@@ -75,6 +75,12 @@ def maybe_share_target_embed(
         if draft_embed is not None:
             del draft_inner.embed_tokens
         draft_inner.embed_tokens = target_embed
+        # A target that normalizes its input embeddings (Inkling2's embed_norm)
+        # exposes the normed lookup; the reference drafter embeds its query
+        # tokens through that, not through the raw table.
+        normed_embed = getattr(target_inner, "embed_input_ids", None)
+        if normed_embed is not None:
+            draft_inner.target_embed_input_ids = normed_embed
 
 
 def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:

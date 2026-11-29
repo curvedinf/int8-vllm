@@ -141,10 +141,17 @@ class Qwen2MLP(nn.Module):
             x, _ = self.down_proj(mid)
             return x
         gate_up, _ = self.gate_up_proj(x)
+        from vllm.model_executor.layers.quantization.gptq_moe_a8w8 import (
+            SILU_MUL_QUANT_GROUP,
+        )
         if (
             os.environ.get("VLLM_GFX908_SILU_QUANT", "1") == "1"
             and gate_up.dtype == torch.bfloat16
             and gate_up.is_cuda
+            # The fused kernel writes whole 128-channel groups only; a draft
+            # whose per-rank intermediate is not a multiple (6912/4 = 1728)
+            # would feed uninitialized tail channels to down_proj.
+            and (gate_up.shape[-1] // 2) % SILU_MUL_QUANT_GROUP == 0
         ):
             from vllm.model_executor.layers.quantization.gptq_moe_a8w8 import (
                 silu_mul_quant_rn,

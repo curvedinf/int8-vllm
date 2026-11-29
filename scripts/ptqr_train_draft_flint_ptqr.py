@@ -49,7 +49,8 @@ CFG.update(hidden=_tcfg["hidden_size"], inter=_tcfg["intermediate_size"],
            vocab=_tcfg["vocab_size"], taps=_dfl["conv_kernel_size"],
            group=_dfl["conv_group_size"], ns=13,
            mask_token=_dfl["mask_token_id"],
-           rope=_tcfg["rope_parameters"]["rope_theta"])
+           rope=_tcfg["rope_parameters"]["rope_theta"],
+           block_causal=bool(_tcfg.get("is_causal", True)))
 D.DRAFT_DIR = FLINT_DRAFT
 
 

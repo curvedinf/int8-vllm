@@ -38,3 +38,11 @@ or any other disclosure.
 On 2026-11-26, the user approved the configured Git name and email for
 attribution on the Inkling service recovery commit and publication to main
 with the two preceding Inkling fixes. This permission covers Git metadata.
+
+On 2026-11-29, the user directed that the Inkling 2 Mini recipe revert to
+the DSpark drafter (DFlash2 left opt-in) and that the pending DFlash2
+integration work be committed and pushed to main. This approves the
+configured Git name and email as author and committer attribution for those
+commits only. The new trainer's account-specific model paths were replaced
+with home-relative paths before the commit, a removal decision that follows
+the 2026-10-16 precedent and grants no disclosure permission.

@@ -547,6 +547,9 @@ class CandidateSelector(nn.Module):
     ) -> None:
         super().__init__()
         self.top_k = top_k
+        # Set by the draft model when the trained selector softcaps its
+        # corrected edge scores; None leaves the scores untouched.
+        self.post_softcap: float | None = None
         self.predecessor_codebook = nn.Parameter(
             torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
         )
@@ -620,7 +623,7 @@ class CandidateSelector(nn.Module):
             if getattr(self, "_sc_q", None) is not None
             else self.successor_codebook
         )
-        return _score_edges(
+        scores = _score_edges(
             pred,
             succ,
             candidate_ids,
@@ -629,6 +632,8 @@ class CandidateSelector(nn.Module):
             anchor_token_ids,
             self.top_k,
         )
+        cap = self.post_softcap
+        return cap * torch.tanh(scores / cap) if cap else scores
 
 
 class DFlash2Qwen3Model(DFlashQwen3Model):
@@ -672,15 +677,36 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         draft_config = self.config.dflash_config
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
+        # A trained selector softcaps either the unary logits before they
+        # correct the edge scores, or the corrected scores themselves.
+        softcap_mode = draft_config.get("selector_softcap_mode", "before_correction")
+        if softcap_mode not in ("before_correction", "after_correction"):
+            raise ValueError(
+                "selector_softcap_mode must be before_correction or "
+                f"after_correction; got {softcap_mode!r}"
+            )
+        self.model.candidate_selector.post_softcap = (
+            softcap if softcap > 0 and softcap_mode == "after_correction" else None
+        )
         self.candidate_logits_processor = LogitsProcessor(
             vllm_config.model_config.get_vocab_size(),
             scale=float(draft_config.get("output_multiplier", 1.0)),
-            soft_cap=softcap if softcap > 0 else None,
+            soft_cap=(
+                softcap if softcap > 0 and softcap_mode == "before_correction" else None
+            ),
         )
 
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # The candidate head is the target's lm_head, and the processor takes
+        # its head dtype from the target config (the draft VllmConfig keeps the
+        # target's model_config). A bf16 draft on an fp16 target must hand the
+        # shared quantized head activations in that dtype, as the GPTQ drafts
+        # already do through their quantized layers.
+        head_dtype = self.candidate_logits_processor.head_dtype
+        if head_dtype is not None and hidden_states.dtype != head_dtype:
+            hidden_states = hidden_states.to(head_dtype)
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )

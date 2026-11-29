@@ -47,9 +47,22 @@ Set Compose variables in your shell before running `up`. Use a container env fil
 | Container env file | `VLLM_API_KEY` | Use your own API key. Keep the env file private. |
 | Container env file | `C`, `MAXLEN` (Qwen, Flint, HY4, Inkling 2 Mini), `MAX_MODEL_LEN` (Bolt) | Set concurrency and the per-request context limit. |
 | Container env file | `INKLING_IMAGE_MAX_SIDE` (Inkling 2 Mini) | Longest image side in pixels; larger images are scaled down. Defaults to 2048. Set 0 to keep original sizes, which refuses images above the encoder budget. |
+| Container env file | `SPEC_METHOD` (Inkling 2 Mini) | `dspark` (default) serves the published [DSpark draft](https://huggingface.co/voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR); `dflash` serves the optional DFlash2 drafter below. |
 | Container env file | `EXPERT_RANK_COUNTS` (Inkling 2 Mini) | Optional. One expert count per rank in rank order, summing to the model's expert count, to shift expert work off a slow card. Defaults to an even split. See [slow GPUs](#slow-gpus-uneven-expert-ownership). |
 
 With automatic downloads the checkpoints live in the cache volume. Mounting `MODELS_DIR` supplies an alternative source for existing files. For HY4, put the actual n-gram files on SSD. [HY4 storage options](hy4-flash.md#n-gram-storage)
+
+### Inkling 2 Mini drafter
+
+The recipe's default drafter is the published DSpark draft. `SPEC_METHOD=dflash` serves a PTQR int8 DFlash2 checkpoint built from the stock bf16 [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) instead. That checkpoint is not published to the Hub, so build it once on the host into `$MODELS_DIR/Inkling-2-Mini-DFlash2-PTQR-W8A8-GS128-r1`; the launcher refuses to start in `dflash` mode without it. The three stages run on four cards and take about 35 minutes in total:
+
+```bash
+scripts/calibrate_inkling2mini_dflash2.py <target> <stock draft> <corpus.jsonl> <cache dir> --expert-rank-counts 36 36 20 36
+PYTHONPATH=scripts:. .venv/bin/python scripts/ptqr_train_draft_inkling_ptqr.py --cache <cache dir>
+.venv/bin/python scripts/ptqr_export_inkling_draft.py
+```
+
+The export quantizes the 35 attention and MLP projections to int8 in groups of 128 and keeps the `fc`, conv and selector surfaces in bf16. The trainer zero-pads the MLP intermediate from 6912 to 7168 so that every rank's `down_proj` slice at TP4 (1792) is whole groups; the exported config carries the padded width. `DRAFT_MODEL_DIR` serves another checkpoint, such as the stock bf16 directory.
 
 ### Pin workers to CPU cores
 

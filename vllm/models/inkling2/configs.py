@@ -169,6 +169,25 @@ class Inkling2ModelConfig(PreTrainedConfig):
         extra_passes = self.num_loop_passes - 1
         return self.num_hidden_layers + extra_passes * len(self.loop_core_layers)
 
+    def resolve_dflash_capture_layers(self, layer_ids: list[int]) -> list[int]:
+        """A DFlash draft's ``target_layer_ids`` are layer visits here, used
+        as-is: each named visit's input is captured and the last id must be
+        :attr:`num_layer_visits`, the final-norm output (the DSpark convention
+        in :class:`Inkling2DSparkConfig`)."""
+        ids = list(layer_ids) if layer_ids is not None else []
+        if (
+            not ids
+            or ids != sorted(set(ids))
+            or ids[0] < 0
+            or ids[-1] != self.num_layer_visits
+        ):
+            raise ValueError(
+                "Inkling2 DFlash target_layer_ids must be sorted, unique layer "
+                "visits ending at the final-norm visit "
+                f"({self.num_layer_visits}); got {ids}."
+            )
+        return ids
+
     def layer_visit_ids(self, layer_id: int) -> list[int]:
         """The indices of a decoder layer's visits in execution order (the
         prelude, every pass of the core, then the coda): one per pass for a

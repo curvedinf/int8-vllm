@@ -135,16 +135,35 @@ case "$recipe" in
       target=$mixed
     fi
     # The PTQR-retrained export is the recipe default and pairs with the
-    # retrained DSpark draft resolved below.
+    # retrained DSpark draft resolved below (DFlash2 with SPEC_METHOD=dflash).
     retrained=Inkling-2-Mini-PTQR-W4A8-Vision-PTQR-INT8-r2
     if [[ -r "${MODELS_DIR:-$HOME/models}/$retrained/model.safetensors.index.json" ]]; then
       target=$retrained
     fi
     target_repo=voodooquant/Inkling-2-Mini-INT4-PTQR
     target_rev=main
-    draft=Inkling-2-Mini-DSpark-PTQR-W8A8-G128-r2
-    draft_repo=voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR
-    draft_rev=main ;;
+    if [[ "${SPEC_METHOD:-dspark}" == dflash ]]; then
+      # PTQR int8 GS128 export of the stock incoai/Inkling-2-Mini-DFlash2
+      # drafter (GS128; the MLP intermediate is zero-padded 6912 -> 7168 so
+      # every TP4 row-parallel slice is whole groups; not yet published to
+      # the Hub: built by
+      # scripts/calibrate_inkling2mini_dflash2.py ->
+      # scripts/ptqr_train_draft_inkling_ptqr.py ->
+      # scripts/ptqr_export_inkling_draft.py). The stock bf16 checkpoint
+      # serves via DRAFT_MODEL_DIR.
+      draft=Inkling-2-Mini-DFlash2-PTQR-W8A8-GS128-r1
+      if [[ "${1:-serve}" != stop && "${1:-serve}" != status && -z "${DRAFT_MODEL_DIR:-}" \
+        && ! -r "${MODELS_DIR:-$HOME/models}/$draft/model.safetensors" ]]; then
+        echo "Missing PTQR DFlash2 draft at ${MODELS_DIR:-$HOME/models}/$draft; build it with the ptqr_*_inkling_* scripts or set DRAFT_MODEL_DIR" >&2
+        exit 1
+      fi
+      draft_repo=incoai/Inkling-2-Mini-DFlash2
+      draft_rev=4f9088ea66c21f2b99ed657d1941c306b03e84d2
+    else
+      draft=Inkling-2-Mini-DSpark-PTQR-W8A8-G128-r2
+      draft_repo=voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR
+      draft_rev=main
+    fi ;;
   *) echo "MI100_RECIPE must be qwen38, flint, bolt, hy4 or inkling2mini." >&2; exit 2 ;;
 esac
 if [[ "$recipe" == hy4 || "$recipe" == inkling2mini ]]; then

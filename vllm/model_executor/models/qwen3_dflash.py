@@ -610,7 +610,14 @@ class DFlashQwen3Model(nn.Module):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        embeds = self.embed_tokens(input_ids)
+        # See maybe_share_target_embed: a target with normalized input
+        # embeddings lends the drafter its normed lookup.
+        normed_embed = getattr(self, "target_embed_input_ids", None)
+        embeds = (
+            normed_embed(input_ids)
+            if normed_embed is not None
+            else self.embed_tokens(input_ids)
+        )
         if self.has_separate_mask_embedding and self.mask_token_id is not None:
             # Replace masked slots with the dedicated mask embedding.
             is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)

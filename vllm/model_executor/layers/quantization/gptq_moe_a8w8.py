@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.auto_gptq import (
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 
 _G = 128
+SILU_MUL_QUANT_GROUP = _G  # fused silu*mul quant groups the intermediate in this size
 _PACK = 4  # 8-bit GPTQ packs 4 values per int32
 _MOE_ACTIVE_STATS = {"sum": 0, "calls": 0}
 _MOE_CFG_LOGGED = False
@@ -475,6 +476,13 @@ def silu_mul_quant_rn(gate: torch.Tensor, up: torch.Tensor,
                       group: int = _G, out: torch.Tensor | None = None):
     """int8-quantize silu(gate) * up in one pass."""
     m, i = gate.shape
+    if i % group:
+        # The grid covers whole groups only; a partial tail would stay
+        # uninitialized in ``out`` and reach the down projection as garbage.
+        raise ValueError(
+            f"silu_mul_quant_rn needs an intermediate size divisible by "
+            f"{group}; got {i}"
+        )
     if gate.stride(0) != up.stride(0) or gate.stride(1) != 1 or up.stride(1) != 1:
         gate, up = gate.contiguous(), up.contiguous()
     q = torch.empty((m, i), dtype=torch.int8, device=gate.device)

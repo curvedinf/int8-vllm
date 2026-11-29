@@ -61,12 +61,23 @@ serve() {
       export MI100_PARENT_CPUS=none
     fi
   fi
+  # DSpark is the recipe default. SPEC_METHOD=dflash serves the PTQR int8
+  # GS128 export of the stock incoai/Inkling-2-Mini-DFlash2 drafter instead
+  # (scripts/ptqr_*_inkling_*); DRAFT_MODEL_DIR overrides either checkpoint
+  # (the stock bf16 DFlash2 dir works as is).
+  local spec_method="${SPEC_METHOD:-dspark}"
+  case "$spec_method" in
+    dspark) local draft_file=mtp.safetensors ;;
+    dflash) local draft_file=model.safetensors ;;
+    *) echo "SPEC_METHOD must be dspark or dflash; got '$spec_method'" >&2; return 2 ;;
+  esac
   local draft="${DRAFT_MODEL_DIR:-$models/Inkling-2-Mini-DSpark-PTQR-W8A8-G128-r2}"
-  if [[ -z "${DRAFT_MODEL_DIR:-}" && ! -r "$draft/mtp.safetensors" ]]; then
+  if [[ "$spec_method" == dflash ]]; then draft="${DRAFT_MODEL_DIR:-$models/Inkling-2-Mini-DFlash2-PTQR-W8A8-GS128-r1}"; fi
+  if [[ "$spec_method" == dspark && -z "${DRAFT_MODEL_DIR:-}" && ! -r "$draft/mtp.safetensors" ]]; then
     draft="$models/Inkling-2-Mini-source"
   fi
   local use_draft=0
-  if [[ -n "${DRAFT_MODEL_DIR:-}" || -r "$draft/mtp.safetensors" ]]; then use_draft=1; fi
+  if [[ -n "${DRAFT_MODEL_DIR:-}" || -r "$draft/$draft_file" ]]; then use_draft=1; fi
   local runtime_gib=14
   if [[ "${MI100_XGMI:-on}" == off ]]; then runtime_gib=18; fi
   # The native draft and its verification graphs increase the TP4 host footprint.
@@ -105,16 +116,33 @@ serve() {
   fi
   local capture_sizes='[1,2,4,8,12]'
   if [[ "${SPEC:-$use_draft}" == 1 ]]; then
-    if [[ ! -r "$draft/mtp.safetensors" || ! -r "$draft/config.json" ]]; then
-      echo "Missing Inkling-2-Mini DSpark checkpoint at $draft" >&2
+    if [[ ! -r "$draft/$draft_file" || ! -r "$draft/config.json" ]]; then
+      echo "Missing Inkling-2-Mini $spec_method checkpoint at $draft" >&2
       return 1
+    fi
+    # Both drafts use the fork's int8 KV: DSpark was PTQR-trained against it,
+    # and the fork's fp16 draft-KV path is broken (acceptance ~1.0); bf16 KV
+    # is rejected by the draft config. DRAFT_KV_DTYPE overrides.
+    local draft_kv="${DRAFT_KV_DTYPE:-int8_block_g128}"
+    if [[ "$spec_method" == dflash ]]; then
+      # The DFlash2 fc / conv kernel projections / selector surfaces and
+      # codebooks stay bf16: with the PTQR export the fork's load-time W8A8
+      # and conv-plane int8 paths cost about 0.4 tokens/round (3.11 -> 2.70 on
+      # the acceptance probe) and ~20 ms/step; only the 35 GPTQ linears run
+      # int8. The stock bf16 checkpoint is served the same way.
+      export VLLM_GFX908_DF2_CODEBOOK_I8="${VLLM_GFX908_DF2_CODEBOOK_I8:-0}"
+      export VLLM_GFX908_DF2_W8A8="${VLLM_GFX908_DF2_W8A8:-0}"
+      export VLLM_GFX908_DF2_CONV_I8="${VLLM_GFX908_DF2_CONV_I8:-0}"
     fi
     local spec
     spec="$("$python" -S -c '
 import json, sys
-print(json.dumps(dict(method="dspark", model=sys.argv[1], num_speculative_tokens=7,
-                      kv_cache_dtype="int8_block_g128",
-                      draft_load_config={"load_format": sys.argv[2]})))' "$draft" "${DRAFT_LOAD_FORMAT:-ais}")"
+draft, load_format, method, kv_dtype = sys.argv[1:]
+spec = dict(method=method, model=draft, num_speculative_tokens=7,
+            kv_cache_dtype=kv_dtype)
+if method == "dspark":
+    spec["draft_load_config"] = {"load_format": load_format}
+print(json.dumps(spec))' "$draft" "${DRAFT_LOAD_FORMAT:-ais}" "$spec_method" "$draft_kv")"
     args+=(--speculative-config "$spec")
     capture_sizes='[8,16,32,64,96]'
   fi

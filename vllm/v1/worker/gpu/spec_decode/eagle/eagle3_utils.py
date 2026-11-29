@@ -120,8 +120,24 @@ def get_eagle3_aux_layers_from_config(
     if not layer_ids:
         dflash_config = getattr(hf_config, "dflash_config", None)
         if dflash_config and isinstance(dflash_config, dict):
-            # Add 1 to convert DFlash's aux layer id semantics
-            layer_ids = [i + 1 for i in (dflash_config.get("target_layer_ids") or [])]
+            target_layer_ids = dflash_config.get("target_layer_ids") or []
+            target_hf_config = getattr(
+                getattr(spec_config, "target_model_config", None), "hf_config", None
+            )
+            if target_hf_config is not None and hasattr(
+                target_hf_config, "get_text_config"
+            ):
+                target_hf_config = target_hf_config.get_text_config()
+            resolve_capture_layers = getattr(
+                target_hf_config, "resolve_dflash_capture_layers", None
+            )
+            if callable(resolve_capture_layers) and target_layer_ids:
+                # Loop targets such as Inkling2 key captures by layer visit
+                # and resolve their own ids; the +1 below does not apply.
+                layer_ids = list(resolve_capture_layers(target_layer_ids))
+            else:
+                # Add 1 to convert DFlash's aux layer id semantics
+                layer_ids = [i + 1 for i in target_layer_ids]
     if not layer_ids:
         dspark_layer_ids = getattr(hf_config, "dspark_target_layer_ids", None)
         if dspark_layer_ids:
