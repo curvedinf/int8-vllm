@@ -229,11 +229,12 @@ class FlintSparseMoeBlock(nn.Module):
             quant_config=None,
             prefix=f"{prefix}.gate",
         )
+        # The tensor path adds shared and routed outputs after each TP sum.
+        # The GPTQ combine epilogue below consumes rank-local payloads.
         self.shared_expert = FlintMLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.shared_expert_intermediate_size,
             quant_config=quant_config,
-            reduce_results=False,
             prefix=f"{prefix}.shared_expert",
         )
         vllm_config = get_current_vllm_config()
@@ -285,18 +286,19 @@ class FlintSparseMoeBlock(nn.Module):
         )
 
         _routed = getattr(self.experts, "routed_experts", None)
-        if _routed is not None and isinstance(
+        shared_payload = isinstance(
             getattr(_routed, "quant_method", None), A8W8BlockscaleMoEMethod
-        ):
+        )
+        shared_down = self.shared_expert.down_proj
+        shared_down._gfx908_int8_out = shared_payload
+        shared_down._gfx908_payload_out = shared_payload
+        shared_down.skip_reduce = shared_payload
+        if shared_payload:
             self.experts.moe_config.skip_final_all_reduce = True
             # NOTE: the fused AR+RMSNorm bf16-partials epilogue
             # (VLLM_GFX908_FUSED_EPILOGUE=1) is wired on the decoder layer,
             # not here: it needs self_attn.o_proj, and it is unreachable while
             # the int8 payload boundary (VLLM_GFX908_O_PROJ_I8=1) is on.
-        shared_down = self.shared_expert.down_proj
-        shared_down._gfx908_int8_out = True
-        shared_down._gfx908_payload_out = True
-        shared_down.skip_reduce = True
 
     def forward_ll(
         self, attn_out: torch.Tensor, residual: torch.Tensor, norm: RMSNorm
@@ -338,12 +340,14 @@ class FlintSparseMoeBlock(nn.Module):
             )
         from vllm.model_executor.layers.residual_int8 import ResidualInt8
 
-        # The shared expert is independent of the routed gate_up and is only
-        # needed by the routed down's combine epilogue (it feeds
-        # residual_q/rs). Run it on a side stream so the fused expert gather
-        # hides it; the routed path joins the stream right before the down.
-        _ov = os.environ.get("VLLM_GFX908_SHARED_OVERLAP", "1") == "1"
-        if _ov and hidden_states.is_cuda:
+        # The GPTQ down epilogue joins the shared stream before consuming its
+        # payload. Tensor outputs issue a TP collective in each branch, so
+        # keep both collectives and their subsequent add on the caller's stream.
+        if (
+            self.shared_expert.down_proj._gfx908_payload_out
+            and hidden_states.is_cuda
+            and os.environ.get("VLLM_GFX908_SHARED_OVERLAP", "1") == "1"
+        ):
             st = getattr(self, "_shared_stream", None)
             if st is None:
                 st = self._shared_stream = torch.cuda.Stream(
