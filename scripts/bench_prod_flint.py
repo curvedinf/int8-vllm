@@ -63,7 +63,7 @@ async def counters(client, url, hdr):
 def real_text(tokens, n_chars):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(
-        str(Path.home() / "models/Flint-GPTQ-INT8-W8A8-GS128-PTQR-r1s40-512k"))
+        str(Path.home() / "models/Flint-1.1-W4A8-G128"))
     text = tok.decode(tokens[:20000].tolist())
     return text[:n_chars]
 

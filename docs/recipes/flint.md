@@ -1,10 +1,22 @@
 # Serve Flint on MI100
 
-Run Flint as a chat and tool-calling API on two, three or four 32 GiB MI100s. Allow about 39 GiB of disk for the [INT8 target](https://huggingface.co/voodooquant/Flint-GPTQ-INT8-PTQR) and its [DFlash2 draft](https://huggingface.co/voodooquant/Flint-DFlash2-GPTQ-INT8-PTQR).
+Run Flint 1.1 as a chat and tool-calling API on two, three or four 32 GiB MI100s. Allow about 24 GiB for the upstream [flint-v1.1-int4](https://huggingface.co/RecursiveSI/flint-v1.1-int4) export and about 22 GiB for the converted W4A8 checkpoint the server loads. This revision serves the target alone; the Flint 1.0 DFlash2 draft does not pair with it.
+
+## Checkpoint
+
+The server loads Flint 1.1 int4 weights in this fork's W4A8 G128 layout (`quant_method: hy4_neuqi`): nibble-packed int4 weights with an fp16 scale and zero per 128-input group, int8 activations, the same `HY4Linear` / `HY4Experts` kernels as Inkling 2 Mini and HY4. The upstream export is MLX affine int4 with 32-token groups, so the converter dequantizes it exactly and re-fits every matrix to 128 groups:
+
+```bash
+hf download RecursiveSI/flint-v1.1-int4 --local-dir ~/models/flint-v1.1-int4-mlx
+.venv/bin/python scripts/convert_flint_mlx_int4_to_w4a8.py \
+  --src ~/models/flint-v1.1-int4-mlx --out ~/models/Flint-1.1-W4A8-G128
+```
+
+The conversion takes about 15 minutes on one idle GPU and writes `conversion_report.json` with the per-module re-fit error (about 8% relative to the upstream int4 weights: the 32-group codes re-rounded onto a 128-group grid). The launcher downloads and converts the checkpoint on first use. Treat the result as the basis for a PTQR rung: the Inkling and HY4 int4 checkpoints are PTQR-retrained after the same conversion step.
 
 ## Docker Compose
 
-From the root of your [MI100 checkout](mi100-install.md#docker), start the server. Set `MI100_CARDS` to your card count and use `MI100_XGMI=off` for PCIe. The launcher downloads both checkpoints on first use.
+From the root of your [MI100 checkout](mi100-install.md#docker), start the server. Set `MI100_CARDS` to your card count and use `MI100_XGMI=off` for PCIe. The launcher downloads the upstream export and converts the checkpoint on first use.
 
 ```bash
 MI100_RECIPE=flint MI100_CARDS=4 MI100_XGMI=on \

@@ -515,17 +515,23 @@ class HY4Experts(FusedMoEMethodBase):
                 layer.register_parameter(f"{which}_{leaf}", param)
 
     def weight_loader(
-        self, param, value, weight_name, shard_id, expert_id, return_success=False
+        self,
+        param,
+        loaded_weight,
+        weight_name,
+        shard_id,
+        expert_id,
+        return_success=False,
     ):
         local = param[expert_id]
         rank = self.moe.tp_rank
         if shard_id == "w2":
-            value = value.narrow(1, rank * local.shape[1], local.shape[1])
+            value = loaded_weight.narrow(1, rank * local.shape[1], local.shape[1])
         elif shard_id in ("w1", "w3"):
             local = local.narrow(
                 0, self.local_i if shard_id == "w3" else 0, self.local_i
             )
-            value = value.narrow(0, rank * self.local_i, self.local_i)
+            value = loaded_weight.narrow(0, rank * self.local_i, self.local_i)
         else:
             raise ValueError(f"Invalid HY4 expert shard {shard_id}")
         if local.shape != value.shape or local.dtype != value.dtype:

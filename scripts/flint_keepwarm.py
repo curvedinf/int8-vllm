@@ -43,7 +43,7 @@ async def main():
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(str(
-        Path.home() / "models/Flint-GPTQ-INT8-W8A8-GS128-PTQR-r1s40-512k"))
+        Path.home() / "models/Flint-1.1-W4A8-G128"))
     tokens = torch.load(args.corpus, map_location="cpu", weights_only=True)["tokens"]
     text = tok.decode(tokens[:20000].tolist())[:6000]
     messages = [{"role": "system",

@@ -84,15 +84,26 @@ case "$recipe" in
     export KVMEM="${KVMEM:-auto}"
     if [[ "$cards" != 4 ]]; then export MAXLEN="${MAXLEN:-auto}"; fi ;;
   flint)
-    # Flint's MoE passes GS128 payloads between layers even on PCIe.
-    # The collective reduces their FP32 values on non-mesh topologies.
-    export VLLM_GFX908_RESIDUAL_INT8=1
-    target=Flint-GPTQ-INT8-W8A8-GS128-PTQR-r1s40-512k
-    draft=flint-dflash2-ptqr-r1-int8
-    target_repo=voodooquant/Flint-GPTQ-INT8-PTQR
-    target_rev=4174bc9971eaa1e6a8a5b49e185e084a449b0872
-    draft_repo=voodooquant/Flint-DFlash2-GPTQ-INT8-PTQR
-    draft_rev=6148b0a4f3df2b732c96289e4333b9b66741e222
+    # Flint 1.1 int4 in the fork's W4A8 G128 layout (HY4 kernels), converted
+    # from the MLX export RecursiveSI/flint-v1.1-int4 on first use below. No
+    # draft yet (the GPTQ DFlash2 draft pairs with the 1.0 target).
+    export SPEC="${SPEC:-0}"
+    if [[ "${FLINT_TARGET:-w4a8}" == gptq ]]; then
+      # Rollback: the Flint 1.0 GPTQ W8A8 target + DFlash2 draft.
+      unset SPEC
+      export VLLM_GFX908_RESIDUAL_INT8=1
+      target=Flint-GPTQ-INT8-W8A8-GS128-PTQR-r1s40-512k
+      draft=flint-dflash2-ptqr-r1-int8
+      target_repo=voodooquant/Flint-GPTQ-INT8-PTQR
+      target_rev=4174bc9971eaa1e6a8a5b49e185e084a449b0872
+      draft_repo=voodooquant/Flint-DFlash2-GPTQ-INT8-PTQR
+      draft_rev=6148b0a4f3df2b732c96289e4333b9b66741e222
+    else
+      convert_flint=1
+      target=Flint-1.1-W4A8-G128
+      target_repo=RecursiveSI/flint-v1.1-int4
+      target_rev=9f9dcd02462e03e17d9a6c6ecee4885fde852697
+    fi
     if [[ "$cards" != 4 ]]; then export MAXLEN="${MAXLEN:-auto}"; fi ;;
   bolt)
     target=NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB
@@ -281,6 +292,17 @@ if [[ "$action" == check ]]; then exit 0; fi
 if [[ -n "$reported_cus" ]]; then export CU_NUM="${CU_NUM:-$reported_cus}"; fi
 models=${MODELS_DIR:-$HOME/models}
 MODEL_DIR=$(resolve_model "${MODEL_DIR:-$models/$target}" "$target_repo" "${MODEL_DIR:-}" "${MODEL_REVISION:-$target_rev}")
+if [[ "${convert_flint:-0}" == 1 && ! -r "$MODEL_DIR/conversion_report.json" ]]; then
+  # First use: MODEL_DIR is the downloaded MLX int4 export. Convert it once
+  # into the fork's W4A8 G128 layout (one idle GPU, about 15 minutes).
+  converted=$models/Flint-1.1-W4A8-G128
+  if [[ ! -r "$converted/conversion_report.json" ]]; then
+    echo "Converting $MODEL_DIR to $converted (MLX int4 -> W4A8 G128)" >&2
+    "$root/.venv/bin/python" "$root/scripts/convert_flint_mlx_int4_to_w4a8.py" \
+      --src "$MODEL_DIR" --out "$converted" >&2
+  fi
+  MODEL_DIR=$converted
+fi
 export MODEL_DIR
 if [[ -n "$draft" ]]; then
   DRAFT_MODEL_DIR=$(resolve_model "${DRAFT_MODEL_DIR:-$models/$draft}" "$draft_repo" "${DRAFT_MODEL_DIR:-}" "${DRAFT_MODEL_REVISION:-$draft_rev}")

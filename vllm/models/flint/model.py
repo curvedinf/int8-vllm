@@ -425,7 +425,7 @@ class FlintAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
-        if os.environ.get("VLLM_GFX908_O_PROJ_I8", "1") == "1":
+        if _gfx908_payload_lever("VLLM_GFX908_O_PROJ_I8"):
             # INT8 payload boundary: the rows-parallel o_proj (blockscale
             # path) emits codes+scales; the GS128 collective reduces them
             # and the residual/norm seam consumes the payload directly.
@@ -505,7 +505,13 @@ class FlintAttention(nn.Module):
             self.impl = impl
             self._flashinfer_path = True
         else:
-            assert get_current_vllm_config().model_config.dtype == torch.bfloat16
+            dtype = get_current_vllm_config().model_config.dtype
+            if dtype != torch.bfloat16:
+                # The HY4 W4A8 kernels run fp16 activations; the GPTQ and
+                # NVFP4 paths are bf16.
+                assert dtype == torch.float16 and quant_config is not None and (
+                    quant_config.get_name() == "hy4_neuqi"
+                ), f"Flint requires bf16 activations, got {dtype}"
         # Flint decode attention and the fused low-latency decode path.
         self.flint_decode = _flint_kernels(quant_config) and self._flashinfer_path
         # Largest pure-decode batch served by the Flint kernel; beyond it
@@ -655,7 +661,7 @@ class FlintAttention(nn.Module):
             o_in = attn_output.view(
                 num_tokens, self.num_heads * self.head_dim)
             _payload_ok = (
-                os.environ.get("VLLM_GFX908_O_PROJ_I8", "1") == "1"
+                _gfx908_payload_lever("VLLM_GFX908_O_PROJ_I8")
                 and getattr(self.o_proj, "_ck_q", None) is None
             )
             self.o_proj._gfx908_int8_out = _payload_ok
@@ -838,8 +844,20 @@ class FlintAttention(nn.Module):
         return output, residual
 
 
+def _gfx908_payload_lever(name: str) -> bool:
+    """The GPTQ-only int8 payload seams (o_proj payload boundary, int8
+    residual stream) default on for the GPTQ checkpoint; other quant methods
+    such as the HY4 W4A8 kernels opt in explicitly."""
+    config = get_current_vllm_config_or_none()
+    quant = config.quant_config if config is not None else None
+    default = (
+        "1" if quant is not None and quant.get_name() in ("auto_gptq", "gptq") else "0"
+    )
+    return os.environ.get(name, default) == "1"
+
+
 def _stream_i8() -> bool:
-    return os.environ.get("VLLM_GFX908_STREAM_I8", "1") == "1"
+    return _gfx908_payload_lever("VLLM_GFX908_STREAM_I8")
 
 
 def _to_payload(t: torch.Tensor):

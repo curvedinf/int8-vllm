@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
-# Official packed Flint + Flint-DFlash2 PTQR recipe; peer script to
-# serve_recipe_qwen38.sh / serve_recipe_bolt.sh.
+# Official Flint 1.1 W4A8 recipe; peer script to
+# serve_recipe_qwen38.sh / serve_recipe_bolt.sh / serve_recipe_inkling2mini.sh.
 #
-# Stack (all mandatory, see docs/recipes/README.md and the ledger
-# agents/scratch/flint-int8-recipe.md):
-#   - target: curvedinf/Flint-GPTQ-INT8-W8A8-GS128-PTQR (PTQR rung 1 s40)
-#   - draft:  curvedinf/Flint-DFlash2-GPTQ-INT8-W8A8-GS128-PTQR
-#   - AITER W8A8 INT8 GEMMs for every GS128 dense linear
-#   - routed 256-expert MoE on the gfx908 grouped a8w8-blockscale kernel
-#     (vllm/model_executor/layers/quantization/gptq_moe_a8w8.py)
+# Stack (see docs/recipes/flint.md):
+#   - target: Flint 1.1 int4 weights in the fork's W4A8 G128 layout
+#     (<models>/Flint-1.1-W4A8-G128), converted from the MLX int4 export
+#     RecursiveSI/flint-v1.1-int4 by scripts/convert_flint_mlx_int4_to_w4a8.py.
+#     quant_method hy4_neuqi: HY4Linear dense projections and HY4Experts
+#     routed experts (int4 weights, fp16 scale/zero per 128-group, int8
+#     activations), the same kernels as the Inkling 2 Mini and HY4 models.
+#   - no draft yet: SPEC=0. The GPTQ DFlash2 draft below was trained against
+#     the Flint 1.0 target; SPEC=1 keeps it available for bisection only.
 #   - AITER unified attention, vLLM CUSTOM all-reduce
-#   - int8_block_g128 KV on both target and draft
-#   - TP4 / C12 (twelve concurrent sequences), DFlash2 NS=7
+#   - int8_block_g128 KV
+#   - TP4 / C12 (twelve concurrent sequences)
 #   - 512k per-request cap (Flint announcement; card recommends <=256k)
-# No 16-bit fallback: the a8w8 expert path is the production path. Setting
-# VLLM_GFX908_MOE_A8W8=0 (WNA16 experts) is a diagnostic lever only and is
-# NOT a supported recipe configuration.
 set -euo pipefail
 
 # int8-only contract: no lever may select a 16-bit KV dtype.
@@ -26,8 +25,8 @@ for _kv in "${KV_DTYPE:-}" "${DRAFT_KV_DTYPE:-}"; do
   fi
 done
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-MODEL_DIR="${MODEL_DIR:-${HOME}/models/Flint-GPTQ-INT8-W8A8-GS128-PTQR-r1s40-512k}"  # retrained on the 512k-scope corpus (rollback: r1s40-v2)
-DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-${HOME}/models/flint-dflash2-ptqr-r1-int8}"
+MODEL_DIR="${MODEL_DIR:-${HOME}/models/Flint-1.1-W4A8-G128}"  # converted Flint 1.1 int4 (basis for a PTQR rung)
+DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-${HOME}/models/flint-dflash2-ptqr-r1-int8}"  # Flint 1.0 pair; SPEC=1 only
 LOG_DIR="${LOG_DIR:-${ROOT_DIR}/logs/serve_recipe_flint}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8020}"
@@ -82,61 +81,36 @@ serve() {
   export VLLM_UA_PREFILL_BLOCKM="${VLLM_UA_PREFILL_BLOCKM:-128}"
   # Unified-attention single-group block-g128: keep K/V int8 through both
   # dots (2x the MI100 matrix rate). Both levers default ON: the whole
-  # forward has no float matmuls left. PV is +59us/step net on target+draft
-  # (draft -103us, target +162us) — kept per the int8-only doctrine.
+  # forward has no float matmuls left.
   export VLLM_G8_INT8_DOT="${VLLM_G8_INT8_DOT:-1}"
   export VLLM_G8_INT8_PV="${VLLM_G8_INT8_PV:-1}"
   export VLLM_G8_INT8_DOT_CAUSAL="${VLLM_G8_INT8_DOT_CAUSAL:-1}"
-  # Deployed decode band (M 65..128, i.e. C12 with NS=7) runs the tuned
-  # Triton a8w8-blockscale GEMM off the retained GS128 originals; prefill
-  # stays on CK. Measured at M=96: qkv 95.3 -> 34.7us end to end (quant +
-  # gemm), gate_up gemm 70.4 -> 52.9. =0 restores the all-CK dispatch and
-  # the GS128 free.
-  export VLLM_GFX908_DECODE_BLOCKSCALE="${VLLM_GFX908_DECODE_BLOCKSCALE:-1}"
-  # LM head: untied per-channel INT8 weights + per-token activation quant
-  # through the CK W8A8 GEMM (gfx908 int8 doctrine). Micro at TP4 vocab
-  # shard N=37536, K=2048: M=96 bf16 1775us -> int8 310us; M=12 214 -> 144.
-  # The draft proposes through the same head, so verify and propose both
-  # benefit. Default on; =0 restores the bf16 head for rollback.
-  export VLLM_GFX908_INT8_LM_HEAD="${VLLM_GFX908_INT8_LM_HEAD:-1}"
-  # Draft MLP: fused gate_up+SwiGLU+GS128 kernel (int8-only draft activations)
-  export VLLM_GFX908_DRAFT_GATED_I8="${VLLM_GFX908_DRAFT_GATED_I8:-1}"
-  # Routed experts: GPTQ int8-group -> aiter grouped a8w8-blockscale GEMM.
-  # This is the production path (W8A8, int8 activations). Do not disable.
-  export VLLM_GFX908_MOE_A8W8="${VLLM_GFX908_MOE_A8W8:-1}"
-  # Direct FS->GPU weight loading through AMD Infinity Storage. The flint
-  # export was fixed for AIS 2026-11-08 (full 38.5 GiB byte gate PASS; the
-  # earlier hipFileRead InvalidValue was a stale/partial repack cache).
-  # First boot writes the per-rank repack cache (~15 min); later boots hit
-  # it. VLLM_FS_GPU=0 remains the plain-safetensors fallback.
+  # The shared expert's side stream served the GPTQ fused expert gather; the
+  # HY4 expert path has no such epilogue, so the per-block stream is off.
+  export VLLM_GFX908_SHARED_OVERLAP="${VLLM_GFX908_SHARED_OVERLAP:-0}"
+  # Direct FS->GPU weight loading through AMD Infinity Storage (per-rank
+  # repack cache written on first boot). VLLM_FS_GPU=0 is the plain
+  # safetensors fallback.
   export VLLM_FS_GPU="${VLLM_FS_GPU:-auto}"
   # Flint's checkpoint documents 262,144 but is released with 512k support
   # (recursive.com announcement; card recommends staying <=256k). The guard
   # must be lifted for --max-model-len > the config's max_position_embeddings;
   # the rope tables are extended to the runtime length in the model code.
   export VLLM_ALLOW_LONG_MAX_MODEL_LEN="${VLLM_ALLOW_LONG_MAX_MODEL_LEN:-1}"
-  # INT8 payload boundary at the attention o_proj: the blockscale GEMM emits
-  # codes+GS128 scales, the GS128 collective reduces them, and the fused
-  # residual+norm+quant seam consumes the payload. Requires the socket-IPC
-  # library (built on demand).
-  export VLLM_GFX908_O_PROJ_I8="${VLLM_GFX908_O_PROJ_I8:-1}"
-  if [[ "$VLLM_GFX908_O_PROJ_I8" == 1 ]]; then
-    export VLLM_GFX908_RESIDUAL_INT8="${VLLM_GFX908_RESIDUAL_INT8:-1}"
-    local bundled_g128="${ROOT_DIR}/vllm/_residual_g128.so"
-    export VLLM_RESIDUAL_G128_LIBRARY="${VLLM_RESIDUAL_G128_LIBRARY:-$bundled_g128}"
-    if [[ ! -f "$VLLM_RESIDUAL_G128_LIBRARY" ||
-          ( "$VLLM_RESIDUAL_G128_LIBRARY" == "$bundled_g128" &&
-            "${ROOT_DIR}/csrc/custom_all_reduce_g128.hip" -nt "$bundled_g128" ) ]]; then
-      bash "${ROOT_DIR}/scripts/build_residual_g128.sh" "$VLLM_RESIDUAL_G128_LIBRARY" || {
-        echo 'Flint requires the GS128 projection. Check hipcc and run scripts/build_residual_g128.sh.' >&2
-        return 1
-      }
-    fi
-  fi
   export NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_P2P_DISABLE=0 NCCL_DMABUF_ENABLE=0
   export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 
   local spec
+  local additional
+  additional="$("${ROOT_DIR}/.venv/bin/python" - "${ADDITIONAL_CONFIG:-}" <<'PY'
+import json, sys
+# HY4 GEMM options shared with the Inkling recipe: unsplit packet GEMMs
+# store fp16 directly instead of rounding an fp32 accumulator.
+config = dict(hy4_direct_fp16_output=True)
+config.update(json.loads(sys.argv[1] or "{}"))
+print(json.dumps(config))
+PY
+)"
   # KSDRAFT: swap the DFlash2 draft for a ksdraft export (KSDRAFT_DIR) using
   # the custom speculator; default remains the recipe's DFlash2 draft.
   if [[ "${SPEC_METHOD:-dflash}" == "ksdraft" ]]; then
@@ -165,10 +139,11 @@ serve() {
     --host "$HOST" --port "$PORT"
     --pipeline-parallel-size "${MI100_PP_SIZE:-1}" --tensor-parallel-size "${TPS:-4}"
     --max-num-seqs "${C:-12}"
-    --dtype bfloat16
+    --dtype float16
     --max-model-len "${MAXLEN:-524288}"
     --max-num-batched-tokens "${MNBT:-2048}"
     --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.90}"
+    --additional-config "$additional"
     # int8 KV on target and draft (bf16 is banned by int8-first). Recipe
     # default is int8_block_g128 (int8 data + one fp16 scale per 128-dim
     # group, 16-byte-aligned rows since 2026-11-12). int8_per_token_head is
@@ -180,9 +155,9 @@ serve() {
     --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20}'
   )
   if [[ "${AR:-1}" == 0 ]]; then args+=(--disable-custom-all-reduce); fi
-  # SPEC=0 boots without speculative decoding (diagnostic bisection only:
-  # changes M from C*(NS+1) to C and removes the draft forward).
-  if [[ "${SPEC:-1}" == "1" ]]; then
+  # SPEC=0 (default) serves the target alone. SPEC=1 adds the Flint 1.0
+  # DFlash2 draft: diagnostic bisection only until a 1.1 draft exists.
+  if [[ "${SPEC:-0}" == "1" ]]; then
     args+=(--speculative-config "$spec")
   fi
   # Flint's tool preamble defines the GLM-4.7 XML call format
@@ -238,9 +213,10 @@ serve() {
   if [[ "${EAGER:-0}" == 1 ]]; then
     args+=(--enforce-eager)
   else
-    # FULL_DECODE_ONLY graphs; the a8w8 MoE path is capture-safe (padding
-    # expert ids -1 are zero-weighted, not wrapped to expert 255).
-    args+=(--compilation-config "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[${CUDAGRAPH_SIZES:-16,32,48,64,96,128}]}")
+    # FULL_DECODE_ONLY graphs; the HY4 expert path is capture-safe. Without a
+    # draft a decode step schedules C tokens, so the capture sizes follow C.
+    local sizes="${CUDAGRAPH_SIZES:-$([[ "${SPEC:-0}" == 1 ]] && echo 16,32,48,64,96,128 || echo 1,2,4,8,12)}"
+    args+=(--compilation-config "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[${sizes}]}")
   fi
   local _launch=()
   if [[ "${ROCPROF:-0}" == "1" ]]; then
