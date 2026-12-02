@@ -50,4 +50,4 @@ Use the [native API key](mi100-install.md#api-access) for the chat request above
 
 ## Memory and context
 
-On four cards the launcher allows 12 concurrent requests and up to 524,288 input and output tokens combined per request. On two or three cards it sizes the context to available GPU memory. Active requests share the GPU KV cache.
+On four cards the launcher allows 12 concurrent requests and up to 524,288 input and output tokens combined per request; the int4 weights leave room for about 5.8M KV tokens across the cards (11 requests at full context). On two or three cards it sizes the context to available GPU memory. Active requests share the GPU KV cache.

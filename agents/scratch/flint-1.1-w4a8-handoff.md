@@ -1,4 +1,4 @@
-# Flint 1.1 W4A8 implementation handoff (2026-12-02)
+# Flint 1.1 W4A8 — implementation record (2026-12-02)
 
 The TP4 MoE fault is fixed. On the same real layer-2 prefill input, each
 of the four MI100 ranks matched the TP1 MoE output to 0.039% relative L2.
@@ -6,7 +6,15 @@ With decode graphs and shared-expert overlap enabled, the raw France
 completion began with “Paris” and the arithmetic chat returned “126”.
 The TP4/C12 serving recipe reproduced both answers and returned a complete
 iterative Fibonacci function using the existing converted checkpoint.
-The checkpoint and recipe work below is still in progress.
+Resumed 2026-12-02 21:30 UTC: the implementation landed in 0396337604 and was
+validated on the production recipe (TP4, C12, fp16, int8_block_g128 KV, graphs):
+coherent greedy output at TP1 quality, micro PASS, battery 4/4, Flint W4A8 MoE
+TP test passed; `bench_prod_flint.py` W1 154 tok/s aggregate (TPOT 20.9 ms),
+W2 384 tok/s (TPOT 22.8 ms), no draft. Ledger row
+`FLINT_1_1_W4A8_TARGET_ONLY_20261202`; KV 5.78M tokens (11x the 524,288
+context). The checkpoint was regenerated with the committed converter and the
+README row updated. Everything below is the debugging record, kept for the
+method (how the TP partial was found) and the tooling.
 
 ## Request
 
@@ -15,7 +23,7 @@ checkpoint on the same W4A8 infrastructure as the other int4 models
 (`hy4_neuqi`: `HY4Linear` + `HY4Experts`), update the Flint recipe to it, no
 draft for now.
 
-## What is in place (uncommitted)
+## What is in place (committed in 0396337604 and the follow-up)
 
 | Path | Change |
 |---|---|
@@ -130,15 +138,15 @@ checkout, `../int8-aiter` and `agents/tmp`; `HIP_VISIBLE_DEVICES` 0..tp-1;
 (spawn). Per-layer residual dump: same driver with forward hooks on every
 `FlintDecoderLayer` (output[0]) and `embed_tokens`.
 
-## Remaining recipe work
+## Remaining
 
-1. Regenerate the checkpoint with the current converter (clean artifact).
-2. Run the W1 probe (`bench_prod_flint.py`, one measurement per boot),
-   record the ledger row and update the README model table.
-3. Later: a Flint 1.1 draft (the GPTQ DFlash2 draft pairs with 1.0), PTQR
-   rung for the W4A8 target, publish the checkpoint.
+1. A Flint 1.1 drafter (the GPTQ DFlash2 draft pairs with Flint 1.0); then
+   the draft ledger row.
+2. PTQR rung for the W4A8 target (the re-fit carries ~8.4% relative error
+   vs the upstream int4 weights), then publish the checkpoint.
 
-## Machine state at pause
+## Machine state
 
-Flint server stopped; no GPU processes; nginx, gpu-watch, thermal controller
-and rocm-downclock remain stopped as the user asked earlier; caps 105 W.
+Flint server stopped after validation; no GPU processes; nginx, gpu-watch,
+thermal controller and rocm-downclock remain stopped as the user asked
+earlier; caps 105 W.
