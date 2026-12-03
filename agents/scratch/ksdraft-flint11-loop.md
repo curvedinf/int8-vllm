@@ -276,10 +276,23 @@ anchor-frac 0.5, holdout 5%, proxy every 250 steps (256 windows).
 Logs `agents/tmp/train_flint11_it1_*.log`; report with
 `python agents/tmp/loop_report.py /home/curved/ksdraft/runs/flint11_it1_{a,b,c,d}`.
 
+### Data phase for iteration 2 (13:38-15:20 UTC)
+`agents/tmp/gen_flint11.sh shard1 1200 600 5000 12 100`: BF16 teacher at
+TP4, ~100 conversations/min; 1,200 W1-shaped, 600 W2-shaped, 5,000 short
+(= witness regime) conversations, seed 12, ~5.7M stream tokens. Then mine
+(short per-doc, long packed; `mine_flint11.sh` with SKIP_LONG... adapt to
+shard1) and concat into all_v2 (~8.5M tokens).
+
+### Iteration 2 plan
+Four parallel runs, fp32 head dX, baseline LR/schedule, 20k steps, store
+all_v2: (A) resume it1_b ckpt_001999; (B) fresh, block_n 16; (C) fresh,
+block-position-decay 0.9 (flatter offset weights for E); (D) fresh,
+anchor-frac 0.8. Serving gate (witness + W1/W2) on the best at ~20k.
+
 ## Open items
 
-- Iteration 1 runs ~3.5-4 h; then analyze, decide iteration 2 (data mix,
-  block_n, lr, schedule, more on-policy mining), first real serving gate.
+- First real serving gate after iteration 2; the production harness now
+  runs as the service user (it loaded a tokenizer from /root before).
 - Short-prompt regime (clamped streams) is untrained by D4; add a small
   short-prompt on-policy shard later if short prompts matter at serve.
 - The speculator's Flint path has never run in serving (no export yet).
