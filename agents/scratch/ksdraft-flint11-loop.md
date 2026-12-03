@@ -217,10 +217,31 @@ Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
    the higher LRs; then decide data mix / block_n / lr / schedule for
    iteration 2. Launch: `agents/tmp/train_flint11.sh <name> <gpu> 10000`. 
 
+### Pipeline smoke (2026-12-03 11:30 UTC)
+- Store `runs/flint11_signals/all_v1`: 3,078,782 tokens, 16 packs
+  (on-policy long 10 / short 4 / C4 2), every pack alignment-gated (34-38%
+  top-1 for chat/reasoning text, 78% for the short answers, C4 ~70%),
+  13 GB; split 2,798 train docs / 147 held-out.
+- 40-step train on the real store (loss 222 -> 43), export, Flint W4A8
+  recipe with `SPEC_METHOD=ksdraft NS=7`: the speculator served on Flint
+  for the first time; C12 greedy witness acceptance_length 1.035 (0.035
+  drafts/step) vs the offline proxy's E 0.032-0.035 for the same
+  checkpoint — the proxy tracks serving. bench_prod_flint.py (W1/W2) failed
+  with a connection error after the witness; debug at the first real gate.
+- Throughput with the fused VJP on: step ~1.25 s at B=64 (820 tok/s);
+  BatchedMuon is not faster than torch's (102 vs 105 ms) and stays opt-in.
+
+### Iteration 1 (launched 11:33 UTC, four GPUs)
+it1_a baseline (block 8, lr 1.5e-4, muon 1e-3) | it1_b block 16 |
+it1_c lr 3e-4 / muon 2e-3 | it1_d lr 6e-4 / muon 4e-3. 10k steps each,
+anchor-frac 0.5, holdout 5%, proxy every 250 steps (256 windows).
+Logs `agents/tmp/train_flint11_it1_*.log`; report with
+`python agents/tmp/loop_report.py /home/curved/ksdraft/runs/flint11_it1_{a,b,c,d}`.
+
 ## Open items
 
-- Mining iteration-1 data (on-policy long/short + 16 C4 packs), then
-  training iteration 1.
+- Iteration 1 runs ~3.5-4 h; then analyze, decide iteration 2 (data mix,
+  block_n, lr, schedule, more on-policy mining), first real serving gate.
 - Short-prompt regime (clamped streams) is untrained by D4; add a small
   short-prompt on-policy shard later if short prompts matter at serve.
 - The speculator's Flint path has never run in serving (no export yet).
