@@ -189,7 +189,18 @@ Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
   `<think>` text, terminated by `<|user|>` (included in the stream).
 - Mining: `agents/tmp/mine_flint11.sh` (on-policy long packed, short as
   fresh-context requests via --per-doc-requests, C4 packed; concatenated
-  into `runs/flint11_signals/all_v1` with the aligned tokens.pt).
+  into `runs/flint11_signals/all_v1` with the aligned tokens.pt). BF16
+  prefill sustains ~410 tok/s (the BF16 path runs generic kernels; ~10 min
+  per 246k-token pack) — budget ~1.5M mined tokens per hour.
+- **Two mining defects found by checking every pack's alignment** (teacher
+  top-1 == corpus token p+1; pack 0 was aligned at 34.9%, packs 1-2 at
+  chance): (1) `ksdraft_miner_setup` re-wrapped the attention/LM-head hooks
+  on every pack, so pack N captured each 1024-row chunk N+1 times (rows
+  repeated with period 1024: self-match 0.51 for pack 1, 0.67 for pack 2);
+  hooks now install once per worker. (2) the engine ran with prefix caching
+  on — cache hits skip recomputing a request's leading blocks, so their rows
+  are never captured; now off. `join_pack` refuses a pack below
+  `--min-align` 0.1. Checking only the first pack had given false confidence.
 - Page-cache budget: ~45 GB available; the iteration-1 store is kept near
   10-12M tokens (~40-48 GB) so window gathers stay in RAM. The gather per
   window is a contiguous ~2 MB per file, so misses are sequential reads.
@@ -197,10 +208,14 @@ Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
   (one MI100 per run; four runs can share the store across the four GPUs).
 
 ### Iteration plan
-1. ~10k steps, B=64, seq 16, block 8, acceptance proxy every 250 steps on
-   256 held-out windows (regime-split). Read: per-offset decay, E, the
-   short-vs-long gap, loss curves; then decide data mix / block_n / lr /
-   schedule for iteration 2.
+1. Four parallel 10k-step runs (one per MI100, B=64, seq 16, acceptance
+   proxy every 250 steps on 256 held-out windows, regime-split):
+   it1_a baseline (block 8, lr 1.5e-4, muon 1e-3, anchor-frac 0.5);
+   it1_b block 16 (supervise every offset the head can serve);
+   it1_c lr 3e-4 / muon 2e-3; it1_d lr 6e-4 / muon 4e-3.
+   Read: per-offset decay, E, short-vs-long gap, loss curves, stability at
+   the higher LRs; then decide data mix / block_n / lr / schedule for
+   iteration 2. Launch: `agents/tmp/train_flint11.sh <name> <gpu> 10000`. 
 
 ## Open items
 
