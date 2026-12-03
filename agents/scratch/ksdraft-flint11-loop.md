@@ -313,6 +313,15 @@ as its 4k cosine decayed). Decision: train in 4k-step cosine cycles
   alignment gate (every pack against tokens.pt, refuses < 0.1).
   Lesson: a merged artifact needs the alignment gate on the MERGED stream,
   not only on its parts (the design-validation skill now says so).
+- **The real root cause of every iteration-2 divergence: a polarity slip in
+  the head-gradient default.** Flipping `KSDRAFT_HEAD_DX_INT8` to default
+  "0" left the condition as `env == "1" -> fp32`, so the default fell
+  through to the biased int8 path; every run after that commit (the 20k
+  runs, the 4k cycles, the token-mass runs, and an all_v1 control with the
+  current code: block CE 16.6 -> 24.9 on the data iteration 1 trained on)
+  reproduced the original int8-dX failure. Fixed (`!= "1" -> fp32`), pinned
+  by tests/test_adam8bit.py::test_head_dx_defaults_to_fp32. The schedule,
+  the sampler and the misaligned packs were real-but-separate findings.
 - Token-mass document sampling (`--doc-sampling tokens`, default) was
   introduced during the mis-diagnosis and kept: uniform choice made 74% of
   windows short answers (71% of all_v2 docs are short); token mass keeps
