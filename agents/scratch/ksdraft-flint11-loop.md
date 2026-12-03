@@ -247,6 +247,12 @@ Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
   Bracket running with fp32 dX: it1_b baseline (1.5e-4/1e-3, warmup 200),
   it1_e LR/3 (5e-5/3e-4), it1_f LR/10 (1.5e-5/1e-4), it1_g Inkling-style
   (peak 1.5e-4, warmup 10, 3000-step cosine).
+- Bracket result (step ~2000): baseline it1_b block CE 6.8, offset-1
+  acceptance 14.1%, E 0.19 and still improving; LR/3 E 0.10, LR/10 E 0.06,
+  Inkling-style schedule block CE rising to 20.6 (E 0.12). Decision: the
+  baseline LR/schedule (1.5e-4 / 1e-3, warmup 200, long cosine) with the
+  fp32 head gradient is the iteration-2 config; the binding constraint is
+  data (3M tokens, 12% in the witness regime) -> generate more on-policy.
 - The fresh Flint model starts at CE 66 (Inkling started at 7): the
   identity-block init through the borrowed tables is not a good predictor
   here (untied tables); worth a look later, not a blocker.
