@@ -298,14 +298,25 @@ as its 4k cosine decayed). Decision: train in 4k-step cosine cycles
 (warm restarts via --resume, --warmup-steps 50 on resume).
 
 - 4k-cosine cycles alone did NOT fix it (block CE 30 at step 750, same as
-  the 20k runs) — the schedule was not the cause. Root cause: the sampler
-  picked documents uniformly and 71% of all_v2's documents are short
-  fresh-context conversations, so 74% of training windows were short
-  reasoning answers with peaked teacher targets; the model over-sharpened
-  (block CE exploding while argmax acceptance stayed flat, trunk CE rising
-  on both regimes). Iteration 1 sat under that edge at 45%. Fix: documents
-  are sampled by token mass by default (`--doc-sampling tokens`, 25% short
-  windows on all_v2; 36% by raw token share before eligibility).
+  the 20k runs) — the schedule was not the cause. Token-mass document
+  sampling (below) did not fix it either.
+- **Actual root cause: 12 of all_v2's 36 packs were misaligned in the
+  merged store (1.11M rows, 19%).** `concat_stores_v2.py` took the pack
+  dirs in shell-glob order — pack0, pack1, pack10, pack11, pack12, pack13,
+  pack2, ... — while the merged tokens.pt was in numeric order, so from the
+  third short2 pack on every row's token disagreed with its KV/top-k
+  (top-1 agreement 0.6%). all_v1 had no two-digit pack numbers, so
+  iteration 1 was clean; the per-pack gates passed because each pack is
+  checked against its own corpus. The trainer was fed contradictory targets
+  on 19% of the data -> block CE exploding, trunk CE rising on every
+  regime. Fix: natural pack order in the concat plus a merged-pack
+  alignment gate (every pack against tokens.pt, refuses < 0.1).
+  Lesson: a merged artifact needs the alignment gate on the MERGED stream,
+  not only on its parts (the design-validation skill now says so).
+- Token-mass document sampling (`--doc-sampling tokens`, default) was
+  introduced during the mis-diagnosis and kept: uniform choice made 74% of
+  windows short answers (71% of all_v2 docs are short); token mass keeps
+  the regime share at the token share (25% short windows).
 
 ### Iteration 2 plan (revised: 4k-step cosine cycles, token-mass sampling)
 Four parallel runs, fp32 head dX, baseline LR/schedule, 20k steps, store
