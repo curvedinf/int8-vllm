@@ -333,6 +333,18 @@ all_v2: (A) resume it1_b ckpt_001999; (B) fresh, block_n 16; (C) fresh,
 block-position-decay 0.9 (flatter offset weights for E); (D) fresh,
 anchor-frac 0.8. Serving gate (witness + W1/W2) on the best at ~20k.
 
+### Iteration 2 cycle 1 result (2026-12-03 22:06 UTC)
+4k-step cosine cycles on all_v2, fp32 head dX, token-mass sampling; proxy E
+at the end / best read: it2_a resume-baseline 0.277 / 0.309 (offset-1
+acceptance 19-20%), it2_c decay 0.9 0.231 / 0.238, it2_d anchor 0.8 0.207 /
+0.227, it2_b block 16 0.195 / 0.223. Serving gate on it2_a ckpt_003999
+(agents/tmp/serve_gate_flint11.sh): C12 greedy witness acceptance_length
+1.221 (0.22 drafts/step, 8.3 tok/s per stream), W1 agent-steady 1.214
+(0.21 drafts/step). The proxy is in range. Target is ~2.8 drafts/step.
+Cycle 2: resume it2_a and it2_c; re-bracket LR (3e-4/2e-3 and 6e-4/4e-3,
+fresh) because iteration 1's bracket ran with the int8 head gradient still
+on and its divergence was that bug, not the LR.
+
 ## Open items
 
 - First real serving gate after iteration 2; the production harness now
