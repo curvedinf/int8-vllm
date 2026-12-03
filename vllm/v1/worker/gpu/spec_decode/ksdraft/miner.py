@@ -104,6 +104,13 @@ class KSDraftMinerMixin:
             "world": get_tp_group().world_size,
         }
         self._kdm["dir"].mkdir(parents=True, exist_ok=True)
+        if getattr(self, "_kdm_hooked", False):
+            # The hooks are installed once per worker and read self._kdm for
+            # the current pack; re-wrapping would capture every chunk once
+            # more per pack (pack N captured N+1 times before this guard).
+            return {"rank": self._kdm["rank"], "world": self._kdm["world"],
+                    "taps": self._kdm["taps"]}
+        self._kdm_hooked = True
         arch = architecture_of(model)
         for li, pi in taps:
             if arch == INKLING_ARCH:
@@ -182,6 +189,8 @@ class KSDraftMinerMixin:
         """Stream the cache-resident K/V the deployed drafter will read."""
         from vllm.forward_context import get_forward_context
 
+        if getattr(self, "_kdm", None) is None:
+            return  # between packs (hooks stay installed for the worker's life)
         model = self.model_runner.model
         adapter: TargetAdapter = self._kdm["adapter"]
         cache_kv, head_dim, layer_name = tap_cache(model, li, pi)

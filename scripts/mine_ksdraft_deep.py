@@ -77,7 +77,8 @@ def build_llm(args):
 
 def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
               adapter: dict, meta_src: dict, doc_starts=None,
-              fresh_context: bool = False, doc_gen=None) -> None:
+              fresh_context: bool = False, doc_gen=None,
+              pack_tokens=None, min_align: float = 0.1) -> None:
     """Assemble one pack's rank shards into the store layout.
 
     Every tap of one rank holds ``heads_total // world`` KV head shards of
@@ -185,6 +186,17 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
     top_ids = np.take_along_axis(ids, order, axis=1).astype(np.int32)
     top_lg = np.take_along_axis(vals, order, axis=1)
     probs = np.exp(top_lg - lse[:, None]).astype(np.float16)
+    # Alignment gate: row p must hold the teacher's distribution for token
+    # p+1. A misaligned pack (duplicated or missing rows) collapses this to
+    # chance; it must never enter a store silently.
+    if pack_tokens is not None and rows >= 4096:
+        t = torch.as_tensor(pack_tokens[:rows + 1]).long()
+        align = float((torch.from_numpy(top_ids[:, 0].astype(np.int64)) == t[1:]).float().mean())
+        if align < min_align:
+            raise RuntimeError(
+                f"{pack_dir}: top-1 == token(p+1) on only {align:.3f} of rows "
+                f"(< {min_align}); rows are misaligned, refusing to write the store")
+        meta_src = {**meta_src, "align_top1": round(align, 4)}
     torch.save(torch.from_numpy(top_ids.astype(np.int64)),
                out_root / "topk_ids.pt")
     torch.save(torch.from_numpy(probs), out_root / "topk_probs.pt")
@@ -212,6 +224,7 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
         "n_kv_heads": heads_total, "kv_head_size": head_size,
         "target": adapter.get("name"), "architecture": adapter.get("architecture"),
         "teacher": meta_src.get("teacher"),
+        "align_top1": meta_src.get("align_top1"),
         "depth": "engine prefill at full pack length",
     }, indent=2))
 
@@ -238,6 +251,9 @@ def main() -> int:
     ap.add_argument("--gpu-mem", type=float, default=0.92)
     ap.add_argument("--pack-len", type=int, default=0,
                     help="default: the mining depth (max_model_len - 1)")
+    ap.add_argument("--min-align", type=float, default=0.1,
+                    help="refuse a pack whose teacher top-1 matches corpus "
+                         "token p+1 on fewer than this fraction of rows")
     ap.add_argument("--per-doc-requests", action="store_true", default=False,
                     help="submit every document in a pack as its own request "
                          "(fresh context), rows in document order")
@@ -325,7 +341,9 @@ def main() -> int:
                   {"source": meta_src.get("source"), "corpus": str(corpus),
                    "teacher": {"model": args.model, "dtype": args.dtype}},
                   doc_starts=doc_bounds, doc_gen=doc_gen,
-                  fresh_context=bool(args.per_doc_requests and doc_bounds))
+                  fresh_context=bool(args.per_doc_requests and doc_bounds),
+                  pack_tokens=tokens[lo:hi + 1].tolist(),
+                  min_align=args.min_align)
         print(f"pack {i}: store written to {out / f'pack{i}'}", flush=True)
     return 0
 
