@@ -262,7 +262,7 @@ def main() -> int:
     ppath = corpus / "packs.pt"
     if ppath.exists():
         extents = torch.load(ppath, weights_only=True).long().tolist()
-    n_packs = len(extents) if extents else args.packs
+    n_packs = min(len(extents), args.packs) if extents else args.packs
     total = min(tokens.numel(), args.packs * pack_rows)
     for i in range(args.start_pack, n_packs):
         if extents:
