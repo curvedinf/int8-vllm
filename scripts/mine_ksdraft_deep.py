@@ -72,7 +72,7 @@ def build_llm(args):
 
 def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
               adapter: dict, meta_src: dict, doc_starts=None,
-              fresh_context: bool = False) -> None:
+              fresh_context: bool = False, doc_gen=None) -> None:
     """Assemble one pack's rank shards into the store layout.
 
     Every tap of one rank holds ``heads_total // world`` KV head shards of
@@ -187,6 +187,11 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
     bounds = [b for b in bounds if 0 <= b < rows]
     torch.save(torch.tensor(bounds, dtype=torch.long),
                out_root / "boundaries.pt")
+    if doc_gen is not None:
+        # generated-region start per boundary (doc-local; -1 = none)
+        gm = {int(k): int(v) for k, v in zip(doc_starts or [], doc_gen)}
+        torch.save(torch.tensor([gm.get(b, -1) for b in bounds], dtype=torch.long),
+                   out_root / "gen_starts.pt")
     if fresh_context:
         torch.save(torch.zeros(len(bounds), dtype=torch.long),
                    out_root / "boundary_margins.pt")
@@ -288,10 +293,19 @@ def main() -> int:
         print(f"pack {i}: mined {rows:,} rows in {time.time() - t0:.0f}s "
               f"({info})", flush=True)
         doc_bounds = None
+        doc_gen = None
         bpath = corpus / "boundaries.pt"
         if bpath.exists():
             cb = torch.load(bpath, weights_only=True).long()
-            doc_bounds = (cb[(cb > lo) & (cb < hi)] - lo).tolist()
+            gpath = corpus / "gen_starts.pt"
+            cg = (torch.load(gpath, weights_only=True).long() if gpath.exists()
+                  else torch.full_like(cb, -1))
+            sel = (cb > lo) & (cb < hi)
+            doc_bounds = (cb[sel] - lo).tolist()
+            # the pack's first doc: its gen start if the doc began at the pack start
+            first = int(torch.searchsorted(cb, torch.tensor([lo]), right=True) - 1)
+            g0 = int(cg[first]) - lo if 0 <= first < cb.numel() and int(cg[first]) >= 0 else -1
+            doc_gen = [g0] + [int(g) - lo for g in cg[sel]]
         if args.per_doc_requests and doc_bounds:
             # one fresh-context request per document, submitted in order;
             # max_num_seqs=1 keeps the rows contiguous and positional
@@ -305,7 +319,7 @@ def main() -> int:
         join_pack(pack_dir, out / f"pack{i}", rows, args.tp, adapter,
                   {"source": meta_src.get("source"), "corpus": str(corpus),
                    "teacher": {"model": args.model, "dtype": args.dtype}},
-                  doc_starts=doc_bounds,
+                  doc_starts=doc_bounds, doc_gen=doc_gen,
                   fresh_context=bool(args.per_doc_requests and doc_bounds))
         print(f"pack {i}: store written to {out / f'pack{i}'}", flush=True)
     return 0
