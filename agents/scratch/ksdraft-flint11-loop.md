@@ -390,6 +390,40 @@ GPU). A/B: it3_r = it3_a's exact recipe (resume it2_a ckpt_003999, lr
 1.5e-4 / muon 1e-3, warmup 50, 4k cosine, all_v2) + theta 10000 on GPU 1;
 it3_c (decay 0.9, lost in cycle 1) stopped to free the card.
 
+### Cycle 2 arms (22:07-23:40 UTC): control vs the position fixes
+All arms resume it2_a ckpt_003999 (baseline recipe, 4k cosine, warmup 50):
+it3_a control (GPU0); it3_r + rotary (GPU1); it3_b + rotary + slot bias
+(GPU3); it3_t + rotary + slot bias + trunk self-attention (GPU2).
+Readings so far (proxy E, 256 held-out windows, +-0.03 noise):
+- it3_a: 0.11 @249, 0.195 @499, 0.183 @999, 0.202 @1999, 0.242 @2249.
+- it3_r: 0.178 @249 (smaller warm-restart dip), 0.189 @499, 0.202 @999,
+  then 0.143 @1499, 0.184 @1749 — level with the control, no edge yet.
+- Attention profile of the anchor (agents/tmp/attn_profile.py, 8 windows):
+  it2_a/it3_a: layer 0 near-uniform mean-pool (entropy 5.6 of 6.93 nats),
+  layers 1-3 sharp content retrieval (0.2-2.0 nats), mass on the last 16
+  slots 0.2-5% in every layer, own slot ~0. it3_r @999 with the rotary:
+  unchanged (2-11%). A query-key score cannot express "prefer the previous
+  slot whatever it holds" — a recency prior needs an additive term.
+- LR bracket (fresh, fp32 head dX, no rotary): lr 3e-4 E 0.149 @2000 vs
+  0.19 for 1.5e-4 (it1_b); lr 6e-4 degraded from 0.133 @749 to 0.085
+  @1499. Both stopped; 1.5e-4 / muon 1e-3 stays.
+
+Decision D11: learned per-head slot bias over the band (`kv_slot_bias`,
+n_q x kv_window per layer, zero-init, indexed slot - query from the
+table's last entry; own AdamW8bit group at lr x40 — `bias_lr_mul` — since
+a softmax needs O(1) values and the base lr moves 1e-4/step; excluded
+from Muon). ksdraft a54a87d.
+Decision D12: trunk self-attention over the draft window
+(`kv_trunk_attn`, MHA over the 16 window tokens with relative rotary,
+pre-norm, zero-init out, int8 linears, maps on Muon). The anchor knew a
+2-gram (own embedding + DSpine predecessor); the other 14 window tokens
+were visible only through their KV projections. ksdraft 1b546c4.
+Resume caveat for the new arms: a changed AdamW group layout or Muon
+param set restarts that optimizer's state (it3_b: Adam fresh; it3_t:
+Muon + Adam fresh), so their first ~500 steps carry a colder optimizer
+than it3_r's. All three are zero-init additions (exact resume of the
+function); tests cover the resume paths and the GPU int8 paths.
+
 ## Open items
 
 - First real serving gate after iteration 2; the production harness now
