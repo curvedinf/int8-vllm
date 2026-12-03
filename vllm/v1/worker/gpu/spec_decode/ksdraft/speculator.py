@@ -21,8 +21,8 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
-# (weight layer, loop pass): prelude tap, two final-pass loop taps, coda tap.
-# Must match scripts/mine_inkling_signals.py TAPS in the ksdraft repo.
+# Taps for exports written before the adapter fields: Inkling-2-Mini's
+# (weight layer, loop pass) prelude tap, two final-pass loop taps, coda tap.
 KS_TAPS = ((4, 0), (10, 2), (16, 2), (22, 0))
 
 
@@ -126,6 +126,12 @@ class KSDraftSpeculator(BaseSpeculator):
         self._shared_head = bool(meta.get("shared_head"))
         self._vocab_size = meta["config"]["vocab_size"]
         self._block_len = meta["config"].get("block_len", 16)
+        # (weight layer, loop pass) taps and KV head count travel with the
+        # export (ksdraft config.summary); older exports are Inkling's.
+        self._taps = tuple(
+            tuple(t) for t in meta["config"].get("taps", KS_TAPS)
+        )
+        self._n_kv_heads = int(meta["config"].get("n_kv_heads", 8))
         if self._kv_ok and self._block_len < 2:
             raise ValueError("KV-reuse drafting needs room for the sampled token and a proposal")
 
@@ -171,21 +177,33 @@ class KSDraftSpeculator(BaseSpeculator):
         model = self._target_model
         if model is None:
             raise RuntimeError("KSDraft target model was not initialized")
-        layers = getattr(model, "model", model).layers
+        from .targets import normalize_cache, tap_cache
+
+        # Each rank caches its shard of the target's KV heads.
+        heads_per_rank = self._n_kv_heads // self._tp.world_size
         caches = []
-        for layer_idx, pass_idx in KS_TAPS:
-            attn = layers[layer_idx].attn
-            cache = attn.caches[pass_idx]
-            if cache.kv_cache.numel() == 0:
-                raise RuntimeError(f"KSDraft tap {cache.prefix} has no allocated cache")
-            caches.append((cache, attn.head_dim))
-        ptrs = tuple(cache.kv_cache.data_ptr() for cache, _ in caches)
+        for layer_idx, pass_idx in self._taps:
+            kv_cache, head_dim, layer_name = tap_cache(model, layer_idx, pass_idx)
+            if kv_cache.numel() == 0:
+                raise RuntimeError(
+                    f"KSDraft tap {layer_name} has no allocated cache"
+                )
+            caches.append((kv_cache, head_dim, layer_name))
+        ptrs = tuple(kv_cache.data_ptr() for kv_cache, _, _ in caches)
         if self._tap_views is None or self._tap_ptrs != ptrs:
-            group_ids = {name: i for i, group in enumerate(self.kv_cache_config.kv_cache_groups)
-                         for name in group.layer_names}
+            group_ids = {
+                name: i
+                for i, group in enumerate(self.kv_cache_config.kv_cache_groups)
+                for name in group.layer_names
+            }
             self._tap_views = [
-                (group_ids[cache.prefix], *_inline_scale_views(cache.kv_cache, head_dim, 128))
-                for cache, head_dim in caches
+                (
+                    group_ids[layer_name],
+                    *_inline_scale_views(
+                        normalize_cache(kv_cache, heads_per_rank), head_dim, 128
+                    ),
+                )
+                for kv_cache, head_dim, layer_name in caches
             ]
             self._tap_ptrs = ptrs
         return self._tap_views

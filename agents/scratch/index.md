@@ -15,3 +15,4 @@
 - [Flint startup diagnostics](flint-server-recovery-20261112.md) records the compiler disk-quota failure.
 - [Inkling C12 optimization](inkling-c12-optimization.md) records the 2k and 40k workload trials, the frozen numerics and where the paused goal stands.
 - [Flint 1.1 W4A8 handoff](flint-1.1-w4a8-handoff.md) records the converted int4 checkpoint, the TP4 MoE fix and the remaining recipe work.
+- [ksdraft target adapters](ksdraft-target-adapters.md): per-target adapter (taps, KV geometry, hooks) for Inkling and Flint 1.1; Flint taps/teacher decisions; the rank-local vocab-id fix in the deep miner's join.

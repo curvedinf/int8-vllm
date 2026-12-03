@@ -7,12 +7,16 @@ KSDraftMinerMixin injected into the workers, prefills each corpus pack as ONE
 request (the engine's own chunk-carry computes every position's KV with the
 true prefix), and assembles a ksdraft store-v2 directory:
 
-    <out>/k_codes.bin  int8   (rows, taps, 1024)
-    <out>/k_scales.bin fp16   (rows, taps, 8)
+    <out>/k_codes.bin  int8   (rows, taps, kv_dim)      kv_dim = n_kv_heads * 128
+    <out>/k_scales.bin fp16   (rows, taps, n_kv_heads)   one g128 scale per head
     <out>/v_codes.bin, v_scales.bin
-    <out>/topk_ids.pt  int32  (rows, 32)   raw-logit top-32, global merge
-    <out>/topk_probs.pt fp16  (rows, 32)   exp(logit - logsumexp(full vocab))
     <out>/boundaries.pt, meta.json
+
+Taps, KV geometry and mining depth come from a target adapter
+(vllm/v1/worker/gpu/spec_decode/ksdraft/targets.py): --adapter inkling-2-mini
+(default) or flint-1-1, or a JSON file with the same fields. --dtype bfloat16
+mines from the unquantized BF16 checkpoint (the PTQR teacher) while the KV
+seam stays the serving int8_block_g128 grid.
 
 Usage:
   PYTHONPATH=$PWD:$PWD/../int8-aiter .venv/bin/python \
@@ -29,7 +33,6 @@ from pathlib import Path
 import numpy as np
 import torch
 
-TAPS = ((4, 0), (10, 2), (16, 2), (22, 0))
 TOPK = 32
 PACK = 1_048_576
 
@@ -53,7 +56,7 @@ def build_llm(args):
     return LLM(
         model=args.model,
         tensor_parallel_size=args.tp,
-        dtype="float16",
+        dtype=args.dtype,
         kv_cache_dtype="int8_block_g128",
         max_model_len=args.max_model_len,
         max_num_batched_tokens=args.mnbt,
@@ -68,19 +71,29 @@ def build_llm(args):
 
 
 def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
-              heads_total: int, meta_src: dict) -> None:
-    """Assemble one pack's rank shards into the store layout."""
+              adapter: dict, meta_src: dict) -> None:
+    """Assemble one pack's rank shards into the store layout.
+
+    Every tap of one rank holds ``heads_total // world`` KV head shards of
+    ``head_size`` int8 codes plus ``groups`` fp16 scales per token.
+    """
+    taps = [tuple(t) for t in adapter["kv_taps"]]
+    heads_total = adapter["n_kv_heads"]
+    head_size = adapter["kv_head_size"]
+    groups = adapter["kv_head_size"] // adapter["kv_group"]
+    kv_dim = adapter["kv_dim"]
+    vocab_shard = adapter["vocab_size"] // world
     out_root.mkdir(parents=True, exist_ok=True)
 
     def openw(name):
         return open(out_root / name, "wb")
 
     kc_all, ks_all, vc_all, vs_all = [], [], [], []
-    for tap in TAPS:
+    for tap in taps:
         # rank files: tap{li}_{pi}_rank{r}_{kc,ks,vc,vs}.bin
         heads = heads_total // world
-        row_bytes = {"kc": heads * 128, "vc": heads * 128,
-                     "ks": heads * 2, "vs": heads * 2}
+        row_bytes = {"kc": heads * head_size, "vc": heads * head_size,
+                     "ks": heads * groups * 2, "vs": heads * groups * 2}
         shard = {}
         for r in range(world):
             base = pack_dir / f"tap{tap[0]}_{tap[1]}_rank{r}"
@@ -103,26 +116,26 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
                     dtype=np.int8 if st in ("kc", "vc") else np.float16)
         n = rows
         kc = np.concatenate(
-            [shard[r]["kc"].reshape(n, heads, 128) for r in range(world)],
-            axis=1).reshape(n, heads_total * 128)
+            [shard[r]["kc"].reshape(n, heads, head_size) for r in range(world)],
+            axis=1).reshape(n, kv_dim)
         vc = np.concatenate(
-            [shard[r]["vc"].reshape(n, heads, 128) for r in range(world)],
-            axis=1).reshape(n, heads_total * 128)
+            [shard[r]["vc"].reshape(n, heads, head_size) for r in range(world)],
+            axis=1).reshape(n, kv_dim)
         ks = np.concatenate(
-            [shard[r]["ks"].reshape(n, heads) for r in range(world)],
-            axis=1)                                     # (n, heads_total)
+            [shard[r]["ks"].reshape(n, heads, groups) for r in range(world)],
+            axis=1)                           # (n, heads_total, groups)
         vs = np.concatenate(
-            [shard[r]["vs"].reshape(n, heads) for r in range(world)],
+            [shard[r]["vs"].reshape(n, heads, groups) for r in range(world)],
             axis=1)
         kc_all.append(kc)
         vc_all.append(vc)
         ks_all.append(ks.astype(np.float16))
         vs_all.append(vs.astype(np.float16))
     # store v2 is row-major: (rows, taps, dim) with all taps per row
-    kc = np.stack(kc_all, axis=1).reshape(rows, len(TAPS), 1024)
-    vc = np.stack(vc_all, axis=1).reshape(rows, len(TAPS), 1024)
-    ks = np.stack(ks_all, axis=1).reshape(rows, len(TAPS), 8)
-    vs = np.stack(vs_all, axis=1).reshape(rows, len(TAPS), 8)
+    kc = np.stack(kc_all, axis=1).reshape(rows, len(taps), kv_dim)
+    vc = np.stack(vc_all, axis=1).reshape(rows, len(taps), kv_dim)
+    ks = np.stack(ks_all, axis=1).reshape(rows, len(taps), heads_total * groups)
+    vs = np.stack(vs_all, axis=1).reshape(rows, len(taps), heads_total * groups)
     for name, arr in (("k_codes.bin", kc), ("k_scales.bin", ks),
                       ("v_codes.bin", vc), ("v_scales.bin", vs)):
         with open(out_root / name, "wb") as f:
@@ -144,8 +157,11 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
             if have > want:
                 with open(path, "r+b") as fh:
                     fh.truncate(want)
-        ids_r.append(np.fromfile(ids_path, dtype=np.int32)
-                     .reshape(-1, TOPK))
+        # The LM head hook sees this rank's vocab shard; make the ids global.
+        ids_r.append(
+            np.fromfile(ids_path, dtype=np.int32).reshape(-1, TOPK)
+            + np.int32(r * vocab_shard)
+        )
         val_r.append(np.fromfile(val_path, dtype=np.float32)
                      .reshape(-1, TOPK))
         lse_r = np.fromfile(lse_path, dtype=np.float32)
@@ -165,11 +181,15 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
                out_root / "boundaries.pt")
     (out_root / "meta.json").write_text(json.dumps({
         "source": meta_src.get("source"), "corpus": meta_src.get("corpus"),
-        "tokens": int(rows), "taps": [t[0] for t in TAPS], "topk": TOPK,
+        "tokens": int(rows), "taps": [t[0] for t in taps], "topk": TOPK,
         "format": "ksdraft-kv-int8-v2",
-        "kv_grid": "int8_block_g128 codes+scales (cache-resident: post "
-                   "short-conv, K clip, V RMSNorm)",
-        "codes_dtype": "int8", "scales_dtype": "fp16", "group": 128,
+        "kv_grid": "int8_block_g128 codes+scales, exactly as cached by the "
+                   "served target (Inkling: post short-conv, K clip, V RMSNorm)",
+        "codes_dtype": "int8", "scales_dtype": "fp16",
+        "group": adapter["kv_group"], "kv_dim": kv_dim,
+        "n_kv_heads": heads_total, "kv_head_size": head_size,
+        "target": adapter.get("name"), "architecture": adapter.get("architecture"),
+        "teacher": meta_src.get("teacher"),
         "depth": "engine prefill at full pack length",
     }, indent=2))
 
@@ -178,17 +198,31 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.expanduser(
         "~/models/Inkling-2-Mini-PTQR-W4A8-G128"))
+    ap.add_argument("--adapter", default="inkling-2-mini",
+                    help="target adapter: a known name (inkling-2-mini, "
+                         "flint-1-1) or a JSON file with the adapter fields")
+    ap.add_argument("--dtype", default="float16",
+                    choices=["float16", "bfloat16"],
+                    help="target dtype; bfloat16 serves the unquantized BF16 "
+                         "checkpoint as the teacher (PTQR's target)")
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--packs", type=int, default=5)
     ap.add_argument("--start-pack", type=int, default=0)
     ap.add_argument("--tp", type=int, default=4)
     ap.add_argument("--mnbt", type=int, default=8192)
-    ap.add_argument("--max-model-len", type=int, default=1_048_576)
+    ap.add_argument("--max-model-len", type=int, default=0,
+                    help="default: the adapter's documented context")
     ap.add_argument("--gpu-mem", type=float, default=0.92)
-    ap.add_argument("--pack-len", type=int, default=PACK)
+    ap.add_argument("--pack-len", type=int, default=0,
+                    help="default: the mining depth (max_model_len - 1)")
     args = ap.parse_args()
     _env_defaults()
+    from vllm.v1.worker.gpu.spec_decode.ksdraft.targets import load_adapter
+    adapter = load_adapter(args.adapter).to_dict()
+    if not args.max_model_len:
+        args.max_model_len = int(adapter["max_model_len"])
+    args.pack_len = args.pack_len or min(PACK, args.max_model_len - 1)
 
     corpus = Path(args.corpus)
     tokens = torch.load(corpus / "tokens.pt", weights_only=True).long()
@@ -214,7 +248,8 @@ def main() -> int:
         pack_dir.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
         info = llm.collective_rpc("ksdraft_miner_setup",
-                                  args=(str(pack_dir), list(TAPS)))
+                                  args=(str(pack_dir), adapter["kv_taps"],
+                                        adapter))
         sp = SamplingParams(max_tokens=1, temperature=1.0, top_p=1.0,
                             top_k=-1, prompt_logprobs=1,
                             ignore_eos=True, detokenize=False)
@@ -223,8 +258,9 @@ def main() -> int:
         llm.collective_rpc("ksdraft_miner_finish")
         print(f"pack {i}: mined {rows:,} rows in {time.time() - t0:.0f}s "
               f"({info})", flush=True)
-        join_pack(pack_dir, out / f"pack{i}", rows, args.tp, 8,
-                  {"source": meta_src.get("source"), "corpus": str(corpus)})
+        join_pack(pack_dir, out / f"pack{i}", rows, args.tp, adapter,
+                  {"source": meta_src.get("source"), "corpus": str(corpus),
+                   "teacher": {"model": args.model, "dtype": args.dtype}})
         print(f"pack {i}: store written to {out / f'pack{i}'}", flush=True)
     return 0
 
