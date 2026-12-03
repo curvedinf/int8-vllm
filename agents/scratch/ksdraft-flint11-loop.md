@@ -297,7 +297,17 @@ edge at this peak (iteration 1: lr x4 diverged, baseline recovered only
 as its 4k cosine decayed). Decision: train in 4k-step cosine cycles
 (warm restarts via --resume, --warmup-steps 50 on resume).
 
-### Iteration 2 plan (revised: 4k-step cosine cycles)
+- 4k-cosine cycles alone did NOT fix it (block CE 30 at step 750, same as
+  the 20k runs) — the schedule was not the cause. Root cause: the sampler
+  picked documents uniformly and 71% of all_v2's documents are short
+  fresh-context conversations, so 74% of training windows were short
+  reasoning answers with peaked teacher targets; the model over-sharpened
+  (block CE exploding while argmax acceptance stayed flat, trunk CE rising
+  on both regimes). Iteration 1 sat under that edge at 45%. Fix: documents
+  are sampled by token mass by default (`--doc-sampling tokens`, 25% short
+  windows on all_v2; 36% by raw token share before eligibility).
+
+### Iteration 2 plan (revised: 4k-step cosine cycles, token-mass sampling)
 Four parallel runs, fp32 head dX, baseline LR/schedule, 20k steps, store
 all_v2: (A) resume it1_b ckpt_001999; (B) fresh, block_n 16; (C) fresh,
 block-position-decay 0.9 (flatter offset weights for E); (D) fresh,
