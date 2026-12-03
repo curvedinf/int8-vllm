@@ -16,3 +16,4 @@
 - [Inkling C12 optimization](inkling-c12-optimization.md) records the 2k and 40k workload trials, the frozen numerics and where the paused goal stands.
 - [Flint 1.1 W4A8 handoff](flint-1.1-w4a8-handoff.md) records the converted int4 checkpoint, the TP4 MoE fix and the remaining recipe work.
 - [ksdraft target adapters](ksdraft-target-adapters.md): per-target adapter (taps, KV geometry, hooks) for Inkling and Flint 1.1; Flint taps/teacher decisions; the rank-local vocab-id fix in the deep miner's join.
+- [ksdraft Flint 1.1 loop](ksdraft-flint11-loop.md): train/serve audit, initial decisions, training-throughput work (2.7x), and the train/analyze/correct loop state toward high-2's acceptance.

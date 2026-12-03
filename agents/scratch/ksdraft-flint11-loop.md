@@ -1,0 +1,171 @@
+# ksdraft Flint 1.1: audit, decisions, throughput, improvement loop (2026-12-03)
+
+Goal (user): correct numerics and train/serve alignment for the Flint 1.1
+ksdraft, all initial decisions finished, major training bottlenecks
+optimized, then an indefinite train -> analyze -> correct loop until greedy
+acceptance reaches the high 2's (mean accepted drafts per step, excluding
+the target token).
+
+## Audit of the train/serve contract (every file on the path read)
+
+Path: store (`teacher/mined.py`) -> trainer (`train/__init__.py`) -> model
+(`model/draft.py`, `reuse.py`, `ks3.py`, `spine.py`, `blockconv.py`) ->
+int8 tier (`model/int8_convert.py`, `kernels/linear.py`, `quant.py`,
+`gemm.py`, `ks3_int8.py`, `ks3_triton.py`, `fused_train.py`) -> export
+(`export.py`) -> serving (`int8-vllm/.../ksdraft/speculator.py`,
+`models/ksdraft/proposer.py`) -> mining (`miner.py`, `mine_ksdraft_deep.py`).
+
+Verified aligned (by code reading unless marked measured):
+- Anchor indexing: trainer `ctx = tokens[:seq_len]`, KV stream ends at the
+  anchor (`seq_len-1`), offset j targets `anchor+1+j` with teacher top-k at
+  `anchor+j`, selector/LWR predecessor `anchor+j` == the serving walk
+  (`prev = anchor_tok` at j=0, `first_token` replaces offset 0's output).
+- KV stream geometry: training S = kv_window + seq_len - 1; serving
+  S = kv_window + KSDRAFT_WINDOW - 1; both 1039 at 16. Doc-start clamp by
+  repetition == serving's position-0 clamp.
+- Shared code on both sides: `_forward_codes` attention, `Int8Linear`
+  forward (train/eval same GEMM), `_chunk_logits` head path (`linear_topk`
+  and every loss), `propose_block_tokens`.
+- Borrowed tables: the deployed checkpoint keeps `embed_tokens`/`lm_head`
+  in BF16 (only layer linears quantized) and the recipe serves fp16, so the
+  lent tables are exactly the fp16 training copies.
+- Store row alignment (measured, Inkling regress store): teacher top-1 ==
+  corpus token p+1 on 72.9% of rows (96.7% in top-32), 0.5% at shift -1;
+  no chunk-boundary artifacts.
+- Miner/serving cache decode: byte-identical on real slots, 4/4 ranks
+  (see ksdraft-target-adapters.md).
+
+Found and fixed:
+- `MinedSignals` hard-coded Inkling's KV width (1024 / 8 heads); now reads
+  `kv_dim`, `n_kv_heads`, `kv_head_size`, `group` from the store meta
+  (defaults = Inkling for old stores). `torch.from_file` sizes are element
+  counts (the fp16 scale path had a 2x bug on the first fix).
+- **KS3 trainable forward != serving kernel**: training ran the composed
+  torch path, serving the fused Triton kernel; at the Flint shape they
+  differed on 99.9997% of elements (rel RMS 2.0e-2, max 3.25): the composed
+  path rounds coordinates to fp16 before the LUT index, truncates the
+  Horner quotient to an integer and multiplies in fp16, and its pre-square
+  requant scales per element (`amax(dim=-1)` over the rank axis) where the
+  kernel scales per 128-chart block. Fixed by routing the trainable forward
+  through `project_fused` (now also returns its fp32 coordinates for the
+  VJP): bitwise equal, and 6x faster (60 -> 8.7 ms per cell).
+- fp32 head gradient (`dlog @ W`): now a W8A8 GEMM on a per-token-quantized
+  `dlog` against the transposed g128 head grid (cosine 0.99999, rel err
+  0.5% vs fp32 on real head logits). Gated to n >= 256 rows (below that the
+  grid read dominates: n=64 11 ms int8 vs 9 ms fp32). `KSDRAFT_HEAD_DX_INT8=0`
+  restores fp32.
+
+Known, accepted (documented exceptions):
+- torch's Muon runs its Newton-Schulz in bf16 (reference Muon behaviour);
+  the only bf16 in training.
+- Exported float surfaces (LayerNorms, DSpine, block conv/selector,
+  head_write, block_delta) are fp16-rounded copies of the fp32 masters.
+  Quantify with the export->load parity check before the first serving gate.
+- Fused AdamW8bit sits within 1 ulp of the eager path before requantization
+  (compiler FMA contraction); the 7-bit state amplifies that to <= 1 code
+  per step, which is the optimizer's own resolution (test added).
+
+Open fidelity decision (mining): packs are prefilled as ONE request, so a
+document's first ~kv_window positions carry KV and teacher logits computed
+with the previous documents in context, and `boundaries.pt` holds only the
+pack start (windows cross documents). For short on-policy conversations
+(~600 tokens) that touches most rows. Decision D4 below.
+
+## Initial decisions
+
+- D1 trunk window: `seq_len 16 == KSDRAFT_WINDOW`. The anchor hidden depends
+  only on its own token, its predecessor and the KV stream (no self-attention
+  among draft tokens), so the window length is a cost/signal-density knob,
+  not an alignment one. Serving may lower `KSDRAFT_WINDOW` (e.g. 2) for
+  cheaper draft rounds with identical proposals — validate before use.
+- D2 block head: `block_len 16` offsets; train `block_n 8` first (Inkling
+  train_a recipe), extend to 16 once per-offset quality holds; serve NS=7
+  (`count = min(NS, block_len - 1)`). Re-decide NS from the measured
+  per-offset acceptance curve.
+- D3 tables: borrowed BF16 copies, frozen (`freeze_embeddings`), exact at
+  serve (verified above).
+- D4 document regime: every gate workload has prompts >= 2k tokens (W2) up
+  to 16-32k (W1/W3), and the acceptance gate is greedy at ~4k and ~32k, so
+  the served drafter never sees the clamped short-stream regime. Training
+  windows therefore lie entirely inside a document (`WindowSampler` margin =
+  kv_window - 1); documents are packed into long mining requests that close
+  at document starts (`build_flint11_corpus.py` writes tokens, per-document
+  `boundaries.pt`, `packs.pt`); the join writes the per-document boundaries
+  (`concat_stores_v2.py` offsets them); documents shorter than window +
+  stream (~1.1k tokens) are dropped. The cross-document context inside a
+  pack is a context-regime effect, not an alignment one: the (KV -> logits)
+  pairs are self-consistent within the request that produced them.
+- D5 corpus: on-policy long conversations generated by the BF16 Flint 1.1
+  itself under the served chat template with the W1-style system prompt and
+  tool schemas (T=1.0, top-p 0.95, top-k 20; 256-2048-token turns, 2-6
+  turns), mixed with public long documents (C4, cached locally) — sizes
+  and mix decided after the first iteration's held-out numbers. Public
+  instruction sets (evol-codealpaca, 200-500 tokens/doc) cannot host a
+  window under D4 and are not used as documents.
+- D9 (implemented) offline metric: `offline_acceptance` runs the exact
+  serving walk (`propose_block_tokens`, `first_token` = the teacher's argmax)
+  on held-out documents (`--holdout-frac`, default 5% of documents,
+  `split_documents`), reporting per-offset acceptance and
+  E = sum_k prod_{j<=k} acc(j) every `--accept-every` steps to metrics.jsonl
+  (`acc_k`, `e`, `e_mean`). A random-init drafter scores 0 (sanity).
+- D6 objective: Inkling train_a set (trunk CE, transfer 0.5, block KL 1.0,
+  block CE 0.1, selector 1.0, LWR 1.0, KL 0.2, WTV 0.5, position decay 0.8).
+- D7 optimizer: split Muon + AdamW8bit (fused CUDA step), peak_lr 1.5e-4,
+  muon_lr 1e-3, cosine, warmup 10, clip 1.0.
+- D8 INT8-everything including the head gradient GEMM (D8 = the int8 dX).
+- D9 offline metric: per-offset top-1 agreement with the teacher's argmax
+  on held-out windows and the greedy expected accepted length
+  E = sum_k prod_{j<=k} acc(j); the serving gate is the recipe's C12 greedy
+  bench (acceptance within +-1pt doctrine) once a checkpoint is worth it.
+
+## Training throughput at the Flint shape (B=64, seq 16, bn 8, 460.6M trainable)
+
+Machine: 1x MI100 (gfx908), fork venv (torch 2.13 rocm7.14, Triton 3.8),
+HIP graph replay for kernel timings, torch.profiler for step attribution.
+
+| phase | before | after | cause |
+| --- | ---: | ---: | --- |
+| forward | 521 ms | 147 ms | KS3 composed -> fused kernel (bitwise serving numerics) |
+| losses | 189 ms | 144 ms | W8A8 tile selection per shape |
+| backward | 1997 ms | 634 ms | attention per-(b,h) loop -> batched score GEMM + batched STE; int8 head dX; tiles |
+| optimizer | 416 ms | 248 ms | fused AdamW8bit (183 -> ~19 ms); Muon 225 ms remains |
+| data | 109 ms | (prefetched) | one-batch-ahead store gather on a worker |
+| **step** | **3232 ms (315 tok/s)** | **~1180 ms (~870 tok/s)** | 2.7x |
+
+Tile sweep (bitwise identical across configs): head chunk 128x150144 K2048
+4.02 -> 2.55 ms (BM128 BN128 w8 s2); adapter 66500x256 K512 0.75 -> 0.42
+(BM64 BN256 w8 s2); projection 1024x2048 K2048 0.39 -> 0.22 (BM16 BN64 w4
+s1); ks3 down/dup keep the default; ks3 ddown 5.59 -> 3.82 (BM128 BN128 w8
+s2); ks3 up (K=22016) 4.82 -> 3.07 (BM64 BN256 w8 s2). Attention scores,
+1024 launches of 128x1039 K64: 16.9 ms -> 4.26 ms batched (3D grid).
+
+Remaining candidates (not done): KS3 backward VJP fusion (~282 ms/step, 4 x
+70 ms of torch elementwise + requantizations), Muon batching over
+same-shaped matrices (~225 ms), the attention softmax/value path in fp32.
+
+Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
+`KSDRAFT_PREFETCH=0`, `KSDRAFT_PACK_PER_MICRO=1`.
+
+## Loop protocol
+
+1. Train N steps from the current checkpoint (`ksdraft train --stage distill
+   --kv-store <store> --seq-len 16 --block-n 8|16 ...`).
+2. Offline eval on held-out documents: per-offset top-1 agreement, E,
+   per-tap/per-layer sanity; compare with the previous iteration.
+3. When E is worth serving: export (`--share-vocab --dtype int8`), boot the
+   Flint recipe with `SPEC_METHOD=ksdraft KSDRAFT_DIR=<export> NS=7`, run the
+   C12 greedy acceptance gate, record the ledger row.
+4. Corrective decision (data, objective, shape, NS, schedule) -> step 1.
+
+## Loop log
+
+(iterations appended below)
+
+## Open items
+
+- Build the first corpus (D5: C4 long docs + BF16 on-policy conversations),
+  mine it against the BF16 teacher, run training iteration 1.
+- Export -> load parity measurement at the Flint shape.
+- Short-prompt regime (clamped streams) is untrained by D4; add a small
+  short-prompt on-policy shard later if short prompts matter at serve.
+- The speculator's Flint path has never run in serving (no export yet).

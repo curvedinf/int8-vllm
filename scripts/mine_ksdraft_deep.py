@@ -71,11 +71,14 @@ def build_llm(args):
 
 
 def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
-              adapter: dict, meta_src: dict) -> None:
+              adapter: dict, meta_src: dict, doc_starts=None) -> None:
     """Assemble one pack's rank shards into the store layout.
 
     Every tap of one rank holds ``heads_total // world`` KV head shards of
     ``head_size`` int8 codes plus ``groups`` fp16 scales per token.
+    ``doc_starts``: document starts inside the pack (corpus offsets relative
+    to the pack); written as the store's boundaries so training windows stay
+    inside a document.
     """
     taps = [tuple(t) for t in adapter["kv_taps"]]
     heads_total = adapter["n_kv_heads"]
@@ -177,7 +180,9 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
     torch.save(torch.from_numpy(top_ids.astype(np.int64)),
                out_root / "topk_ids.pt")
     torch.save(torch.from_numpy(probs), out_root / "topk_probs.pt")
-    torch.save(torch.tensor([0], dtype=torch.long),
+    bounds = sorted({0, *map(int, doc_starts or [])})
+    bounds = [b for b in bounds if 0 <= b < rows]
+    torch.save(torch.tensor(bounds, dtype=torch.long),
                out_root / "boundaries.pt")
     (out_root / "meta.json").write_text(json.dumps({
         "source": meta_src.get("source"), "corpus": meta_src.get("corpus"),
@@ -187,6 +192,7 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
                    "served target (Inkling: post short-conv, K clip, V RMSNorm)",
         "codes_dtype": "int8", "scales_dtype": "fp16",
         "group": adapter["kv_group"], "kv_dim": kv_dim,
+        "vocab_size": adapter["vocab_size"],
         "n_kv_heads": heads_total, "kv_head_size": head_size,
         "target": adapter.get("name"), "architecture": adapter.get("architecture"),
         "teacher": meta_src.get("teacher"),
@@ -237,12 +243,26 @@ def main() -> int:
     # prompt + 1 sampled token must fit max_model_len; the engine caps the
     # deployment at the model card's 1,048,576, so each pack mines that-1 rows
     pack_rows = min(args.pack_len, args.max_model_len - 1)
+    # the corpus may carry pack extents aligned to document starts
+    extents = None
+    ppath = corpus / "packs.pt"
+    if ppath.exists():
+        extents = torch.load(ppath, weights_only=True).long().tolist()
+    n_packs = len(extents) if extents else args.packs
     total = min(tokens.numel(), args.packs * pack_rows)
-    for i in range(args.start_pack, args.packs):
-        lo = i * pack_rows
-        hi = min(lo + pack_rows, total)
-        if hi - lo < 1024:
-            break
+    for i in range(args.start_pack, n_packs):
+        if extents:
+            lo, hi = (int(extents[i][0]), int(extents[i][1])) if i < len(extents) else (None, None)
+            if lo is None or hi - lo < 1024:
+                break
+            if hi - lo > args.max_model_len - 1:
+                raise SystemExit(f"pack {i} ({hi - lo} tokens) exceeds max_model_len-1; "
+                                 f"rebuild the corpus with --pack-tokens <= {args.max_model_len - 1}")
+        else:
+            lo = i * pack_rows
+            hi = min(lo + pack_rows, total)
+            if hi - lo < 1024:
+                break
         rows = hi - lo
         pack_dir = packs_root / f"pack{i}"
         pack_dir.mkdir(parents=True, exist_ok=True)
@@ -258,9 +278,15 @@ def main() -> int:
         llm.collective_rpc("ksdraft_miner_finish")
         print(f"pack {i}: mined {rows:,} rows in {time.time() - t0:.0f}s "
               f"({info})", flush=True)
+        doc_bounds = None
+        bpath = corpus / "boundaries.pt"
+        if bpath.exists():
+            cb = torch.load(bpath, weights_only=True).long()
+            doc_bounds = (cb[(cb > lo) & (cb < hi)] - lo).tolist()
         join_pack(pack_dir, out / f"pack{i}", rows, args.tp, adapter,
                   {"source": meta_src.get("source"), "corpus": str(corpus),
-                   "teacher": {"model": args.model, "dtype": args.dtype}})
+                   "teacher": {"model": args.model, "dtype": args.dtype}},
+                  doc_starts=doc_bounds)
         print(f"pack {i}: store written to {out / f'pack{i}'}", flush=True)
     return 0
 
