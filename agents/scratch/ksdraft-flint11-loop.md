@@ -159,7 +159,33 @@ Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
 
 ## Loop log
 
-(iterations appended below)
+### Data status (2026-12-03)
+- C4 web documents: `ksdraft/runs/flint11_corpus/c4_v1` — 8.0M tokens,
+  3,470 documents (>= 1.2k tokens, capped 8.2k), 33 packs <= 254k tokens.
+- On-policy (BF16 teacher served with `VLLM_API_KEY=recipe-local VLLM_FS_GPU=0
+  MODEL_DIR=~/models/flint-v1.1-bf16 DTYPE=bfloat16 SPEC=0`; the direct-IO
+  path reads the BF16 checkpoint at ~200 s/shard — 50 min — so it is off):
+  `ksdraft/runs/onpolicy_flint11/shard0.jsonl`, kinds w1/w2/w3/short, exact
+  served token streams (client-rendered prompt ids verified token-identical
+  to the server + the server's `token_ids`). Teacher throughput at C12 is
+  ~246 tok/s aggregate (~20 tok/s per stream), so the first shard is stopped
+  around half of the plan (~0.5k w1, 0.35k w2, 0.1k w3, 1.3k short); the
+  multi-turn phase is deferred. Flint reasons: generated turns are mostly
+  `<think>` text, terminated by `<|user|>` (included in the stream).
+- Mining: `agents/tmp/mine_flint11.sh` (on-policy long packed, short as
+  fresh-context requests via --per-doc-requests, C4 packed; concatenated
+  into `runs/flint11_signals/all_v1` with the aligned tokens.pt).
+- Page-cache budget: ~45 GB available; the iteration-1 store is kept near
+  10-12M tokens (~40-48 GB) so window gathers stay in RAM. The gather per
+  window is a contiguous ~2 MB per file, so misses are sequential reads.
+- Training launcher: `agents/tmp/train_flint11.sh <name> <gpu> <steps>`
+  (one MI100 per run; four runs can share the store across the four GPUs).
+
+### Iteration plan
+1. ~10k steps, B=64, seq 16, block 8, acceptance proxy every 250 steps on
+   256 held-out windows (regime-split). Read: per-offset decay, E, the
+   short-vs-long gap, loss curves; then decide data mix / block_n / lr /
+   schedule for iteration 2.
 
 ## Open items
 
