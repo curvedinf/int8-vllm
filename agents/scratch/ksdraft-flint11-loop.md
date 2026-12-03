@@ -58,12 +58,27 @@ Found and fixed:
 Known, accepted (documented exceptions):
 - torch's Muon runs its Newton-Schulz in bf16 (reference Muon behaviour);
   the only bf16 in training.
-- Exported float surfaces (LayerNorms, DSpine, block conv/selector,
-  head_write, block_delta) are fp16-rounded copies of the fp32 masters.
-  Quantify with the export->load parity check before the first serving gate.
 - Fused AdamW8bit sits within 1 ulp of the eager path before requantization
   (compiler FMA contraction); the 7-bit state amplifies that to <= 1 code
   per step, which is the optimizer's own resolution (test added).
+- The reuse attention is non-deterministic run to run (~5e-5 relative per
+  layer on identical input; FFN and projections are deterministic) — the
+  einsum/bmm reduction order. Harmless for acceptance; proposals are not
+  bit-reproducible.
+
+Export audit (export -> load_export at the Flint shape, measured with
+non-degenerate weights because random-init models are near-identity):
+- **Shared-vocab exports dropped `transfer_C` and the loader rebuilt it as
+  zeros**, while every layer injection and the head's last-write refinement
+  read it at every serving step — a real serving defect (it would have hit
+  the Inkling export too). Now shipped unless exactly the unit-norm lent
+  embedding (`transfer_rebuild=embedding`, rebuilt by the loader); the
+  loader refuses artifacts that do neither. The fallback table is computed
+  after the borrowed embedding is copied in, so it is rebuildable.
+- Int8 exports keep float surfaces in fp32 (fp16 rounding moved hidden
+  states ~2%); the earlier fp16 export was the first parity signal.
+- Final parity: int8 codes and scales identical, deterministic components
+  bit-equal, proposals agree on all 64 x 9 positions.
 
 Open fidelity decision (mining): packs are prefilled as ONE request, so a
 document's first ~kv_window positions carry KV and teacher logits computed
@@ -189,9 +204,8 @@ Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
 
 ## Open items
 
-- Build the first corpus (D5: C4 long docs + BF16 on-policy conversations),
-  mine it against the BF16 teacher, run training iteration 1.
-- Export -> load parity measurement at the Flint shape.
+- Mining iteration-1 data (on-policy long/short + 16 C4 packs), then
+  training iteration 1.
 - Short-prompt regime (clamped streams) is untrained by D4; add a small
   short-prompt on-policy shard later if short prompts matter at serve.
 - The speculator's Flint path has never run in serving (no export yet).
