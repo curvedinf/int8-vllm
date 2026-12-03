@@ -71,14 +71,17 @@ def build_llm(args):
 
 
 def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
-              adapter: dict, meta_src: dict, doc_starts=None) -> None:
+              adapter: dict, meta_src: dict, doc_starts=None,
+              fresh_context: bool = False) -> None:
     """Assemble one pack's rank shards into the store layout.
 
     Every tap of one rank holds ``heads_total // world`` KV head shards of
     ``head_size`` int8 codes plus ``groups`` fp16 scales per token.
     ``doc_starts``: document starts inside the pack (corpus offsets relative
     to the pack); written as the store's boundaries so training windows stay
-    inside a document.
+    inside a document. ``fresh_context``: every document was its own request
+    (no text before it in the context), recorded as margin 0 per boundary in
+    ``boundary_margins.pt`` so windows may start at the document start.
     """
     taps = [tuple(t) for t in adapter["kv_taps"]]
     heads_total = adapter["n_kv_heads"]
@@ -184,6 +187,9 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
     bounds = [b for b in bounds if 0 <= b < rows]
     torch.save(torch.tensor(bounds, dtype=torch.long),
                out_root / "boundaries.pt")
+    if fresh_context:
+        torch.save(torch.zeros(len(bounds), dtype=torch.long),
+                   out_root / "boundary_margins.pt")
     (out_root / "meta.json").write_text(json.dumps({
         "source": meta_src.get("source"), "corpus": meta_src.get("corpus"),
         "tokens": int(rows), "taps": [t[0] for t in taps], "topk": TOPK,
@@ -222,6 +228,9 @@ def main() -> int:
     ap.add_argument("--gpu-mem", type=float, default=0.92)
     ap.add_argument("--pack-len", type=int, default=0,
                     help="default: the mining depth (max_model_len - 1)")
+    ap.add_argument("--per-doc-requests", action="store_true", default=False,
+                    help="submit every document in a pack as its own request "
+                         "(fresh context), rows in document order")
     args = ap.parse_args()
     _env_defaults()
     from vllm.v1.worker.gpu.spec_decode.ksdraft.targets import load_adapter
@@ -273,7 +282,7 @@ def main() -> int:
         sp = SamplingParams(max_tokens=1, temperature=1.0, top_p=1.0,
                             top_k=-1, prompt_logprobs=1,
                             ignore_eos=True, detokenize=False)
-        llm.generate([{"prompt_token_ids": tokens[lo:hi].tolist()}],
+        llm.generate([{"prompt_token_ids": piece} for piece in pieces],
                      sp, use_tqdm=False)
         llm.collective_rpc("ksdraft_miner_finish")
         print(f"pack {i}: mined {rows:,} rows in {time.time() - t0:.0f}s "
@@ -283,10 +292,21 @@ def main() -> int:
         if bpath.exists():
             cb = torch.load(bpath, weights_only=True).long()
             doc_bounds = (cb[(cb > lo) & (cb < hi)] - lo).tolist()
+        if args.per_doc_requests and doc_bounds:
+            # one fresh-context request per document, submitted in order;
+            # max_num_seqs=1 keeps the rows contiguous and positional
+            pieces = []
+            cuts = [0, *doc_bounds, rows]
+            for a, b in zip(cuts[:-1], cuts[1:]):
+                if b > a:
+                    pieces.append(tokens[lo + a:lo + b].tolist())
+        else:
+            pieces = [tokens[lo:hi].tolist()]
         join_pack(pack_dir, out / f"pack{i}", rows, args.tp, adapter,
                   {"source": meta_src.get("source"), "corpus": str(corpus),
                    "teacher": {"model": args.model, "dtype": args.dtype}},
-                  doc_starts=doc_bounds)
+                  doc_starts=doc_bounds,
+                  fresh_context=bool(args.per_doc_requests and doc_bounds))
         print(f"pack {i}: store written to {out / f'pack{i}'}", flush=True)
     return 0
 
