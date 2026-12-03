@@ -277,11 +277,13 @@ Logs `agents/tmp/train_flint11_it1_*.log`; report with
 `python agents/tmp/loop_report.py /home/curved/ksdraft/runs/flint11_it1_{a,b,c,d}`.
 
 ### Data phase for iteration 2 (13:38-15:20 UTC)
-`agents/tmp/gen_flint11.sh shard1 1200 600 5000 12 100`: BF16 teacher at
-TP4, ~100 conversations/min; 1,200 W1-shaped, 600 W2-shaped, 5,000 short
-(= witness regime) conversations, seed 12, ~5.7M stream tokens. Then mine
-(short per-doc, long packed; `mine_flint11.sh` with SKIP_LONG... adapt to
-shard1) and concat into all_v2 (~8.5M tokens).
+`agents/tmp/gen_flint11.sh shard1 1200 600 5000 12 100` (BF16 teacher at
+TP4): 6,800 conversations, 4.15M stream tokens in 101 min (~68/min):
+5,000 short (witness regime, 1.31M tokens, 4,871 fresh-context docs),
+1,200 W1-shaped, 600 W2-shaped (2.83M tokens, 12 packs). Mining
+(`agents/tmp/mine_flint11_v2.sh 6`, 15:21 UTC): short2 fully (~1 min per
+100k-token pack) + 6 long2 packs (~8.5 min each) -> `all_v2` = all_v1 +
+new packs (~5.7M tokens, expected ~16:45 UTC).
 
 ### Iteration 2 plan
 Four parallel runs, fp32 head dX, baseline LR/schedule, 20k steps, store
