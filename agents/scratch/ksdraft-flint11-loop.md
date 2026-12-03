@@ -231,6 +231,30 @@ Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
 - Throughput with the fused VJP on: step ~1.25 s at B=64 (820 tok/s);
   BatchedMuon is not faster than torch's (102 vs 105 ms) and stays opt-in.
 
+### Iteration 1 findings (12:50 UTC)
+- **Int8 head gradient disabled** (`KSDRAFT_HEAD_DX_INT8` default off): on the
+  150k-way softmax the per-token g128 codes of `dlog` zero every entry outside
+  the target token's group, so the trunk/block gradient lost most of its
+  mass; the cosine test on a near-uniform random model could not see it.
+  Measured at step 249 with everything else equal: block CE 16.5 (int8 dX)
+  vs 8.1 (fp32 dX), trunk CE 9.6 vs 6.7.
+- Fused VJP and fused AdamW8bit exonerated at the same horizon: toggling
+  either off gives 9.8/16.6 and 9.5/16.2 (= the int8-dX baseline).
+- Every run's loss then rose right after the 200-step warmup peak (block CE
+  8 -> 12 by step 500 even with fp32 dX; it1_d at lr 6e-4 reached 59) — the
+  second factor is the LR/schedule: the Inkling recipe decayed from step 10
+  over 3000 steps, the 10k-step cosine holds the peak for thousands.
+  Bracket running with fp32 dX: it1_b baseline (1.5e-4/1e-3, warmup 200),
+  it1_e LR/3 (5e-5/3e-4), it1_f LR/10 (1.5e-5/1e-4), it1_g Inkling-style
+  (peak 1.5e-4, warmup 10, 3000-step cosine).
+- The fresh Flint model starts at CE 66 (Inkling started at 7): the
+  identity-block init through the borrowed tables is not a good predictor
+  here (untied tables); worth a look later, not a blocker.
+- Also: `--roll-every` default 300 s wrote a 6.4 GB rolling checkpoint per
+  run every 5 min (plus 6.4 GB per 500 steps) through an HDD-backed bcache;
+  the launcher now uses --roll-every 1800 --save-every 1000. Four
+  concurrent runs step at ~2.1-2.7 s (1.25 s alone; I/O + host contention).
+
 ### Iteration 1 (launched 11:50 UTC after two data-loading fixes, four GPUs)
 - Two loader defects fixed before the runs could start: (1) `MinedSignals`
   loaded the store with `torch.from_file(shared=False)`, which copies each
