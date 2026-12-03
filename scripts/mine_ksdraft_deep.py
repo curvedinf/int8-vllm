@@ -63,6 +63,11 @@ def build_llm(args):
         max_num_seqs=1,
         gpu_memory_utilization=args.gpu_mem,
         enforce_eager=True,
+        # Prefix caching must be off: a cache hit skips recomputing the
+        # request's leading blocks, so their rows are never captured and every
+        # later row shifts (packs after the first were misaligned until this
+        # was found, 2026-12-03).
+        enable_prefix_caching=False,
         worker_extension_cls=(
             "vllm.v1.worker.gpu.spec_decode.ksdraft.miner.KSDraftMinerMixin"
         ),
