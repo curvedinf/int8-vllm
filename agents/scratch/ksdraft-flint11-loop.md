@@ -345,6 +345,51 @@ Cycle 2: resume it2_a and it2_c; re-bracket LR (3e-4/2e-3 and 6e-4/4e-3,
 fresh) because iteration 1's bracket ran with the int8 head gradient still
 on and its divergence was that bug, not the LR.
 
+### Root cause of the ~0.19 offset-1 ceiling: the drafter is position-blind (22:20 UTC)
+Measured on it2_a ckpt_003999 (agents/tmp/kv_ablation.py, CPU, 32 held-out
+windows per regime, block CE at offsets 0/1/2 against the corpus tokens):
+
+| short-answer regime (witness) | trunk CE | block CE |
+| --- | ---: | --- |
+| true KV stream | 5.88 | 4.95 / 6.69 / 7.49 |
+| slots permuted inside the band (same multiset) | 5.87 | 4.95 / 6.68 / 7.50 |
+| another window's stream | 7.49 | 6.88 / 7.17 / 8.34 |
+| anchor slot only | 8.41 | 7.24 / 7.73 / 8.89 |
+
+Same picture on the long regime. The KV content carries ~1.9 nats; the slot
+ORDER carries nothing (0.01 nats). Cause: Flint's global-attention layers
+are NoPE (`no_rope_layer_indices: [0,1,5,...,45,48]` — exactly the tapped
+{5,17,29,41}; `vllm/models/flint/model.py` "full layers use no RoPE"), so
+their cached K are position-free content, and the reuse attention applies no
+rotary of its own (`q_proj` and `k_adapter` are plain linear; the trunk has
+no positional embedding either). The anchor's view of its 1,024-token context
+is an unordered bag plus the 2-gram (anchor embedding + DSpine prev-token
+injection) — bigram-level acceptance is what a bag-of-context model gets.
+The "no positional handling" deviation from DFly2 (which uses matched RoPE)
+was made for Inkling, whose K are RoPE'd; for Flint it removed the only
+position signal. The Inkling reuse draft never had a recorded acceptance
+number, so this was never caught.
+
+Diagnostic defect found on the way: both CPU diagnostics indexed the
+teacher top-1 one position too far (`ti[:, seq + k]` instead of
+`ti[:, seq - 1 + k]`), so their "acc" columns were chance-level; the CE
+columns were right. Fixed in kv_ablation.py and regime_ce.py.
+
+Decision D10: rotary embedding on the reuse attention (`kv_rope_theta`,
+the drafter's own theta over head_size frequencies, query at its stream
+index and adapted key at the slot's, so scores depend on slot - query
+only; applied before the per-head int8 quantization so the STE flows
+through it; no parameters, so existing checkpoints resume). Default 0 keeps
+older exports and Inkling bit-identical. Code: ksdraft `config.py`
+(`kv_rope_theta`, in `summary()`), `model/reuse.py` (`_rope`/`_rel_pos` in
+the codes, streams and windows paths), `cli.py` (`--kv-rope-theta`),
+`export.py` (`load_export` reads it); tests `tests/test_reuse_rope.py`
+(theta 0 is permutation-invariant, theta > 0 senses order, stream == window
+path, scores relative-only, export roundtrip, int8 codes path trains on
+GPU). A/B: it3_r = it3_a's exact recipe (resume it2_a ckpt_003999, lr
+1.5e-4 / muon 1e-3, warmup 50, 4k cosine, all_v2) + theta 10000 on GPU 1;
+it3_c (decay 0.9, lost in cycle 1) stopped to free the card.
+
 ## Open items
 
 - First real serving gate after iteration 2; the production harness now
