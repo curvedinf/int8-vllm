@@ -4,8 +4,9 @@
 #
 # Stack (see docs/recipes/flint.md):
 #   - target: Flint 1.1 int4 weights in the fork's W4A8 G128 layout
-#     (<models>/Flint-1.1-W4A8-G128), converted from the MLX int4 export
-#     RecursiveSI/flint-v1.1-int4 by scripts/convert_flint_mlx_int4_to_w4a8.py.
+#     (<models>/Flint-1.1-W4A8-G128), quantized from the BF16 checkpoint
+#     RecursiveSI/flint-v1.1 by scripts/convert_flint_bf16_to_w4a8.py (the
+#     basis for a PTQR rung).
 #     quant_method hy4_neuqi: HY4Linear dense projections and HY4Experts
 #     routed experts (int4 weights, fp16 scale/zero per 128-group, int8
 #     activations), the same kernels as the Inkling 2 Mini and HY4 models.
@@ -139,7 +140,8 @@ PY
     --host "$HOST" --port "$PORT"
     --pipeline-parallel-size "${MI100_PP_SIZE:-1}" --tensor-parallel-size "${TPS:-4}"
     --max-num-seqs "${C:-12}"
-    --dtype float16
+    # DTYPE=bfloat16 serves the unquantized BF16 checkpoint as a reference.
+    --dtype "${DTYPE:-float16}"
     --max-model-len "${MAXLEN:-524288}"
     --max-num-batched-tokens "${MNBT:-2048}"
     --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.90}"
@@ -233,7 +235,7 @@ PY
     fi
     _launch=(rocprofv3 --kernel-trace -f csv -d "$_pdir" "${_period[@]}" --)
   fi
-  "${_launch[@]}" "${ROOT_DIR}/.venv/bin/python" "${args[@]}" &
+  "${_launch[@]}" "${ROOT_DIR}/.venv/bin/python" "${args[@]}" "$@" &
   child=$!
   wait "$child"
 }
@@ -249,7 +251,7 @@ case "${1:-status}" in
     ;;
   start)
     if alive; then echo 'Flint supervisor is already running'; exit 0; fi
-    nohup setsid bash "$0" supervise >> "${LOG_DIR}/server.log" 2>&1 < /dev/null &
+    nohup setsid bash "$0" supervise "$@" >> "${LOG_DIR}/server.log" 2>&1 < /dev/null &
     for _ in $(seq 1 100); do
       if alive; then
         echo "Flint starting; log: ${LOG_DIR}/server.log"

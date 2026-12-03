@@ -84,8 +84,8 @@ case "$recipe" in
     export KVMEM="${KVMEM:-auto}"
     if [[ "$cards" != 4 ]]; then export MAXLEN="${MAXLEN:-auto}"; fi ;;
   flint)
-    # Flint 1.1 int4 in the fork's W4A8 G128 layout (HY4 kernels), converted
-    # from the MLX export RecursiveSI/flint-v1.1-int4 on first use below. No
+    # Flint 1.1 int4 in the fork's W4A8 G128 layout (HY4 kernels), quantized
+    # from the BF16 checkpoint RecursiveSI/flint-v1.1 on first use below. No
     # draft yet (the GPTQ DFlash2 draft pairs with the 1.0 target).
     export SPEC="${SPEC:-0}"
     if [[ "${FLINT_TARGET:-w4a8}" == gptq ]]; then
@@ -101,8 +101,8 @@ case "$recipe" in
     else
       convert_flint=1
       target=Flint-1.1-W4A8-G128
-      target_repo=RecursiveSI/flint-v1.1-int4
-      target_rev=9f9dcd02462e03e17d9a6c6ecee4885fde852697
+      target_repo=RecursiveSI/flint-v1.1
+      target_rev=db1fdc0fbffecf3b1df4fa2b0d44b75e5237e469
     fi
     if [[ "$cards" != 4 ]]; then export MAXLEN="${MAXLEN:-auto}"; fi ;;
   bolt)
@@ -293,12 +293,12 @@ if [[ -n "$reported_cus" ]]; then export CU_NUM="${CU_NUM:-$reported_cus}"; fi
 models=${MODELS_DIR:-$HOME/models}
 MODEL_DIR=$(resolve_model "${MODEL_DIR:-$models/$target}" "$target_repo" "${MODEL_DIR:-}" "${MODEL_REVISION:-$target_rev}")
 if [[ "${convert_flint:-0}" == 1 && ! -r "$MODEL_DIR/conversion_report.json" ]]; then
-  # First use: MODEL_DIR is the downloaded MLX int4 export. Convert it once
-  # into the fork's W4A8 G128 layout (one idle GPU, about 15 minutes).
+  # First use: MODEL_DIR is the downloaded BF16 checkpoint. Quantize it once
+  # into the fork's W4A8 G128 layout (one idle GPU, about 20 minutes).
   converted=$models/Flint-1.1-W4A8-G128
   if [[ ! -r "$converted/conversion_report.json" ]]; then
-    echo "Converting $MODEL_DIR to $converted (MLX int4 -> W4A8 G128)" >&2
-    "$root/.venv/bin/python" "$root/scripts/convert_flint_mlx_int4_to_w4a8.py" \
+    echo "Quantizing $MODEL_DIR to $converted (BF16 -> W4A8 G128)" >&2
+    "$root/.venv/bin/python" "$root/scripts/convert_flint_bf16_to_w4a8.py" \
       --src "$MODEL_DIR" --out "$converted" >&2
   fi
   MODEL_DIR=$converted

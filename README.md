@@ -29,7 +29,7 @@ have been heavily optimized and tested.
 | --- | --- | --- | --- | --- | --- | --- |
 | Qwen3.8-27B | [INT8 PTQR target](https://huggingface.co/curvedinf/Qwen3.8-27B-GPTQ-INT8-W8A8-GS128-PTQR) + [DFlash2 draft](https://huggingface.co/curvedinf/Qwen3.8-27B-DFlash2-GPTQ-INT8-W8A8-GS128-PTQR) | 8 | 7 | 262,144 | ~1.61M | [Qwen setup](docs/recipes/README.md) |
 | Nemotron 3.5 Bolt 74B-A9B | [Official packed target](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB) + [LiLiCorr draft](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr) | 8 | 7 | 262,144 | ~1.99M | [Bolt setup](docs/recipes/nemotron_bolt.md) |
-| Flint 1.1 | [Flint 1.1 int4](https://huggingface.co/RecursiveSI/flint-v1.1-int4) converted to the fork's W4A8 G128 layout (no draft yet) | 12 | 0 | 524,288 | ~5.8M | [Flint setup](docs/recipes/flint.md) |
+| Flint 1.1 | [Flint 1.1 BF16](https://huggingface.co/RecursiveSI/flint-v1.1) quantized to the fork's W4A8 G128 layout (no draft yet) | 12 | 0 | 524,288 | ~5.8M | [Flint setup](docs/recipes/flint.md) |
 | Hy4-flash | [INT4 NeUQI target](https://huggingface.co/voodooquant/Hy4-flash-INT4-NeUQI) + [DFly2 draft](https://huggingface.co/voodooquant/Hy4-flash-DFly2-INT8-PTQR) | 8 | 7 | 262,144 | ~1.34M | [HY4 setup](docs/recipes/hy4-flash.md) |
 | Inkling 2 Mini | [INT4 PTQR target](https://huggingface.co/voodooquant/Inkling-2-Mini-INT4-PTQR) + [DSpark draft](https://huggingface.co/voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR) | 12 | 7 | 1,048,576 | ~3.79M | [Inkling setup](https://huggingface.co/voodooquant/Inkling-2-Mini-INT4-PTQR#serving) |
 

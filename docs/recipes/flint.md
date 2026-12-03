@@ -1,18 +1,20 @@
 # Serve Flint on MI100
 
-Run Flint 1.1 as a chat and tool-calling API on two, three or four 32 GiB MI100s. Allow about 24 GiB for the upstream [flint-v1.1-int4](https://huggingface.co/RecursiveSI/flint-v1.1-int4) export and about 22 GiB for the converted W4A8 checkpoint the server loads. This revision serves the target alone; the Flint 1.0 DFlash2 draft does not pair with it.
+Run Flint 1.1 as a chat and tool-calling API on two, three or four 32 GiB MI100s. Allow about 75 GiB for the upstream [Flint 1.1 BF16](https://huggingface.co/RecursiveSI/flint-v1.1) checkpoint and about 21 GiB for the quantized W4A8 checkpoint the server loads. This revision serves the target alone; the Flint 1.0 DFlash2 draft does not pair with it.
 
 ## Checkpoint
 
-The server loads Flint 1.1 int4 weights in this fork's W4A8 G128 layout (`quant_method: hy4_neuqi`): nibble-packed int4 weights with an fp16 scale and zero per 128-input group, int8 activations, the same `HY4Linear` / `HY4Experts` kernels as Inkling 2 Mini and HY4. The upstream export is MLX affine int4 with 32-token groups, so the converter dequantizes it exactly and re-fits every matrix to 128 groups:
+The server loads Flint 1.1 int4 weights in this fork's W4A8 G128 layout (`quant_method: hy4_neuqi`): nibble-packed int4 weights with an fp16 scale and zero per 128-input group, int8 activations, the same `HY4Linear` / `HY4Experts` kernels as Inkling 2 Mini and HY4. The checkpoint is quantized directly from the BF16 release; every 128-group gets an affine fit refined by an MSE search over the scale and zero point:
 
 ```bash
-hf download RecursiveSI/flint-v1.1-int4 --local-dir ~/models/flint-v1.1-int4-mlx
-.venv/bin/python scripts/convert_flint_mlx_int4_to_w4a8.py \
-  --src ~/models/flint-v1.1-int4-mlx --out ~/models/Flint-1.1-W4A8-G128
+hf download RecursiveSI/flint-v1.1 --include "model-*.safetensors" "config.json" \
+  "generation_config.json" "chat_template.jinja" "tokenizer.json" "tokenizer_config.json" \
+  --local-dir ~/models/flint-v1.1-bf16
+.venv/bin/python scripts/convert_flint_bf16_to_w4a8.py \
+  --src ~/models/flint-v1.1-bf16 --out ~/models/Flint-1.1-W4A8-G128
 ```
 
-The conversion takes about 15 minutes on one idle GPU and writes `conversion_report.json` with the per-module re-fit error (about 8% relative to the upstream int4 weights: the 32-group codes re-rounded onto a 128-group grid). The launcher downloads and converts the checkpoint on first use. Treat the result as the basis for a PTQR rung: the Inkling and HY4 int4 checkpoints are PTQR-retrained after the same conversion step.
+The conversion takes about 20 minutes on one idle GPU and writes `conversion_report.json` with the per-module error against BF16 (about 9% relative: four bits per 128 inputs with no calibration). Treat the result as the basis for a PTQR rung, which retrains the int4 weights against the BF16 teacher; the Inkling and HY4 int4 checkpoints went through the same step. `scripts/convert_flint_mlx_int4_to_w4a8.py` is an alternative basis built from the MLX int4 export instead. The launcher downloads and quantizes the checkpoint on first use.
 
 ## Docker Compose
 

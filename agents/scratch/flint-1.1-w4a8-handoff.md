@@ -1,4 +1,4 @@
-# Flint 1.1 W4A8 — implementation record (2026-12-02)
+# Flint 1.1 W4A8 — implementation record (2026-12-02/03)
 
 The TP4 MoE fault is fixed. On the same real layer-2 prefill input, each
 of the four MI100 ranks matched the TP1 MoE output to 0.039% relative L2.
@@ -6,6 +6,16 @@ With decode graphs and shared-expert overlap enabled, the raw France
 completion began with “Paris” and the arithmetic chat returned “126”.
 The TP4/C12 serving recipe reproduced both answers and returned a complete
 iterative Fibonacci function using the existing converted checkpoint.
+Basis change (2026-12-03, user decision): the int4 checkpoint is now quantized
+directly from the BF16 checkpoint (`scripts/convert_flint_bf16_to_w4a8.py`,
+`<home>/models/Flint-1.1-W4A8-G128`, ~9.2% relative vs BF16); the
+int4-export-derived artifact is kept as `.int4src`. Measured against the
+served BF16 reference (kld_probe_v2, 52 greedy prompts): KLD median 0.045
+(bf16 basis) vs 0.013 (int4-export basis), 40-char agreement 0/52 vs 1/52 —
+the direct fit is the worse starting point today, so the PTQR rung has more
+to recover; ledger `FLINT_1_1_W4A8_BF16_BASIS_20261203`. The recipe gained a
+`DTYPE` lever and argument forwarding (needed to serve the BF16 reference).
+
 Resumed 2026-12-02 21:30 UTC: the implementation landed in 0396337604 and was
 validated on the production recipe (TP4, C12, fp16, int8_block_g128 KV, graphs):
 coherent greedy output at TP1 quality, micro PASS, battery 4/4, Flint W4A8 MoE
@@ -140,10 +150,11 @@ checkout, `../int8-aiter` and `agents/tmp`; `HIP_VISIBLE_DEVICES` 0..tp-1;
 
 ## Remaining
 
-1. A Flint 1.1 drafter (the GPTQ DFlash2 draft pairs with Flint 1.0); then
+1. PTQR rung for the W4A8 target from the BF16 basis (KLD median 0.045 vs
+   BF16 today; the Inkling/HY4 pipeline: calibrate on the deployed numerics,
+   train, export, gate), then publish the checkpoint.
+2. A Flint 1.1 drafter (the GPTQ DFlash2 draft pairs with Flint 1.0); then
    the draft ledger row.
-2. PTQR rung for the W4A8 target (the re-fit carries ~8.4% relative error
-   vs the upstream int4 weights), then publish the checkpoint.
 
 ## Machine state
 
