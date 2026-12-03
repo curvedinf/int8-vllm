@@ -231,7 +231,15 @@ Switches for A/B: `KSDRAFT_HEAD_DX_INT8=0`, `KSDRAFT_ADAM8BIT_FUSED=0`,
 - Throughput with the fused VJP on: step ~1.25 s at B=64 (820 tok/s);
   BatchedMuon is not faster than torch's (102 vs 105 ms) and stays opt-in.
 
-### Iteration 1 (launched 11:33 UTC, four GPUs)
+### Iteration 1 (launched 11:50 UTC after two data-loading fixes, four GPUs)
+- Two loader defects fixed before the runs could start: (1) `MinedSignals`
+  loaded the store with `torch.from_file(shared=False)`, which copies each
+  file into private memory (12.6 GB per process; four runs would need 50 GB
+  of 61 GB) — now `shared=True` (memory-mapped, shared through the page
+  cache); (2) each run's CPU store gather used torch's 24 intra-op threads
+  and four runs thrashed the host (load 23-34 on 24 cores) — the launcher
+  caps `OMP_NUM_THREADS=4` (load ~10). Step ~2.1 s/step under four-way
+  contention while the page cache re-warms (1.25 s alone).
 it1_a baseline (block 8, lr 1.5e-4, muon 1e-3) | it1_b block 16 |
 it1_c lr 3e-4 / muon 2e-3 | it1_d lr 6e-4 / muon 4e-3. 10k steps each,
 anchor-frac 0.5, holdout 5%, proxy every 250 steps (256 windows).
