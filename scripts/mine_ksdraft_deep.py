@@ -284,14 +284,6 @@ def main() -> int:
         info = llm.collective_rpc("ksdraft_miner_setup",
                                   args=(str(pack_dir), adapter["kv_taps"],
                                         adapter))
-        sp = SamplingParams(max_tokens=1, temperature=1.0, top_p=1.0,
-                            top_k=-1, prompt_logprobs=1,
-                            ignore_eos=True, detokenize=False)
-        llm.generate([{"prompt_token_ids": piece} for piece in pieces],
-                     sp, use_tqdm=False)
-        llm.collective_rpc("ksdraft_miner_finish")
-        print(f"pack {i}: mined {rows:,} rows in {time.time() - t0:.0f}s "
-              f"({info})", flush=True)
         doc_bounds = None
         doc_gen = None
         bpath = corpus / "boundaries.pt"
@@ -316,6 +308,14 @@ def main() -> int:
                     pieces.append(tokens[lo + a:lo + b].tolist())
         else:
             pieces = [tokens[lo:hi].tolist()]
+        sp = SamplingParams(max_tokens=1, temperature=1.0, top_p=1.0,
+                            top_k=-1, prompt_logprobs=1,
+                            ignore_eos=True, detokenize=False)
+        llm.generate([{"prompt_token_ids": piece} for piece in pieces],
+                     sp, use_tqdm=False)
+        llm.collective_rpc("ksdraft_miner_finish")
+        print(f"pack {i}: mined {rows:,} rows in {time.time() - t0:.0f}s "
+              f"({info})", flush=True)
         join_pack(pack_dir, out / f"pack{i}", rows, args.tp, adapter,
                   {"source": meta_src.get("source"), "corpus": str(corpus),
                    "teacher": {"model": args.model, "dtype": args.dtype}},
