@@ -190,8 +190,9 @@ def join_pack(pack_dir: Path, out_root: Path, rows: int, world: int,
     # p+1. A misaligned pack (duplicated or missing rows) collapses this to
     # chance; it must never enter a store silently.
     if pack_tokens is not None and rows >= 4096:
-        t = torch.as_tensor(pack_tokens[:rows + 1]).long()
-        align = float((torch.from_numpy(top_ids[:, 0].astype(np.int64)) == t[1:]).float().mean())
+        t = torch.as_tensor(list(pack_tokens[:rows + 1])).long()
+        n_cmp = min(rows, t.numel() - 1)      # the final pack has no token after its last
+        align = float((torch.from_numpy(top_ids[:n_cmp, 0].astype(np.int64)) == t[1:1 + n_cmp]).float().mean())
         if align < min_align:
             raise RuntimeError(
                 f"{pack_dir}: top-1 == token(p+1) on only {align:.3f} of rows "
@@ -251,6 +252,8 @@ def main() -> int:
     ap.add_argument("--gpu-mem", type=float, default=0.92)
     ap.add_argument("--pack-len", type=int, default=0,
                     help="default: the mining depth (max_model_len - 1)")
+    ap.add_argument("--join-only", action="store_true", default=False,
+                    help="assemble stores from existing raw captures (no engine)")
     ap.add_argument("--min-align", type=float, default=0.1,
                     help="refuse a pack whose teacher top-1 matches corpus "
                          "token p+1 on fewer than this fraction of rows")
@@ -269,7 +272,8 @@ def main() -> int:
     tokens = torch.load(corpus / "tokens.pt", weights_only=True).long()
     meta_src = json.loads((corpus / "meta.json").read_text())
 
-    llm = build_llm(args)
+    if not args.join_only:
+        llm = build_llm(args)
     from vllm import SamplingParams
 
     out = Path(args.out)
@@ -302,9 +306,14 @@ def main() -> int:
         pack_dir = packs_root / f"pack{i}"
         pack_dir.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
-        info = llm.collective_rpc("ksdraft_miner_setup",
-                                  args=(str(pack_dir), adapter["kv_taps"],
-                                        adapter))
+        if args.join_only:
+            if not (pack_dir / "topk_rank0_ids.bin").exists():
+                continue
+            info = "join-only"
+        else:
+            info = llm.collective_rpc("ksdraft_miner_setup",
+                                      args=(str(pack_dir), adapter["kv_taps"],
+                                            adapter))
         doc_bounds = None
         doc_gen = None
         bpath = corpus / "boundaries.pt"
@@ -332,9 +341,10 @@ def main() -> int:
         sp = SamplingParams(max_tokens=1, temperature=1.0, top_p=1.0,
                             top_k=-1, prompt_logprobs=1,
                             ignore_eos=True, detokenize=False)
-        llm.generate([{"prompt_token_ids": piece} for piece in pieces],
-                     sp, use_tqdm=False)
-        llm.collective_rpc("ksdraft_miner_finish")
+        if not args.join_only:
+            llm.generate([{"prompt_token_ids": piece} for piece in pieces],
+                         sp, use_tqdm=False)
+            llm.collective_rpc("ksdraft_miner_finish")
         print(f"pack {i}: mined {rows:,} rows in {time.time() - t0:.0f}s "
               f"({info})", flush=True)
         join_pack(pack_dir, out / f"pack{i}", rows, args.tp, adapter,
