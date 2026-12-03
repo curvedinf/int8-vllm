@@ -42,7 +42,7 @@ def read_header(src: Path):
     header = {}
     for shard in sorted(src.glob("model-*.safetensors")):
         with safe_open(shard, "pt") as f:
-            for key in f.keys():
+            for key in f.keys():  # noqa: SIM118 (safe_open has no __contains__)
                 if key != "__metadata__":
                     header[key] = shard
     return header
@@ -84,16 +84,28 @@ def main():
             report[cls]["tensors"] += 1
             report[cls]["rel_err"].append(((out - ref).norm() / ref.norm()).item())
             report[cls]["cos"].append(
-                torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()
+                torch.nn.functional.cosine_similarity(
+                    out.flatten(), ref.flatten(), dim=0
+                ).item()
             )
         counter[cls] += 1
-        return {name + ".weight": packed.cpu(), name + ".weight_scale": scale.cpu(), name + ".weight_zero": zero.cpu()}
+        return {
+            name + ".weight": packed.cpu(),
+            name + ".weight_scale": scale.cpu(),
+            name + ".weight_zero": zero.cpu(),
+        }
 
     def module_name(name):
         short = name.removeprefix("model.")
         if ".self_attn." in name:
-            return short.replace(".q_proj", ".qkv_proj").replace(".k_proj", ".qkv_proj").replace(".v_proj", ".qkv_proj")
-        return short.replace(".gate_proj", ".gate_up_proj").replace(".up_proj", ".gate_up_proj")
+            return (
+                short.replace(".q_proj", ".qkv_proj")
+                .replace(".k_proj", ".qkv_proj")
+                .replace(".v_proj", ".qkv_proj")
+            )
+        return short.replace(".gate_proj", ".gate_up_proj").replace(
+            ".up_proj", ".gate_up_proj"
+        )
 
     order = ["model.embed_tokens"]
     for layer in range(cfg["num_hidden_layers"]):
@@ -106,21 +118,35 @@ def main():
             order += [f"{base}.mlp.{p}_proj" for p in ("gate", "up", "down")]
         else:
             order += [f"{base}.mlp.gate.weight"]
-            order += [f"{base}.mlp.shared_expert.{p}_proj" for p in ("gate", "up", "down")]
+            order += [
+                f"{base}.mlp.shared_expert.{p}_proj" for p in ("gate", "up", "down")
+            ]
         order += [f"{base}.post_attention_layernorm.weight"]
     order += ["model.norm.weight", "lm_head.weight"]
     if args.max_items:
         order = order[: args.max_items]
 
     for name in order:
-        if name in ("model.embed_tokens", "model.norm.weight", "lm_head.weight") or name.endswith(
-            (".weight", "softmax_offset")
-        ):
-            key = name if name.endswith(".weight") or name.endswith("softmax_offset") else name + ".weight"
+        if name in (
+            "model.embed_tokens",
+            "model.norm.weight",
+            "lm_head.weight",
+        ) or name.endswith((".weight", "softmax_offset")):
+            key = (
+                name
+                if name.endswith(".weight") or name.endswith("softmax_offset")
+                else name + ".weight"
+            )
             writer.add(key, load(key))
             continue
         w = load(name + ".weight")
-        cls = "attn" if ".self_attn." in name else "dense_mlp" if ".mlp." in name and "shared" not in name else "shared_expert"
+        cls = (
+            "attn"
+            if ".self_attn." in name
+            else "dense_mlp"
+            if ".mlp." in name and "shared" not in name
+            else "shared_expert"
+        )
         for out_name, tensor in fit(name, w, cls).items():
             writer.add(out_name, tensor)
         manifest[module_name(name)] = 4
@@ -133,19 +159,29 @@ def main():
             continue
         base = f"model.layers.{layer}.mlp"
         for proj in ("gate", "up", "down"):
-            stacked = torch.stack([load(f"{base}.experts.{e}.{proj}_proj.weight") for e in range(experts)])
+            stacked = torch.stack(
+                [load(f"{base}.experts.{e}.{proj}_proj.weight") for e in range(experts)]
+            )
             e, n, k = stacked.shape
-            packed_all, scale_all, zero_all = requant_g128(stacked.reshape(e * n, k).to(dev, torch.float32))
+            packed_all, scale_all, zero_all = requant_g128(
+                stacked.reshape(e * n, k).to(dev, torch.float32)
+            )
             packed_all = packed_all.view(e, n, k // 2).cpu()
             scale_all = scale_all.view(e, n, k // 128).cpu()
             zero_all = zero_all.view(e, n, k // 128).cpu()
             cls = "routed_" + ("w13" if proj in ("gate", "up") else "w2")
             for i in range(0, e, max(1, e // 4)):
-                out = dequant_target(packed_all[i].to(dev), scale_all[i].to(dev), zero_all[i].to(dev))
+                out = dequant_target(
+                    packed_all[i].to(dev), scale_all[i].to(dev), zero_all[i].to(dev)
+                )
                 ref = stacked[i].to(dev, torch.float32)
                 report[cls]["tensors"] += 1
                 report[cls]["rel_err"].append(((out - ref).norm() / ref.norm()).item())
-                report[cls]["cos"].append(torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item())
+                report[cls]["cos"].append(
+                    torch.nn.functional.cosine_similarity(
+                        out.flatten(), ref.flatten(), dim=0
+                    ).item()
+                )
             for i in range(e):
                 name = f"{base}.experts.{i}.{proj}_proj"
                 writer.add(name + ".weight", packed_all[i])
@@ -172,7 +208,8 @@ def main():
         "source": args.source,
         "source_weight_format": "BF16 safetensors (HF Flint names)",
         "target": "hy4_neuqi W4A8 G128 (W = (q - zero) * scale, fp16 scale/zero)",
-        "fit": "per-128-group affine, MSE-refined over 12 shrinks x 7 shifts against the fp16 scale/zero",
+        "fit": "per-128-group affine, MSE-refined over 12 shrinks x 7 shifts "
+        "against the fp16 scale/zero",
         "quantized_modules": len(manifest),
         "shards": writer.shards,
         "error_by_class": {
@@ -185,9 +222,14 @@ def main():
             for cls, v in report.items()
         },
     }
-    (args.out / "conversion_report.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (args.out / "conversion_report.json").write_text(
+        json.dumps(summary, indent=2) + "\n"
+    )
     print(json.dumps(summary["error_by_class"], indent=2))
-    print(f"wrote {len(writer.shards)} shards, {len(manifest)} quantized modules -> {args.out}")
+    print(
+        f"wrote {len(writer.shards)} shards, {len(manifest)} quantized modules "
+        f"-> {args.out}"
+    )
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ def read_header(src: Path):
     header = {}
     for shard in sorted(src.glob("model-*.safetensors")):
         with safe_open(shard, "pt") as f:
-            for key in f.keys():
+            for key in f.keys():  # noqa: SIM118 (safe_open has no __contains__)
                 if key != "__metadata__":
                     header[key] = shard
     return header
@@ -62,10 +62,9 @@ def unpack4(w: torch.Tensor) -> torch.Tensor:
 
 def dequant4(w, scales, biases, group=32):
     q = unpack4(w)
-    return (
-        q * scales.float().repeat_interleave(group, dim=-1)
-        + biases.float().repeat_interleave(group, dim=-1)
-    )
+    return q * scales.float().repeat_interleave(
+        group, dim=-1
+    ) + biases.float().repeat_interleave(group, dim=-1)
 
 
 def requant_g128(x: torch.Tensor):
@@ -120,7 +119,9 @@ def requant_g128(x: torch.Tensor):
 
 def dequant_target(packed, scale, zero):
     q = unpack4(packed)
-    return (q - zero.float().repeat_interleave(128, dim=-1)) * scale.float().repeat_interleave(128, dim=-1)
+    return (
+        q - zero.float().repeat_interleave(128, dim=-1)
+    ) * scale.float().repeat_interleave(128, dim=-1)
 
 
 class Writer:
@@ -148,8 +149,18 @@ class Writer:
     def finish(self):
         self.flush()
         (self.out / "model.safetensors.index.json").write_text(
-            json.dumps({"metadata": {"total_size": sum(
-                (self.out / s).stat().st_size for s in self.shards)}, "weight_map": self.index}, indent=2) + "\n"
+            json.dumps(
+                {
+                    "metadata": {
+                        "total_size": sum(
+                            (self.out / s).stat().st_size for s in self.shards
+                        )
+                    },
+                    "weight_map": self.index,
+                },
+                indent=2,
+            )
+            + "\n"
         )
 
 
@@ -159,8 +170,18 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--shard-gib", type=float, default=4.5)
-    p.add_argument("--validate-every", type=int, default=1, help="validate every Nth converted tensor")
-    p.add_argument("--max-items", type=int, default=0, help="smoke test: convert only the first N items")
+    p.add_argument(
+        "--validate-every",
+        type=int,
+        default=1,
+        help="validate every Nth converted tensor",
+    )
+    p.add_argument(
+        "--max-items",
+        type=int,
+        default=0,
+        help="smoke test: convert only the first N items",
+    )
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     dev = torch.device(args.device)
@@ -186,10 +207,17 @@ def main():
             out = dequant_target(packed.to(dev), scale.to(dev), zero.to(dev))
             report[cls]["tensors"] += 1
             report[cls]["rel_err"].append(((out - ref).norm() / ref.norm()).item())
-            report[cls]["cos"].append(torch.nn.functional.cosine_similarity(
-                out.flatten(), ref.flatten(), dim=0).item())
+            report[cls]["cos"].append(
+                torch.nn.functional.cosine_similarity(
+                    out.flatten(), ref.flatten(), dim=0
+                ).item()
+            )
         counter[cls] += 1
-        return {name + ".weight": packed.cpu(), name + ".weight_scale": scale.cpu(), name + ".weight_zero": zero.cpu()}
+        return {
+            name + ".weight": packed.cpu(),
+            name + ".weight_scale": scale.cpu(),
+            name + ".weight_zero": zero.cpu(),
+        }
 
     def keys_for(name):
         return (load(name + ".weight"), load(name + ".scales"), load(name + ".biases"))
@@ -198,16 +226,19 @@ def main():
     order = []
     for layer in range(cfg["num_hidden_layers"]):
         base = f"model.layers.{layer}"
-        order += [f"{base}.input_layernorm.weight"] + [
-            f"{base}.self_attn.{n}" for n in ("q_norm", "k_norm")
-        ] + [f"{base}.self_attn.{p}_proj" for p in ("q", "k", "v", "o")] + [
-            f"{base}.self_attn.softmax_offset"
-        ]
+        order += (
+            [f"{base}.input_layernorm.weight"]
+            + [f"{base}.self_attn.{n}" for n in ("q_norm", "k_norm")]
+            + [f"{base}.self_attn.{p}_proj" for p in ("q", "k", "v", "o")]
+            + [f"{base}.self_attn.softmax_offset"]
+        )
         if layer in cfg["mlp_only_layers"]:
             order += [f"{base}.mlp.{p}_proj" for p in ("gate", "up", "down")]
         else:
             order += [f"{base}.mlp.gate.weight"]
-            order += [f"{base}.mlp.shared_expert.{p}_proj" for p in ("gate", "up", "down")]
+            order += [
+                f"{base}.mlp.shared_expert.{p}_proj" for p in ("gate", "up", "down")
+            ]
         order += [f"{base}.post_attention_layernorm.weight"]
     order = ["model.embed_tokens"] + order + ["model.norm.weight", "lm_head"]
     if args.max_items:
@@ -221,7 +252,10 @@ def main():
         if name == "model.embed_tokens":
             w, s, b = keys_for(name)
             q = w.float()
-            emb = (q * s.float().repeat_interleave(32, dim=1) + b.float().repeat_interleave(32, dim=1)).to(torch.bfloat16)
+            emb = (
+                q * s.float().repeat_interleave(32, dim=1)
+                + b.float().repeat_interleave(32, dim=1)
+            ).to(torch.bfloat16)
             report["embed_tokens"]["tensors"] += 1
             report["embed_tokens"]["rel_err"].append(0.0)
             writer.add(name + ".weight", emb)
@@ -237,14 +271,29 @@ def main():
             writer.add(name + ".weight", load(name + ".weight"))
             continue
         w, s, b = keys_for(name)
-        cls = ("attn" if ".self_attn." in name else "dense_mlp" if ".mlp.gate_proj" in name or ".mlp.up_proj" in name or ".mlp.down_proj" in name
-               else "shared_expert")
+        cls = (
+            "attn"
+            if ".self_attn." in name
+            else "dense_mlp"
+            if ".mlp.gate_proj" in name
+            or ".mlp.up_proj" in name
+            or ".mlp.down_proj" in name
+            else "shared_expert"
+        )
         for out_name, tensor in convert_linear(name, w, s, b, cls).items():
             writer.add(out_name, tensor)
         if ".self_attn." in name:
-            manifest[short.replace(".q_proj", ".qkv_proj").replace(".k_proj", ".qkv_proj").replace(".v_proj", ".qkv_proj")] = 4
+            manifest[
+                short.replace(".q_proj", ".qkv_proj")
+                .replace(".k_proj", ".qkv_proj")
+                .replace(".v_proj", ".qkv_proj")
+            ] = 4
         elif ".mlp." in name:
-            manifest[short.replace(".gate_proj", ".gate_up_proj").replace(".up_proj", ".gate_up_proj")] = 4
+            manifest[
+                short.replace(".gate_proj", ".gate_up_proj").replace(
+                    ".up_proj", ".gate_up_proj"
+                )
+            ] = 4
 
     # Routed experts: fused [E, N, K/2] -> per-expert names.
     for layer in range(cfg["num_hidden_layers"]):
@@ -265,10 +314,18 @@ def main():
             cls = "routed_" + ("w13" if proj in ("gate", "up") else "w2")
             source = dequant4(w, s, b)
             for i in range(0, e, max(1, e // 4)):
-                out = dequant_target(packed_all[i].to(dev), scale_all[i].to(dev), zero_all[i].to(dev))
+                out = dequant_target(
+                    packed_all[i].to(dev), scale_all[i].to(dev), zero_all[i].to(dev)
+                )
                 report[cls]["tensors"] += 1
-                report[cls]["rel_err"].append(((out - source[i].to(dev)).norm() / source[i].to(dev).norm()).item())
-                report[cls]["cos"].append(torch.nn.functional.cosine_similarity(out.flatten(), source[i].to(dev).flatten(), dim=0).item())
+                report[cls]["rel_err"].append(
+                    ((out - source[i].to(dev)).norm() / source[i].to(dev).norm()).item()
+                )
+                report[cls]["cos"].append(
+                    torch.nn.functional.cosine_similarity(
+                        out.flatten(), source[i].to(dev).flatten(), dim=0
+                    ).item()
+                )
             for e in range(packed_all.shape[0]):
                 name = f"{base}.experts.{e}.{proj}_proj"
                 writer.add(name + ".weight", packed_all[e])
@@ -289,20 +346,32 @@ def main():
     (args.out / "config.json").write_text(json.dumps(out_cfg, indent=2) + "\n")
     summary = {
         "source": "RecursiveSI/flint-v1.1-int4",
-        "source_sha256": hashlib.sha256((args.src / "flint-int4.json").read_bytes()).hexdigest()[:16],
-        "source_weight_format": "mlx-affine-int4 (group 32, W = q*scales + biases); embed_tokens 8-bit; lm_head 4-bit -> BF16",
+        "source_sha256": hashlib.sha256(
+            (args.src / "flint-int4.json").read_bytes()
+        ).hexdigest()[:16],
+        "source_weight_format": "mlx-affine-int4 (group 32, W = q*scales + biases); "
+        "embed_tokens 8-bit; lm_head 4-bit -> BF16",
         "target": "hy4_neuqi W4A8 G128 (W = (q - zero) * scale, fp16 scale/zero)",
         "quantized_modules": len(manifest),
         "shards": writer.shards,
         "error_by_class": {
-            cls: {"tensors": len(v["rel_err"]), "rel_err_mean": sum(v["rel_err"]) / len(v["rel_err"]),
-                  "rel_err_max": max(v["rel_err"]), "cos_mean": (sum(v["cos"]) / len(v["cos"])) if v["cos"] else None}
+            cls: {
+                "tensors": len(v["rel_err"]),
+                "rel_err_mean": sum(v["rel_err"]) / len(v["rel_err"]),
+                "rel_err_max": max(v["rel_err"]),
+                "cos_mean": (sum(v["cos"]) / len(v["cos"])) if v["cos"] else None,
+            }
             for cls, v in report.items()
         },
     }
-    (args.out / "conversion_report.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (args.out / "conversion_report.json").write_text(
+        json.dumps(summary, indent=2) + "\n"
+    )
     print(json.dumps(summary["error_by_class"], indent=2))
-    print(f"wrote {len(writer.shards)} shards, {len(manifest)} quantized modules -> {args.out}")
+    print(
+        f"wrote {len(writer.shards)} shards, {len(manifest)} quantized modules "
+        f"-> {args.out}"
+    )
 
 
 if __name__ == "__main__":
