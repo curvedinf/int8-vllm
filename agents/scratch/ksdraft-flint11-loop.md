@@ -285,7 +285,19 @@ TP4): 6,800 conversations, 4.15M stream tokens in 101 min (~68/min):
 100k-token pack) + 6 long2 packs (~8.5 min each) -> `all_v2` = all_v1 +
 new packs (~5.7M tokens, expected ~16:45 UTC).
 
-### Iteration 2 plan
+### Iteration 2, first attempt (16:45-17:35 UTC, aborted)
+20k-step cosine runs diverged at the far offsets (block CE 15 -> 30 by
+step 750; it2_c@999 at-or-worse-than-uniform on every offset, trunk CE 13
+on both regimes). A CPU diagnostic (agents/tmp/regime_ce.py) showed the
+iteration-1 checkpoint (step 1148, never trained on the new packs) is
+healthy on BOTH regimes of all_v2 (block CE 6.4-8.1 on the short docs):
+the data is fine, the schedule was not — a 20k cosine keeps the peak LR
+within 2% for thousands of steps and the block heads sit at the stability
+edge at this peak (iteration 1: lr x4 diverged, baseline recovered only
+as its 4k cosine decayed). Decision: train in 4k-step cosine cycles
+(warm restarts via --resume, --warmup-steps 50 on resume).
+
+### Iteration 2 plan (revised: 4k-step cosine cycles)
 Four parallel runs, fp32 head dX, baseline LR/schedule, 20k steps, store
 all_v2: (A) resume it1_b ckpt_001999; (B) fresh, block_n 16; (C) fresh,
 block-position-decay 0.9 (flatter offset weights for E); (D) fresh,
