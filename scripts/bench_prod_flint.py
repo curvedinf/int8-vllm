@@ -156,7 +156,8 @@ async def main():
     args = ap.parse_args()
 
     import torch
-    tokens = torch.load(args.corpus, map_location="cpu", weights_only=True)["tokens"]
+    loaded = torch.load(args.corpus, map_location="cpu", weights_only=True)
+    tokens = loaded["tokens"] if isinstance(loaded, dict) else loaded
     text = real_text(tokens, 24000)
     rng = random.Random(0)
     # W1: shared system prompt + distinct user turns
