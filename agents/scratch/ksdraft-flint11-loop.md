@@ -483,6 +483,32 @@ Launcher: `STORE=~/ksdraft/runs/flint11_signals/all_v3 bash
 agents/tmp/train_flint11.sh <name> <gpu> 8000 [flags]`. Kill leftovers by
 explicit PID only (never pkill -f on a pattern that appears in the shell).
 
+### D13: the bonus token never went through the trunk (00:45 UTC Dec 4)
+Reading the proxy's indexing precisely: acc_1 is the FIRST REAL draft
+(offset 0 is replaced by the bonus token at serve), so a1 ~0.21 is the
+number that must reach ~0.75 for E ~2.8. In that path the newest token —
+the target's sampled (bonus) token appended after the anchor — never
+reaches the trunk: the trunk runs on the 16 tokens up to the anchor and
+the block head conditions on the bonus token only through the gated
+last-write injection (`head_write.block_write`). Every capable drafter
+(EAGLE, DFlash, DSpine) runs the newest token through the network; a
+shallow embedding injection leaves the first draft at bigram level, which
+is what a1 ~0.21 looks like. (DSpine conditions through depth for the
+block positions; ksdraft's "block conv once at the head" deviation left
+the offsets with a single injection.)
+Fix: `bonus_token` — the trunk runs seq_len = 17 positions, the last being
+the bonus token, whose KV stream slot repeats the anchor's (the target
+has no KV for it yet; the trainer builds the same stream after the layout
+trim). Block offset 0 becomes the first real draft (the proxy and the
+speculator no longer replace it); serving: window 17 (KSDRAFT_WINDOW still
+overrides), stream = the 16-window stream + the anchor's slot, requests
+without a sampled token masked. ksdraft 4a0980e (tests: 17 positions with
+the anchor's slot; unreplaced proxy; export roundtrip), fork b0c573f91b
+(speculator). Serving path unverified until the next boot: a smoke gate
+with BONUS_TOKEN=1 precedes cycle 3. Cycle 3's GPU1 arm is now
+it4_b = resume it3_a ckpt_003999 + --seq-len 17 --bonus-token (clean A/B
+against it4_c); the package moves to the fresh pair only.
+
 ## Open items
 
 - First real serving gate after iteration 2; the production harness now
