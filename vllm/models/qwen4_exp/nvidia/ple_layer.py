@@ -7,7 +7,6 @@ from dataclasses import replace
 
 import torch
 from torch import nn
-from transformers import Qwen4ExpTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
@@ -27,6 +26,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     is_conv_state_dim_first,
 )
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm.transformers_utils.configs.qwen4_moe import Qwen4ExpTextConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,

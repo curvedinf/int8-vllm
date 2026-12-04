@@ -957,6 +957,46 @@ def test_auto_selection_for_kv_connector(
     assert backend_path == expected_backend.get_path()
 
 
+@pytest.mark.parametrize(
+    ("dtype", "connector", "expect_block_outer"),
+    [
+        ("int8_block_g128", None, True),
+        ("int8_block_g128", "OffloadingConnector", True),
+        ("int8_block_g128", "MoRIIOConnector", False),
+        ("int8_per_token_head", "OffloadingConnector", False),
+    ],
+)
+def test_gfx908_interleaved_g128_layout(
+    monkeypatch, mock_vllm_config, dtype, connector, expect_block_outer
+):
+    from vllm.v1.attention import selector
+    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+        RocmAiterUnifiedAttentionBackend,
+    )
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    config = mock_vllm_config
+    config.parallel_config = ParallelConfig()
+    config.attention_config.backend_per_kind = None
+    config.speculative_config = None
+    config.kv_transfer_config = (
+        SimpleNamespace(is_kv_transfer_instance=True, kv_connector=connector)
+        if connector
+        else None
+    )
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx908", lambda: True)
+    monkeypatch.setattr(
+        selector,
+        "_cached_get_attn_backend",
+        lambda **kwargs: RocmAiterUnifiedAttentionBackend,
+    )
+    backend = selector.get_attn_backend(128, torch.bfloat16, dtype)
+    assert (
+        KVCacheLayout.BLHNC in backend.supported_kv_cache_layouts()
+    ) == expect_block_outer
+
+
 def test_unified_attn_prefers_block_contiguous_layout():
     """Unified attn prefers a block-first KV layout, hence ok with kv connectors."""
     from vllm.v1.attention.backends.rocm_aiter_unified_attn import (

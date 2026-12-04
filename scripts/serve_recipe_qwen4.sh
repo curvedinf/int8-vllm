@@ -32,7 +32,32 @@ serve() {
     export VLLM_API_KEY
   fi
   source "$root/scripts/mi100-cpu-map.sh"
-  local host_kv_gib runtime_gib
+  local host_kv_gib runtime_gib runtime_default=16
+  local drafter="${DRAFTER:-dflash}" draft="" ns=0
+  case "$drafter" in
+    none) ;;
+    mtp)
+      draft="${DRAFT_MODEL_DIR:-${MODELS_DIR:-$HOME/models}/Qwen4-35B-A3B-native-MTP}"
+      ns="${SPECULATIVE_TOKENS:-3}"
+      ;;
+    dflash)
+      draft="${DRAFT_MODEL_DIR:-${MODELS_DIR:-$HOME/models}/Qwen4-35B-A3B-DFlash2-PTQR-W8A8-GS128-r2}"
+      ns="${SPECULATIVE_TOKENS:-7}"
+      # The trained auxiliary projections are stored on a dequantized INT8
+      # grid. Preserve that grid, the original selector codebooks and ctx KV.
+      export VLLM_GFX908_CK_W8A8=1 VLLM_GFX908_DECODE_BLOCKSCALE=0
+      export VLLM_GFX908_DF2_CODEBOOK_I8=0 VLLM_GFX908_DF2_W8A8=0 VLLM_GFX908_DF2_CONV_I8=0
+      export VLLM_DISABLED_KERNELS="${VLLM_DISABLED_KERNELS:-TritonW8A16LinearKernel}"
+      ;;
+    *) echo "DRAFTER must be none, mtp or dflash." >&2; return 2 ;;
+  esac
+  if [[ "$drafter" != none ]]; then
+    if [[ ! -r "$draft/config.json" ]]; then
+      echo "Missing Qwen4 $drafter checkpoint at $draft." >&2
+      return 1
+    fi
+    runtime_default=$((runtime_default + 6))
+  fi
   # The C16 runner, including a native-length request, needs its own allowance
   # in addition to the pinned n-gram table and the machine-wide RAM reserve.
   runtime_gib="$("$python" -S -c 'import json, math, sys
@@ -41,7 +66,7 @@ with open(sys.argv[1]) as source:
 runtime = float(sys.argv[2])
 if not 0 <= runtime < math.inf or table_bytes < 1:
     sys.exit("Invalid runtime allowance or n-gram table size")
-print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOST_RUNTIME_GIB:-16}")"
+print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOST_RUNTIME_GIB:-$runtime_default}")"
   host_kv_gib="$("$python" -S "$root/scripts/mi100_host_kv.py" \
     --ram-reserve-gib "${QWEN4_HOST_RAM_RESERVE_GIB:-8}" \
     --runtime-gib "$runtime_gib" \
@@ -65,16 +90,37 @@ print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOS
   if (( host_kv_gib > 0 )); then
     args+=(--kv-offloading-backend native --kv-offloading-size "$host_kv_gib")
   fi
+  if [[ "$drafter" != none ]]; then
+    local spec
+    spec="$("$python" -S -c 'import json, sys
+method, model, ns, forced = sys.argv[1:]
+ns = int(ns)
+if ns < 1 or (method == "dflash" and ns > 7):
+    sys.exit("Invalid verification width for the Qwen4 drafter")
+config = dict(method=method, model=model, num_speculative_tokens=ns,
+              kv_cache_dtype="int8_block_g128")
+if forced == "1":
+    config.update(rejection_sample_method="synthetic", synthetic_acceptance_rates=[0] * ns)
+elif forced != "0":
+    sys.exit("QWEN4_FORCE_REJECTION must be 0 or 1")
+print(json.dumps(config))' "$drafter" "$draft" "$ns" "${QWEN4_FORCE_REJECTION:-0}")"
+    args+=(--speculative-config "$spec")
+  fi
   if [[ -n "${ADDITIONAL_CONFIG:-}" ]]; then
     args+=(--additional-config "$ADDITIONAL_CONFIG")
   fi
   if [[ "${EAGER:-0}" == 1 ]]; then
     args+=(--enforce-eager)
   else
+    local graph
+    graph="$("$python" -S -c 'import json, sys
+c, ns = map(int, sys.argv[1:3])
+sizes = sorted({n for n in (1, 2, 4, 8, 12, 16, c) if n <= c})
+print(json.dumps(dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY",
+                      cudagraph_capture_sizes=[n*(ns+1) for n in sizes])))' "${C:-16}" "$ns")"
     args+=(--compilation-config "${COMPILATION_CONFIG:-$graph}")
   fi
   exec "$python" "${args[@]}" "$@"
 }
 
-graph='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16]}'
 source "$root/scripts/mi100-recipe-lifecycle.sh"

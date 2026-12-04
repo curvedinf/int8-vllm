@@ -147,6 +147,162 @@ def test_trained_vision_patch_and_position_grids(dist_init):
     )
 
 
+def test_interleaved_draft_pages():
+    from tests.v1.attention.utils import dense_kv_cache_views
+    from vllm.models.qwen4_exp.common.qsa_cache import QSAStateBackend
+    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+        RocmAiterUnifiedG128AttentionBackend,
+    )
+    from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheLayout, KVQuantMode
+
+    backend = RocmAiterUnifiedG128AttentionBackend
+    assert get_supported_kv_cache_layouts((QSAStateBackend, backend)) == [
+        KVCacheLayout.BLHNC
+    ]
+    heads, dim, block = 2, 128, 16
+    spec = backend.customize_spec(
+        FullAttentionSpec(
+            block_size=block,
+            num_kv_heads=heads,
+            head_size=dim,
+            dtype=torch.int8,
+            kv_quant_mode=KVQuantMode.INT8_BLOCK_G128,
+        )
+    )
+    raw = torch.full(
+        (4 * 2 * spec.page_size_bytes,), 77, device="cuda", dtype=torch.int8
+    )
+    layers = dense_kv_cache_views(raw, spec, 4, 2, KVCacheLayout.BLHNC)
+    pages = raw.view(4, -1)
+    order = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+    slots = (
+        block * order[:, None].long() + torch.arange(block, device="cuda")
+    ).flatten()
+    gen = torch.Generator(device="cuda").manual_seed(207)
+    histories = []
+    for cache in layers:
+        impl = backend.get_impl_cls()(
+            heads, dim, dim**-0.5, heads, None, None, "int8_block_g128"
+        )
+        key, value = torch.randn(
+            (2, 32, heads, dim), device="cuda", generator=gen, dtype=torch.bfloat16
+        )
+        impl.do_kv_cache_update(None, key, value, cache, slots)
+        histories.append((impl, key, value))
+
+    assert torch.all(pages[2] == 77)
+    # A host block transfer must preserve every layer's data and inline scales.
+    saved = pages[3].cpu()
+    pages[3].zero_()
+    pages[3].copy_(saved)
+    for causal, (impl, key, value) in zip((True, False), histories):
+        q = torch.randn((4, heads, dim), device="cuda", generator=gen, dtype=key.dtype)
+        out = torch.empty_like(q)
+        unified_attention(
+            q=q,
+            k=impl._k_data_cache,
+            v=impl._v_data_cache,
+            out=out,
+            cu_seqlens_q=torch.tensor([0, 4], device="cuda", dtype=torch.int32),
+            max_seqlen_q=4,
+            seqused_k=torch.tensor([32], device="cuda", dtype=torch.int32),
+            max_seqlen_k=32,
+            softmax_scale=dim**-0.5,
+            causal=causal,
+            window_size=(-1, -1),
+            block_table=order[None],
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            kv_quant_mode=spec.kv_quant_mode,
+            g8_k_scale=impl._g8_k,
+            g8_v_scale=impl._g8_v,
+        )
+        scores = torch.einsum("qhd,khd->hqk", q.float(), key.float()) * dim**-0.5
+        if causal:
+            scores.masked_fill_(
+                torch.ones_like(scores, dtype=torch.bool).triu(29), -torch.inf
+            )
+        ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1), value.float())
+        torch.testing.assert_close(out.float(), ref, atol=0.025, rtol=0.025)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_native_mtp_mixer_uses_model_dtype(dtype, dist_init, monkeypatch):
+    from copy import copy
+    from types import SimpleNamespace
+
+    from vllm.config import get_current_vllm_config
+    from vllm.models.qwen4_exp.amd import mtp
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    active = get_current_vllm_config()
+    text = SimpleNamespace(
+        vocab_size=64,
+        num_hidden_layers=2,
+        mtp_num_hidden_layers=1,
+        hidden_size=64,
+        hc_count=4,
+        hc_lowrank=16,
+        rms_norm_eps=1e-6,
+    )
+    config = copy(active)
+    config.model_config = SimpleNamespace(hf_text_config=text, dtype=dtype)
+    monkeypatch.setattr(mtp, "_make_draft_vllm_config", lambda *_: active)
+    monkeypatch.setattr(
+        mtp, "Qwen4ExpDecoderLayer", lambda *a, **kw: torch.nn.Identity()
+    )
+    with set_default_torch_dtype(dtype), torch.device("cuda"):
+        model = mtp.Qwen4ExpMultiTokenPredictor(vllm_config=config)
+    mixer = model.hyper_connection_mixer
+    assert all(weight.dtype == dtype for weight in mixer.parameters())
+    with torch.no_grad():
+        for weight in mixer.parameters():
+            weight.zero_()
+        hidden = torch.randn(3, 256, dtype=dtype, device="cuda")
+        update = torch.randn(3, 64, dtype=dtype, device="cuda")
+        injection = torch.ones(3, 4, dtype=dtype, device="cuda")
+        _, mixed, _ = mixer.combine_and_mix(hidden, update, injection)
+    assert (
+        mixed.shape == update.shape and mixed.dtype == dtype and mixed.isfinite().all()
+    )
+
+
+@pytest.mark.parametrize(("n_spec", "block", "ring"), [(3, 1072, 8), (7, 1104, 12)])
+def test_qsa_side_caches_use_final_hybrid_page_size(n_spec, block, ring):
+    from types import SimpleNamespace
+
+    from vllm.models.qwen4_exp.common.qsa_cache import (
+        QSACompressedKeyCache,
+        QSAKeyStateCache,
+    )
+
+    # The drafter is constructed before fp32 state alignment resizes the pages.
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=block),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        num_speculative_tokens=n_spec,
+    )
+    args = dict(
+        head_size=128,
+        dtype=torch.bfloat16,
+        cache_config=SimpleNamespace(block_size=16),
+        vllm_config=config,
+        compress_ratio=4,
+    )
+    compressed = QSACompressedKeyCache(prefix="mtp.indexer.compressed", **args)
+    raw = QSAKeyStateCache(prefix="mtp.indexer.raw", **args)
+    spec = compressed.get_kv_cache_spec(config)
+    assert spec.block_size == block and spec.num_states == block // 4
+    assert raw.get_kv_cache_spec(config).block_size == ring
+    config.cache_config.block_size = 20
+    with pytest.raises(AssertionError, match="must divide"):
+        raw.get_kv_cache_spec(config)
+
+
 def test_qsa_stable_causal_order_at_native_cache_width():
     from vllm.models.qwen4_exp.amd.ops.qsa import qsa_select_paged_tokens
     from vllm.platforms.rocm import on_gfx908

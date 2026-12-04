@@ -1048,14 +1048,13 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
         if multimodal_config is not None and multimodal_config.language_model_only:
             _strip_qwen4_exp_mrope(vllm_config.model_config)
         spec_config = vllm_config.speculative_config
-        if spec_config is not None and spec_config.method not in {
-            "mtp",
-            "ngram",
-            "ngram_gpu",
-        }:
+        supported_methods = {"mtp", "ngram", "ngram_gpu"}
+        if current_platform.is_rocm():
+            supported_methods.add("dflash")
+        if spec_config is not None and spec_config.method not in supported_methods:
             raise NotImplementedError(
-                "Qwen4Exp speculative decoding supports only its native MTP "
-                "checkpoint and linear n-gram proposers"
+                f"Qwen4Exp supports speculative methods {sorted(supported_methods)} "
+                "on this device"
             )
 
 

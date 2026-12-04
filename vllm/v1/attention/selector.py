@@ -193,7 +193,7 @@ def get_attn_backend(
 
     # The KV cache layout is resolved across all of the model's backends at once
     # in get_kv_cache_spec(); a single selection cannot see its peers.
-    return _cached_get_attn_backend(
+    backend_cls = _cached_get_attn_backend(
         backend=backend,
         attn_selector_config=attn_selector_config,
         num_heads=num_heads,
@@ -201,6 +201,24 @@ def get_attn_backend(
             cache_config.cache_dtype if cache_config is not None else None
         ),
     )
+
+    if (
+        kv_cache_dtype == "int8_block_g128"
+        and backend_cls.get_name() == "ROCM_AITER_UNIFIED_ATTN"
+        and (
+            not use_kv_connector
+            or kv_transfer_config.kv_connector == "OffloadingConnector"
+        )
+    ):
+        from vllm.platforms.rocm import on_gfx908
+        from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+            RocmAiterUnifiedAttentionBackend,
+            RocmAiterUnifiedG128AttentionBackend,
+        )
+
+        if backend_cls is RocmAiterUnifiedAttentionBackend and on_gfx908():
+            return RocmAiterUnifiedG128AttentionBackend
+    return backend_cls
 
 
 @cache

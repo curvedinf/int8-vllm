@@ -9,7 +9,6 @@ from typing import ClassVar, cast
 
 import torch
 from torch import nn
-from transformers import Qwen4ExpTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
@@ -37,6 +36,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.transformers_utils.configs.qwen4_moe import Qwen4ExpTextConfig
 from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
 )

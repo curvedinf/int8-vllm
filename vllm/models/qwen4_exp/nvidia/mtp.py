@@ -18,7 +18,6 @@ from collections.abc import Iterable
 import regex as re
 import torch
 from torch import nn
-from transformers import Qwen4ExpTextConfig
 
 from vllm import envs
 from vllm.config import VllmConfig, replace, set_current_vllm_config
@@ -52,6 +51,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.configs.qwen4_moe import Qwen4ExpTextConfig
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import GatedResidual, HyperConnectionConfig

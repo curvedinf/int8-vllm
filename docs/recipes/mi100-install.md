@@ -5,7 +5,7 @@ These recipes run an OpenAI-compatible API on a single Linux host with 32 GiB AM
 | Model | Inputs | `MI100_RECIPE` | Cards | API model ID | Disk for checkpoints |
 | --- | --- | --- | --- | --- | --- |
 | [Qwen3.8-27B](README.md) | Text, image, video | `qwen38` | 2, 3 or 4 | `qwen3.8-27b-gptq8` | About 32 GiB |
-| [Qwen4-35B-A3B](qwen4-35b.md) | Text, image, video | `qwen4` | 4 | `qwen4-35b-a3b` | 39.1 GiB for the standalone target |
+| [Qwen4-35B-A3B](qwen4-35b.md) | Text, image, video | `qwen4` | 4 | `qwen4-35b-a3b` | 39.1 GiB for the target, plus 0.52 GiB for INT8 DFlash2 or 3.49 GiB for the native MTP export |
 | [Flint](flint.md) | Text | `flint` | 2, 3 or 4 | `flint` | About 39 GiB |
 | [Nemotron Bolt](nemotron_bolt.md) | Text, image, video | `bolt` | 2, 3 or 4 | `nemotron-bolt` | About 24 GiB |
 | [HY4-Flash](hy4-flash.md) | Text, image, video | `hy4` | 4 | `hy4-flash` | About 113 GiB including the n-gram tables |

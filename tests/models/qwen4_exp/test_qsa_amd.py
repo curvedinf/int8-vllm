@@ -316,9 +316,10 @@ def test_fused_pre_indexer_gate_is_config_shaped(overrides, expected) -> None:
     )
 
 
-def test_qsa_selection_uses_portable_topk_on_rocm(
+def test_qsa_selection_uses_portable_topk_on_other_rocm_devices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(qsa_ops, "_GFX908", False)
     rows = 2
     token_topk = 8
     compress_ratio = 4

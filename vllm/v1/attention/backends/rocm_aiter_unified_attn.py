@@ -235,6 +235,15 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
         )
 
 
+class RocmAiterUnifiedG128AttentionBackend(RocmAiterUnifiedAttentionBackend):
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # The G128 writer and both attention paths use the actual block stride
+        # for data and inline scales. A hybrid model can interleave layers in
+        # a block and still copy the complete physical block to host memory.
+        return (*super().supported_kv_cache_layouts(), KVCacheLayout.BLHNC)
+
+
 class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
     # Per-token-head quant: scale views carved from inline head padding.
     _k_scale_cache: torch.Tensor | None = None
