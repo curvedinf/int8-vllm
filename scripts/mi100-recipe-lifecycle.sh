@@ -27,12 +27,15 @@ case "${1:-serve}" in
     # Keep the start lock through the short fork/exec interval. Other callers
     # can identify the process once it enters the launcher or API server.
     for ((attempt=0; attempt<200; attempt++)); do
-      is_running && break
+      if is_running; then
+        echo "$recipe_label starting, log at $logs/server.log"
+        exit 0
+      fi
       kill -0 "$pid" 2>/dev/null || { rm -f -- "$pid_file"; wait "$pid"; exit 1; }
       sleep 0.01
     done
-    if ! is_running; then echo "$recipe_label launch could not be verified. See $logs/server.log" >&2; exit 1; fi
-    echo "$recipe_label starting, log at $logs/server.log"
+    echo "$recipe_label launch could not be verified. See $logs/server.log" >&2
+    exit 1
     ;;
   stop)
     [[ -d "$logs" ]] || exit 0

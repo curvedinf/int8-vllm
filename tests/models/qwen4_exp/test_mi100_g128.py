@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import pytest
+import torch
+
+from vllm.platforms import current_platform
+
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="AMD Qwen4 backend"
+)
+
+
+@pytest.mark.parametrize("rows", [1, 17, 513])
+def test_g128_sparse_attention(rows):
+    from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
+    from vllm.models.qwen4_exp.amd.qsa import g128_cache_views
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        reshape_and_cache_g8,
+    )
+
+    torch.manual_seed(7)
+    device = "cuda"
+    dtype = torch.float16
+    d, heads, block = 256, 2, 16
+    cache = torch.zeros((6, heads, block, 544), device=device, dtype=torch.int8)
+    k, v, ks, vs = g128_cache_views(cache, d)
+    table = torch.tensor([[4, 2], [3, 1]], dtype=torch.int32, device=device)
+    slots = (
+        table.flatten().long()[:, None] * block + torch.arange(block, device=device)
+    ).flatten()
+    keys, values = torch.randn((2, len(slots), heads, d), device=device, dtype=dtype)
+    keys[..., 128:] *= 4
+    values[..., :128] *= 0.25
+    reshape_and_cache_g8(keys, values, k, v, ks, vs, slots, group=128)
+    query = torch.randn((rows, 4 * heads, d), device=device, dtype=dtype)
+    req = torch.arange(rows, dtype=torch.int32, device=device) % 2
+    indices = (
+        torch.tensor([0, 15, 17, 29, -1], dtype=torch.int32, device=device)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    got = qsa_sparse_paged_attention(query, k, v, indices, table, req, scales=(ks, vs))
+    selected = indices[:, :-1].long()
+    phys = table[req[:, None], selected // block].long()
+    offset = selected % block
+
+    def unpack(data, scales):
+        grid = data[phys, offset].float().unflatten(-1, (2, 128))
+        return (
+            (grid * scales[phys, offset].float().unsqueeze(-1))
+            .flatten(-2)
+            .half()
+            .float()
+        )
+
+    key_ref = unpack(k, ks).repeat_interleave(4, dim=2)
+    value_ref = unpack(v, vs).repeat_interleave(4, dim=2)
+    weights = torch.einsum("rhd,rthd->rht", query.float(), key_ref) * d**-0.5
+    reference = torch.einsum("rht,rthd->rhd", weights.softmax(-1), value_ref)
+    torch.testing.assert_close(got.float(), reference, atol=0.004, rtol=0.003)
+
+
+def test_int8_ple_resident_and_pinned():
+    from types import SimpleNamespace
+
+    from scripts.ptqr_qwen4_engram import pack, row_grid
+    from vllm.models.qwen4_exp.common.ngram_embedding import (
+        Qwen4ExpPLEInt8RowEmbeddingMethod,
+    )
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    generator = torch.Generator().manual_seed(91)
+    weights = torch.randn(12, 128, generator=generator).bfloat16()
+    weights[0].zero_()
+    weights[1] *= 0.001
+    weights[-1] *= 100
+    packed = pack(*row_grid(weights.float().cuda())).cpu()
+    assert packed.shape == (len(weights), 130)
+    # Use the stored scale directly for an independent affine reference.
+    ref = packed[:, :128].view(torch.int8).float() * packed[:, 128:].view(torch.float16)
+    torch.testing.assert_close(ref, weights.float(), atol=2.0, rtol=0.015)
+    assert (ref - weights.float()).norm() / weights.float().norm() < 0.01
+    method = Qwen4ExpPLEInt8RowEmbeddingMethod()
+    layer = SimpleNamespace(weight=packed.cuda(), params_dtype=torch.float16)
+    ids = torch.tensor([[11, 0, 7], [1, 7, 3]], device="cuda")
+    torch.testing.assert_close(
+        method.embedding(layer, ids).cpu(), ref.half()[ids.cpu()]
+    )
+
+    # This vocabulary shard covers global IDs [4, 16). Nonowners supply zeros.
+    pinned = packed.pin_memory()
+    layer._uva_weight = get_accelerator_view_from_cpu_tensor(pinned)
+    layer.shard_indices = SimpleNamespace(
+        org_vocab_start_index=4, org_vocab_end_index=16
+    )
+    global_ids = torch.tensor([3, 4, 5, 11, 15, 16, 11], device="cuda")
+    output = torch.empty((len(global_ids), 128), dtype=torch.float16, device="cuda")
+    method.lookup_from_pinned(layer, global_ids, output)
+    expected = ref.half()[[0, 0, 1, 7, 11, 0, 7]]
+    torch.testing.assert_close(output.cpu(), expected)
+
+
+def test_trained_vision_patch_and_position_grids(dist_init):
+    from types import SimpleNamespace
+
+    from torch.nn import functional as F
+
+    from scripts.ptqr_train_target import act_quant_fake
+    from vllm.model_executor.layers.quantization.hy4_neuqi import HY4NeUQIConfig
+    from vllm.models.qwen4_exp.amd.vision import (
+        Qwen4Int8PatchEmbed,
+        Qwen4Int8VisionPositions,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    config = SimpleNamespace(
+        patch_size=8, temporal_patch_size=2, in_channels=3, hidden_size=16
+    )
+    prefix = "visual.patch_embed"
+    quant = HY4NeUQIConfig({prefix + ".proj": 8})
+    with set_default_torch_dtype(torch.float16), torch.device("cuda"):
+        patch = Qwen4Int8PatchEmbed(config, quant, prefix)
+        positions = Qwen4Int8VisionPositions(16, 384)
+    gen = torch.Generator(device="cuda").manual_seed(317)
+    codes = torch.randint(
+        -127, 128, (16, 384), generator=gen, device="cuda", dtype=torch.int8
+    )
+    scales = (torch.rand((16, 3), generator=gen, device="cuda") * 0.002 + 0.0001).half()
+    pixels = torch.randn(21, 384, generator=gen, device="cuda").half()
+    with torch.no_grad():
+        patch.proj.weight.copy_(codes)
+        patch.proj.weight_scale.copy_(scales)
+        patch.proj.bias.copy_(torch.randn(16, generator=gen, device="cuda").half())
+        positions.codes.copy_(codes)
+        positions.scales.copy_(scales[:, :1])
+        patch.proj.quant_method.process_weights_after_loading(patch.proj)
+        got = patch(pixels)
+        w = (
+            codes.float().unflatten(-1, (3, 128)) * scales.float().unsqueeze(-1)
+        ).reshape(16, 3, 2, 8, 8)
+        patches = act_quant_fake(pixels.float(), group_size=128).reshape(-1, 3, 2, 8, 8)
+        ref = F.conv3d(patches, w, patch.proj.bias.float(), stride=(2, 8, 8))
+    torch.testing.assert_close(got.float(), ref.flatten(1), atol=0.003, rtol=0.002)
+    torch.testing.assert_close(
+        positions.weight, (codes.float() * scales[:, :1].float()).half(), rtol=0, atol=0
+    )

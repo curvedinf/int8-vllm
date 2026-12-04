@@ -53,6 +53,14 @@ if [[ "$cards" == 2 ]]; then
 fi
 export LOG_DIR="${LOG_DIR:-$root/logs/mi100/$recipe-$cards-$link}"
 case "$recipe" in
+  qwen4)
+    target=Qwen4-35B-A3B-PTQR-W4A8-G128-r2
+    draft=
+    target_repo=Qwen/Qwen4-35B-A3B
+    target_rev=c06f0c19d9411aba77f8d5948f69ae825c7161cb
+    # The recipe consumes the local PTQR export built from the pinned source.
+    export MODEL_DIR="${MODEL_DIR:-${MODELS_DIR:-$HOME/models}/$target}"
+    export C="${C:-16}" ;;
   qwen38)
     target=Qwen3.8-27B-PTQR-R10S60
     draft=dflash2-ptqr-r1
@@ -164,9 +172,9 @@ case "$recipe" in
       draft_repo=voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR
       draft_rev=main
     fi ;;
-  *) echo "MI100_RECIPE must be qwen38, flint, bolt, hy4 or inkling2mini." >&2; exit 2 ;;
+  *) echo "MI100_RECIPE must be qwen38, qwen4, flint, bolt, hy4 or inkling2mini." >&2; exit 2 ;;
 esac
-if [[ "$recipe" == hy4 || "$recipe" == inkling2mini ]]; then
+if [[ "$recipe" == hy4 || "$recipe" == inkling2mini || "$recipe" == qwen4 ]]; then
   # Leave VLLM_API_KEY alone when set (an empty value means no
   # authentication); export LLAMA_API_KEY only when nothing is set, so the
   # recipe script still reads its key file when no credential exists.

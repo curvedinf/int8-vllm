@@ -183,13 +183,16 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
         embedding_dtype: str | None = None,
     ) -> "Qwen4ExpPLEEmbeddingMethod":
         """Select the concrete PLE embedding format for a layer."""
+        if embedding_dtype == "int8_per_row":
+            return Qwen4ExpPLEInt8RowEmbeddingMethod()
         if embedding_dtype == "nvfp4":
             return Qwen4ExpPLENvFp4EmbeddingMethod()
         if embedding_dtype == "float8_e4m3fn":
             return Qwen4ExpPLEFp8EmbeddingMethod()
         if embedding_dtype is not None:
             raise ValueError(
-                "ple_embedding_dtype must be 'nvfp4' or 'float8_e4m3fn', "
+                "ple_embedding_dtype must be 'int8_per_row', 'nvfp4' "
+                "or 'float8_e4m3fn', "
                 f"got {embedding_dtype!r}"
             )
         if quant_config is None:
@@ -327,6 +330,60 @@ class Qwen4ExpPLEUnquantizedEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     ) -> torch.Tensor:
         del layer, output_dtype
         return embeddings
+
+
+class Qwen4ExpPLEInt8RowEmbeddingMethod(Qwen4ExpPLEUnquantizedEmbeddingMethod):
+    """Signed INT8 lookup rows followed by a little-endian half-precision scale."""
+
+    def create_weights(
+        self,
+        layer,
+        input_size_per_partition,
+        output_partition_sizes,
+        input_size,
+        output_size,
+        params_dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        if input_size_per_partition % 2:
+            raise ValueError("INT8 PLE rows require a half-aligned embedding width")
+        super().create_weights(
+            layer,
+            input_size_per_partition + 2,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            torch.uint8,
+            **extra_weight_attrs,
+        )
+
+    def lookup_dtype(self, layer: nn.Module) -> torch.dtype:
+        return layer.params_dtype
+
+    @staticmethod
+    def _unpack(rows: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        codes = rows[..., :-2].view(torch.int8).float()
+        scales = rows[..., -2:].view(torch.float16).float()
+        return (codes * scales).to(dtype)
+
+    def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        return self._unpack(F.embedding(input_, layer.weight), layer.params_dtype)
+
+    def lookup_from_pinned(self, layer, ids, output) -> None:
+        row_bytes = layer.weight.shape[1]
+        rows = torch.empty(
+            (ids.numel(), row_bytes), dtype=torch.uint8, device=ids.device
+        )
+        _lookup_ple_embedding_from_pinned_kernel[(ids.numel(),)](
+            layer._uva_weight,
+            ids,
+            rows,
+            row_bytes,
+            layer.shard_indices.org_vocab_start_index,
+            layer.shard_indices.org_vocab_end_index,
+            BLOCK_D=triton.next_power_of_2(row_bytes),
+        )
+        output.copy_(self._unpack(rows, layer.params_dtype).view_as(output))
 
 
 class Qwen4ExpPLEFp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):

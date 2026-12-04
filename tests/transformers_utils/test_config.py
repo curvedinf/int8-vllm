@@ -323,3 +323,31 @@ def test_mrope_num_dims_from_nested_rope_parameters():
 
 def test_mrope_num_dims_without_mrope():
     assert mrope_num_dims(PreTrainedConfig()) == 0
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_split_image_processor_config(tmp_path, nested):
+    legacy = {"image_mean": [0.5] * 3, "image_std": [0.5] * 3}
+    processor = {"processor_class": "Qwen4VLProcessor"}
+    if nested:
+        processor["image_processor"] = {"image_mean": [0.25] * 3}
+    (tmp_path / "processor_config.json").write_text(json.dumps(processor))
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(legacy))
+    result = config_module.get_hf_image_processor_config(
+        tmp_path, local_files_only=True
+    )
+    assert result == processor.get("image_processor", legacy)
+
+
+def test_qwen4_moe_builtin_mtp():
+    from vllm.config.speculative import SpeculativeConfig
+    from vllm.transformers_utils.configs.qwen4_moe import Qwen4MoeConfig
+
+    config = Qwen4MoeConfig(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config={"hc_count": 4, "mtp_num_hidden_layers": 1},
+    )
+    draft = SpeculativeConfig.hf_config_override(config)
+    assert draft.architectures == ["Qwen4ExpMTP"]
+    assert draft.n_predict == 1
+    assert draft.hc_mult == 4

@@ -8,7 +8,6 @@ from typing import ClassVar, cast
 
 import torch
 from torch import nn
-from transformers import Qwen4ExpTextConfig
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
@@ -25,6 +24,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.platforms import current_platform
+from vllm.transformers_utils.configs.qwen4_moe import Qwen4ExpTextConfig
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -59,7 +59,6 @@ from vllm.v1.worker.workspace import (
 )
 
 from ..common.qsa_cache import QSAForwardMetadata
-from . import model
 from .indexer_qsa import QSAIndexer
 
 
@@ -112,7 +111,30 @@ _OCTAVE_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "octave_k3v3",
     "octave_k3v3_compact",
 )
-_QSA_CACHE_DTYPES: tuple[CacheDType, ...] = ("auto", "bfloat16", *_OCTAVE_CACHE_DTYPES)
+_QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
+    "auto",
+    "bfloat16",
+    "int8_block_g128",
+    *_OCTAVE_CACHE_DTYPES,
+)
+
+
+def g128_cache_views(cache: torch.Tensor, head_dim: int):
+    """View each [block, head, slot] cell as K/data/scale and V/data/scale."""
+    groups = head_dim // 128
+    if cache.dtype != torch.int8 or head_dim % 128 or not groups:
+        raise ValueError("QSA G128 needs int8 storage and complete 128-channel groups")
+    half = ((head_dim + groups * 2 + 15) // 16) * 16
+    if cache.shape[-1] != 2 * half:
+        raise ValueError("QSA G128 cache width differs from its attention spec")
+    key, value = cache.transpose(1, 2).split(half, dim=-1)
+    scales = slice(head_dim, head_dim + groups * 2)
+    return (
+        key[..., :head_dim],
+        value[..., :head_dim],
+        key[..., scales].view(torch.float16),
+        value[..., scales].view(torch.float16),
+    )
 
 
 class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
@@ -123,11 +145,17 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
     sparse decode kernel over the selected positions.
     """
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = list(_QSA_CACHE_DTYPES)
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if spec.kv_quant_mode.is_int8_block:
+            from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+                RocmAiterUnifiedAttentionBackend,
+            )
+
+            return RocmAiterUnifiedAttentionBackend.customize_spec(spec)
         from vllm.v1.attention.backends.rocm_octave_attn import (
             RocmOctaveAttentionBackend,
         )
@@ -166,8 +194,32 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
     supports_dcp: bool = False
     supports_pcp: bool = False
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        num_heads,
+        head_size,
+        scale,
+        num_kv_heads,
+        alibi_slopes,
+        sliding_window,
+        kv_cache_dtype,
+        *args,
+        **kwargs,
+    ) -> None:
+        # The G128 path owns its writer and sparse reader. FA initializes
+        # shared attention metadata and has no kernels for this cache format.
+        super().__init__(
+            num_heads,
+            head_size,
+            scale,
+            num_kv_heads,
+            alibi_slopes,
+            sliding_window,
+            "auto" if kv_cache_dtype == "int8_block_g128" else kv_cache_dtype,
+            *args,
+            **kwargs,
+        )
+        self.kv_cache_dtype = kv_cache_dtype
         if not is_flash_attn_varlen_func_available():
             raise NotImplementedError("Qwen4Exp QSA requires FlashAttention")
         if self.dcp_world_size != 1:
@@ -245,6 +297,21 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if self.kv_cache_dtype == "int8_block_g128":
+            from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+                reshape_and_cache_g8,
+            )
+
+            n = slot_mapping.shape[0]
+            if n:
+                reshape_and_cache_g8(
+                    key[:n],
+                    value[:n],
+                    *g128_cache_views(kv_cache, self.head_size),
+                    slot_mapping,
+                    group=128,
+                )
+            return
         if self.octave_fmt is None:
             super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
             return
@@ -329,12 +396,16 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 self._stags,
             )
             return output
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        scales = None
+        if self.kv_cache_dtype == "int8_block_g128":
+            key_cache, value_cache, ks, vs = g128_cache_views(kv_cache, self.head_size)
+            scales = (ks, vs)
+        else:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.head_size, dim=-1
+            )
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
-        if key_cache.dtype != torch.bfloat16 or query.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA requires BF16 Q/K/V")
-
         from .ops.qsa import qsa_sparse_paged_attention
 
         qsa_sparse_paged_attention(
@@ -345,6 +416,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             attn_metadata.block_table,
             token_to_req,
             output[:num_tokens],
+            scales=scales,
         )
         return output
 
@@ -365,12 +437,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         prefix: str = "",
     ) -> None:
         nn.Module.__init__(self)
+        from .model import without_modelopt_fp4
+
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
         if cache_config is None:
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
-        if model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        if model_config.dtype not in (torch.bfloat16, torch.float16):
+            raise NotImplementedError("Qwen4 QSA requires BF16 or FP16 activations")
         if cache_config.cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16 or Octave main KV cache"
@@ -421,7 +495,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.total_num_heads * (1 + self.attn_output_gate),
             self.total_num_kv_heads,
             bias=False,
-            quant_config=model.without_modelopt_fp4(quant_config),
+            quant_config=without_modelopt_fp4(quant_config),
             prefix=f"{prefix}.qkv_proj",
         )
         self.o_proj = RowParallelLinear(
@@ -457,10 +531,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache_dtype, model_config
         )
         if (
-            self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
-            and self.kv_cache_torch_dtype != torch.bfloat16
+            self.kv_cache_dtype not in (*_OCTAVE_CACHE_DTYPES, "int8_block_g128")
+            and self.kv_cache_torch_dtype != model_config.dtype
         ):
-            raise NotImplementedError("Qwen4Exp QSA requires BF16 cache storage")
+            raise NotImplementedError(
+                "QSA floating cache must match the activation dtype"
+            )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
@@ -492,7 +568,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.attn_output_gate
             and self.indexer.use_fused_pre_indexer
             and self.head_dim & (self.head_dim - 1) == 0
-            and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
+            and self.kv_cache_dtype not in (*_OCTAVE_CACHE_DTYPES, "int8_block_g128")
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.register_buffer(

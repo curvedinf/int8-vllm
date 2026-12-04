@@ -1405,8 +1405,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         )
         return kwargs
 
-    @staticmethod
-    def _expands_only_video_token(hf_processor: ProcessorMixin) -> bool:
+    def _expands_only_video_token(self, hf_processor: ProcessorMixin) -> bool:
         """Transformers>=5.10 processors override `replace_video_token`
         to expand only the bare video token, keeping the prompt's outer
         `<|vision_start|>`/`<|vision_end|>` markers."""
@@ -1528,10 +1527,6 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 )
                 timestamps_per_video.append(timestamps)
 
-                video_mm_data = dict()
-                video_mm_data["videos"] = [[video_array]]
-                video_mm_data["video_metadata"] = [[metadata]]
-
                 # When num_frames is specified, explicitly set fps=None
                 # to prevent HF's BaseVideoProcessor.preprocess() from
                 # filling in the class default (fps=2) via setdefault(),
@@ -1542,11 +1537,15 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 ):
                     video_scoped_kwargs["fps"] = None
 
+                hf_processor = self.info.get_hf_processor(**video_mm_kwargs)
+                # When a videos_kwargs scope is present, older HF processors
+                # drop flat video_metadata and silently sample at 24 fps.
+                video_scoped_kwargs["video_metadata"] = [[metadata]]
                 video_outputs = self.info.ctx.call_hf_processor(
-                    self.info.get_hf_processor(**video_mm_kwargs),
+                    hf_processor,
                     dict(
                         text="<|vision_start|><|video_pad|><|vision_end|>",
-                        **video_mm_data,
+                        videos=[[video_array]],
                     ),
                     video_mm_kwargs,
                 )

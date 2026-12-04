@@ -251,6 +251,31 @@ class SimpleMRopeVisionModel(torch.nn.Module):
             )
 
 
+def test_packed_mrope_vision_output_on_empty_rank(monkeypatch):
+    from vllm.model_executor.models import vision
+
+    encoder = SimpleMRopeVisionModel().half()
+    encoder.register_parameter(
+        "patch_codes", torch.nn.Parameter(torch.zeros(1, dtype=torch.int8), False)
+    )
+    encoder.dtype = encoder.linear.weight.dtype
+    assert next(encoder.parameters()).dtype == torch.int8
+    monkeypatch.setattr(vision, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vision, "get_tensor_model_parallel_rank", lambda: 1)
+
+    def gather(empty_rank, dim):
+        assert empty_rank.dtype == encoder.dtype
+        return torch.cat([torch.ones_like(empty_rank), empty_rank], dim=dim)
+
+    monkeypatch.setattr(vision, "tensor_model_parallel_all_gather", gather)
+    (embeds,) = run_dp_sharded_mrope_vision_model(
+        encoder, torch.zeros((4, 768)), [[1, 2, 2]], rope_type="rope_3d"
+    )
+    torch.testing.assert_close(
+        embeds, torch.ones(1, encoder.out_hidden_size, dtype=encoder.dtype)
+    )
+
+
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize(
     "batch_size",

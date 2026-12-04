@@ -342,8 +342,7 @@ class Cosmos3EdgeProcessingInfo(Qwen3VLProcessingInfo):
 
 
 class Cosmos3EdgeMultiModalProcessor(Qwen3VLMultiModalProcessor):
-    @staticmethod
-    def _expands_only_video_token(_hf_processor: ProcessorMixin) -> bool:
+    def _expands_only_video_token(self, _hf_processor: ProcessorMixin) -> bool:
         # Cosmos renders each video as a full
         # <|vision_start|><|video_pad|><|vision_end|> placeholder, and its
         # reference processor replaces that entire triplet with timestamped,

@@ -28,6 +28,7 @@ _VLLM_RENDERERS = {
     "hf": ("hf", "HfRenderer"),
     "hy_v4": ("hy_v4", "HYV4Renderer"),
     "kimi_audio": ("hf", "HfRenderer"),
+    "qwen4": ("qwen4", "Qwen4Renderer"),
     "kimi_k3": ("kimi_k3", "KimiK3Renderer"),
     "mistral": ("mistral", "MistralRenderer"),
     "terratorch": ("terratorch", "TerratorchRenderer"),

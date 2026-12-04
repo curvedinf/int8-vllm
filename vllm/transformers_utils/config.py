@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import math
 import os
 from collections.abc import Callable, Iterator, Sequence
@@ -24,6 +25,7 @@ from transformers.models.auto.modeling_auto import (
 )
 from transformers.models.auto.tokenization_auto import get_tokenizer_config
 from transformers.utils import CONFIG_NAME as HF_CONFIG_NAME
+from transformers.utils import IMAGE_PROCESSOR_NAME, cached_file
 
 from vllm import envs
 from vllm.logger import init_logger
@@ -129,6 +131,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     colqwen3="ColQwen3Config",
     ops_colqwen3="OpsColQwen3Config",
     qwen3_vl_nemotron_embed="Qwen3VLNemotronEmbedConfig",
+    qwen4_moe="Qwen4MoeConfig",
     deepseek_vl_v2="DeepseekVLV2Config",
     deepseek_v32="DeepseekV3Config",
     dory="DoryConfig",
@@ -1262,9 +1265,27 @@ def get_hf_image_processor_config(
     # ModelScope does not provide an interface for image_processor
     if envs.VLLM_USE_MODELSCOPE:
         return dict()
-    return get_image_processor_config(
+    config = get_image_processor_config(
         model, token=hf_token, revision=revision, **kwargs
     )
+    if config:
+        return config
+    # Some releases ship a class-only processor_config.json alongside a
+    # complete preprocessor_config.json. Older Transformers prefers the
+    # former even when it has no image_processor section.
+    path = cached_file(
+        model,
+        IMAGE_PROCESSOR_NAME,
+        token=hf_token,
+        revision=revision,
+        _raise_exceptions_for_gated_repo=False,
+        _raise_exceptions_for_missing_entries=False,
+        **kwargs,
+    )
+    if path is None:
+        return {}
+    with open(path, encoding="utf-8") as source:
+        return json.load(source)
 
 
 def get_hf_text_config(config: PreTrainedConfig):

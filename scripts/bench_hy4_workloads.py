@@ -35,6 +35,10 @@ SOURCES = (
     "vllm/engine/arg_utils.py",
     "vllm/v1/request.py",
     "vllm/v1/worker/gpu_worker.py",
+    "vllm/sampling_params.py",
+    "vllm/model_executor/models/qwen3_next.py",
+    "vllm/config/model.py",
+    "vllm/multimodal/processing/processor.py",
 )
 QUESTIONS = (
     "Walk through the main execution path and identify where it records progress.",
@@ -49,6 +53,10 @@ QUESTIONS = (
     "Identify useful instrumentation for understanding performance of this code.",
     "Explain how configuration choices affect the runtime behavior shown here.",
     "Describe what a new maintainer should understand before modifying this code.",
+    "Follow an invalid input through validation and explain the error the caller sees.",
+    "Explain which tensors are sharded and how this code combines their results.",
+    "Identify configuration dependencies and show where the code enforces them.",
+    "Describe how one request's inputs are prepared for the model in this excerpt.",
 )
 SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "ignore_eos": True}
 
@@ -61,7 +69,11 @@ def prepare(args):
         ["git", "rev-parse", args.revision], text=True
     ).strip()
     excerpts = []
-    for name in SOURCES:
+    # Preserve the original 12-request corpus for existing comparisons.
+    size = max(12, args.concurrency)
+    if size > len(SOURCES):
+        raise ValueError(f"Only {len(SOURCES)} distinct workload excerpts are defined")
+    for name in SOURCES[:size]:
         source = subprocess.check_output(["git", "show", f"{base}:{name}"], text=True)
         excerpts.append((name, tokenizer.encode(source, add_special_tokens=False).ids))
 
@@ -84,7 +96,7 @@ def prepare(args):
         "revision": base,
         "shared": shared,
         "short": short,
-        "questions": QUESTIONS,
+        "questions": QUESTIONS[:size],
         "witness": excerpt(0, 2900, 849),
     }
     corpus["sha256"] = digest(corpus)

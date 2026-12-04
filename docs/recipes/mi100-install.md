@@ -1,10 +1,11 @@
 # Install and serve a model on MI100
 
-These recipes run an OpenAI-compatible API on a single Linux host with 32 GiB AMD Instinct MI100 cards. Choose a model and the connection between your GPUs. The launcher downloads the matching target and draft together.
+These recipes run an OpenAI-compatible API on a single Linux host with 32 GiB AMD Instinct MI100 cards. Choose a model and the connection between your GPUs. The launcher downloads published recipe checkpoints. Build local PTQR checkpoints using the model's recipe before starting the server.
 
 | Model | Inputs | `MI100_RECIPE` | Cards | API model ID | Disk for checkpoints |
 | --- | --- | --- | --- | --- | --- |
 | [Qwen3.8-27B](README.md) | Text, image, video | `qwen38` | 2, 3 or 4 | `qwen3.8-27b-gptq8` | About 32 GiB |
+| [Qwen4-35B-A3B](qwen4-35b.md) | Text, image, video | `qwen4` | 4 | `qwen4-35b-a3b` | 39.1 GiB for the standalone target |
 | [Flint](flint.md) | Text | `flint` | 2, 3 or 4 | `flint` | About 39 GiB |
 | [Nemotron Bolt](nemotron_bolt.md) | Text, image, video | `bolt` | 2, 3 or 4 | `nemotron-bolt` | About 24 GiB |
 | [HY4-Flash](hy4-flash.md) | Text, image, video | `hy4` | 4 | `hy4-flash` | About 113 GiB including the n-gram tables |

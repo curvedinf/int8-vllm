@@ -25,6 +25,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "ColQwen3Config": "vllm.transformers_utils.configs.colqwen3",
     "OpsColQwen3Config": "vllm.transformers_utils.configs.colqwen3",
     "Qwen3VLNemotronEmbedConfig": "vllm.transformers_utils.configs.colqwen3",
+    "Qwen4MoeConfig": "vllm.transformers_utils.configs.qwen4_moe",
     "DeepseekVLV2Config": "vllm.transformers_utils.configs.deepseek_vl2",
     "DeepseekV41Config": "vllm.transformers_utils.configs.deepseek_v41",
     "DoryConfig": "vllm.transformers_utils.configs.dory",

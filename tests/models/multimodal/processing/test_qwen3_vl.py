@@ -75,6 +75,17 @@ def _build_video_mm_data(
 
 
 @pytest.mark.parametrize("model_id", [MODEL_ID])
+def test_processor_default_sampling_uses_source_fps(model_id: str) -> None:
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"video": 1})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    mm = _build_video_mm_data(num_frames=12, original_fps=2.0)
+    inputs = processor.info.parse_mm_data(mm)
+    result = processor._apply_hf_processor_main(inputs, {})
+    assert result["video_grid_thw"][0, 0] == 6
+    assert result["timestamps"][0] == [0.25, 1.25, 2.25, 3.25, 4.25, 5.25]
+
+
+@pytest.mark.parametrize("model_id", [MODEL_ID])
 def test_processor_partial_scoped_image_size(model_id: str) -> None:
     """Partial image ``size`` must be completed and applied before the HF call.
 

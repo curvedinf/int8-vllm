@@ -17,6 +17,7 @@
 !scripts/mi100_cpu_map.py
 !scripts/mi100-cpu-map.sh
 !scripts/serve_recipe_qwen38.sh
+!scripts/serve_recipe_qwen4.sh
 !scripts/serve_recipe_flint.sh
 !scripts/serve_recipe_bolt.sh
 !scripts/serve_recipe_hy4.sh

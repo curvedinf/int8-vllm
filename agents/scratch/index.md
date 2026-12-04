@@ -1,5 +1,7 @@
 # Scratch index
 
+- [Qwen4 35B](qwen4-35b.md) tracks the ordered base, draft, TP4 and no-XGMI runs.
+
 - [HY4 Flash](hy4-flash.md) records the port, checkpoint and direct-storage state.
 
 - [Bolt INT8 residuals](bolt-residual-int8.md): requested text-path conversion and live gates.

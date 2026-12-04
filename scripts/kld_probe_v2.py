@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """KLD probe v2: deterministic quant-quality gate vs a reference dump.
 
-Fixes the v1 sampling-path artifact (temp=1.0 continuations -> disjoint top-k
-sets -> inf KLD). v2 uses greedy continuations (deterministic given weights)
-and dumps per-position top-K logprobs along the *reference's* greedy path for
-every variant, so supports always intersect.
+Capture each model's own greedy continuation and per-position top-K logprobs.
+The legacy KL compares intersecting support at equal output offsets. Once two
+continuations diverge, those positions have different token histories.
 
 Modes:
   capture  --model X --tag T   : dump greedy texts + top-K logprob dumps
@@ -23,6 +22,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -121,12 +121,14 @@ def http_post(url, payload, timeout=600):
         return json.loads(r.read())
 
 
-def capture(tag, concurrency=2):
+def capture(tag, concurrency=1):
     """Greedy continuation + top-K logprobs at every position via completions API."""
     url = server_url()
     texts, dumps = [], []
     t0 = time.time()
-    for i, p in enumerate(PROMPTS):
+
+    def capture_prompt(item):
+        i, p = item
         try:
             r = http_post(
                 f"{url}/v1/completions",
@@ -139,7 +141,6 @@ def capture(tag, concurrency=2):
                 },
             )
             ch = r["choices"][0]
-            texts.append(ch.get("text", ""))
             lp = ch.get("logprobs") or {}
             # Completions API legacy format: top_logprobs is a list of
             # {token: logprob} dicts per position.
@@ -156,13 +157,20 @@ def capture(tag, concurrency=2):
                         if tok and v > -50:
                             d[tok] = v
                 per_pos.append(d)
-            dumps.append(per_pos)
+            return ch.get("text", ""), per_pos
         except Exception as e:  # noqa: BLE001
             print(f"  prompt {i} FAILED: {e}", flush=True)
-            texts.append("")
-            dumps.append([])
-        if (i + 1) % 16 == 0:
-            print(f"  {i+1}/{len(PROMPTS)} ({time.time()-t0:.0f}s)", flush=True)
+            return "", []
+
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        # map yields in prompt order even when requests finish out of order.
+        for i, (text, positions) in enumerate(
+            pool.map(capture_prompt, enumerate(PROMPTS)), start=1
+        ):
+            texts.append(text)
+            dumps.append(positions)
+            if i % 16 == 0:
+                print(f"  {i}/{len(PROMPTS)} ({time.time()-t0:.0f}s)", flush=True)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = OUT_DIR / f"{tag}.npz"
@@ -236,9 +244,11 @@ def main():
     ap.add_argument("--model", default=None, help="unused for server mode; kept for CLI compat")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--ref-tag", default=None)
-    ap.add_argument("--concurrency", type=int, default=2)
+    ap.add_argument("--concurrency", type=int, default=1)
     args = ap.parse_args()
     if args.mode == "capture":
+        if args.concurrency < 1:
+            ap.error("--concurrency must be positive")
         return capture(args.tag, args.concurrency)
     return compare(args.tag, args.ref_tag or "R0")
 

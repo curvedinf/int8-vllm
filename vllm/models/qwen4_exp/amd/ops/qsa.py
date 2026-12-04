@@ -14,6 +14,12 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx908
+
+    _MIN_QUERY_TILE = 16 if on_gfx908() else 1
+else:
+    _MIN_QUERY_TILE = 1
 
 
 @triton.jit
@@ -189,6 +195,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
     indices_ptr,
     block_table_ptr,
     token_to_req_ptr,
@@ -203,6 +211,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     stride_v_block,
     stride_v_token,
     stride_v_head,
+    stride_s_block,
+    stride_s_token,
+    stride_s_head,
     stride_indices_row,
     stride_table_req,
     stride_output_row,
@@ -217,6 +228,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     HEAD_DIM: tl.constexpr,
     NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
+    G128: tl.constexpr,
     NUM_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -292,6 +304,25 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=valid[:, None],
             other=0.0,
         )
+        if G128:
+            base = (
+                safe_page * stride_s_block
+                + page_offset * stride_s_token
+                + kv_head * stride_s_head
+            )
+            groups = dim_offsets // 128
+            ks = tl.load(
+                k_scale_ptr + base[None, :] + groups[:, None],
+                mask=valid[None, :],
+                other=0.0,
+            )
+            vs = tl.load(
+                v_scale_ptr + base[:, None] + groups[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            keys = (keys.to(tl.float32) * ks).to(query.dtype)
+            values = (values.to(tl.float32) * vs).to(query.dtype)
         scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16.
         scores *= softmax_scale_log2
@@ -824,8 +855,10 @@ def qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    *,
+    scales: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged BF16 K/V caches."""
+    """Run sparse GQA over floating or G128 INT8 paged K/V."""
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA sparse attention requires a GPU and Triton")
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
@@ -842,7 +875,17 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
-    assert q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
+    assert q.dtype in (torch.bfloat16, torch.float16)
+    if scales is None:
+        assert q.dtype == k_cache.dtype == v_cache.dtype
+        ks, vs = k_cache, v_cache
+    else:
+        ks, vs = scales
+        assert head_dim % 128 == 0 and k_cache.dtype == v_cache.dtype == torch.int8
+        assert ks.shape == vs.shape == (*k_cache.shape[:3], head_dim // 128)
+        assert ks.stride() == vs.stride() and ks.stride(-1) == 1
+        assert ks.device == vs.device == q.device
+        assert ks.dtype == vs.dtype == torch.float16
     assert logical_indices.dtype == block_table.dtype == torch.int32
     assert token_to_req.dtype == torch.int32
     assert q.device == k_cache.device == v_cache.device
@@ -861,7 +904,11 @@ def qsa_sparse_paged_attention(
         return out
 
     group_size = q.shape[1] // k_cache.shape[2]
-    block_m = triton.next_power_of_2(group_size)
+    # CDNA1 MFMA needs at least 16 rows. Mask the padded query heads.
+    block_m = max(
+        triton.next_power_of_2(group_size),
+        16 if scales is not None else _MIN_QUERY_TILE,
+    )
     base_programs = q.shape[0] * k_cache.shape[2]
     small_profile_limit = 8 if block_m <= 8 else 4
 
@@ -907,6 +954,8 @@ def qsa_sparse_paged_attention(
         q,
         k_cache,
         v_cache,
+        ks,
+        vs,
         logical_indices,
         block_table,
         token_to_req,
@@ -921,6 +970,9 @@ def qsa_sparse_paged_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         v_cache.stride(2),
+        ks.stride(0),
+        ks.stride(1),
+        ks.stride(2),
         logical_indices.stride(0),
         block_table.stride(0),
         out.stride(0),
@@ -935,6 +987,7 @@ def qsa_sparse_paged_attention(
         HEAD_DIM=q.shape[2],
         NUM_QUERY_HEADS=q.shape[1],
         NUM_SPLITS=num_splits,
+        G128=scales is not None,
         NUM_TILES=num_tiles,
         BLOCK_M=block_m,
         BLOCK_N=block_n,

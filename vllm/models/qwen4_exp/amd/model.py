@@ -7,7 +7,6 @@ from itertools import islice
 
 import torch
 from torch import nn
-from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -51,12 +50,7 @@ from vllm.model_executor.models.qwen3_next import (
     Qwen3NextAttention,
     Qwen3NextSparseMoeBlock,
 )
-from vllm.model_executor.models.qwen3_vl import (
-    Qwen3_VisionTransformer,
-    Qwen3VLDummyInputsBuilder,
-    Qwen3VLMultiModalProcessor,
-    Qwen3VLProcessingInfo,
-)
+from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     StageMissingLayer,
@@ -73,19 +67,25 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.transformers_utils.configs.qwen4_moe import (
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+)
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.processing import Qwen4ExpProcessingInfo, Qwen4MultiModalProcessor
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ops.sequence_parallel import sp_reduce_scatter, sp_shard
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .vision import Qwen4VisionTransformer
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
-_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention", "full_attention")
 
 
 def without_modelopt_fp4(
@@ -258,7 +258,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
             hidden_size=config.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=vllm_config.model_config.dtype,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -454,7 +454,7 @@ class Qwen4ExpModel(nn.Module):
             hc_config = HyperConnectionConfig(
                 hc_count=config.hc_count,
                 hidden_size=config.hidden_size,
-                params_dtype=torch.bfloat16,
+                params_dtype=vllm_config.model_config.dtype,
                 hc_lowrank=config.hc_lowrank,
                 rms_norm_eps=config.rms_norm_eps,
                 hc_per_branch_norm=True,
@@ -870,13 +870,8 @@ class Qwen4ExpForCausalLM(
         return loader.load_weights(weights, mapper=mapper)
 
 
-class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
-    def get_hf_config(self) -> Qwen4ExpConfig:
-        return self.ctx.get_hf_config(Qwen4ExpConfig)
-
-
 @MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor,
+    Qwen4MultiModalProcessor,
     info=Qwen4ExpProcessingInfo,
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
@@ -933,7 +928,7 @@ class Qwen4ExpForConditionalGeneration(
             self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
 
             with self._mark_tower_model(vllm_config, {"image", "video"}):
-                self.visual = Qwen3_VisionTransformer(
+                self.visual = Qwen4VisionTransformer(
                     config.vision_config,
                     norm_eps=config.text_config.rms_norm_eps,
                     quant_config=quant_config,
