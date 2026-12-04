@@ -132,6 +132,13 @@ class KSDraftSpeculator(BaseSpeculator):
             tuple(t) for t in meta["config"].get("taps", KS_TAPS)
         )
         self._n_kv_heads = int(meta["config"].get("n_kv_heads", 8))
+        # Bonus-token trunk (ksdraft bonus_token): the trunk's last position is
+        # the sampled token, so the window is 17 and block offset 0 is the
+        # first real draft (nothing is replaced). KSDRAFT_WINDOW still wins.
+        self._bonus = bool(meta["config"].get("bonus_token", False))
+        if self._bonus and "KSDRAFT_WINDOW" not in os.environ:
+            self.window = 17
+            self._win = torch.arange(self.window, device=device)
         if self._kv_ok and self._block_len < 2:
             raise ValueError("KV-reuse drafting needs room for the sampled token and a proposal")
 
@@ -150,7 +157,7 @@ class KSDraftSpeculator(BaseSpeculator):
 
         self.proposer = KSDraftProposer(
             self.speculative_config.model, device=self.device, int8=True,
-            embedding=emb, head=head)
+            embedding=emb, head=head, window=self.window)
 
     def _full_table(self, layer):
         weight = layer.weight.detach()
@@ -211,13 +218,17 @@ class KSDraftSpeculator(BaseSpeculator):
     def _read_kv_streams(self, num_reqs, kv_end):
         views = self._resolve_taps()
         bts = self.block_tables.input_block_tables
-        S = self.kv_window + self.window - 1
+        # bonus-token trunk: the sampled token's slot repeats the anchor's (it
+        # has no target KV yet), exactly as the trainer builds the stream
+        S = self.kv_window + self.window - 1 - int(self._bonus)
         pos = (kv_end[:, None] + 1 - S) + torch.arange(S, device=self.device)[None]
         pos = pos.clamp_min(0).clamp_max(kv_end[:, None])
         # SWA taps hold no keys older than the sliding window; the oldest
         # window-1 stream positions repeat the window edge instead of
         # reading null blocks
         pos = pos.clamp_min((kv_end + 1 - self.kv_window).clamp_min(0)[:, None])
+        if self._bonus:
+            pos = torch.cat([pos, kv_end[:, None]], dim=1)
 
         codes, scales = [], []
         for group_id, codes_k, scale_k, codes_v, scale_v in views:
@@ -291,9 +302,22 @@ class KSDraftSpeculator(BaseSpeculator):
             computed = self.req_states.num_computed_tokens.gpu[idx].long()
             end = (computed - 1).clamp_min(0)
         pos = (end[:, None] + 1 - self.window + self._win).clamp_min(0)
+        if self._bonus:
+            # last trunk position = the sampled token (lens - 1); requests
+            # still prefilling have none and are masked below
+            pos = pos.clamp_max((lens - 1)[:, None])
         toks = token_ids[idx[:, None], pos]
         if self._kv_ok:
             kv = self._read_kv_streams(num_reqs, end)
+            if self._is_src and self._bonus:
+                ready = (computed > 0) & (lens == computed + 1) & (num_sampled[:num_reqs] > 0)
+                buf.fill_(-1)
+                if bool(ready.any()):
+                    out = self.proposer.propose_block_with_kv(toks, kv, n)
+                    buf[:, :n].copy_(torch.where(ready[:, None], out, -1))
+                if self._tp.world_size > 1:
+                    self._tp.broadcast(buf, src=0)
+                return buf
             if self._is_src:
                 # Verification computed KV for all accepted drafts. Only the
                 # final sampled (bonus/replacement) token lacks target KV.
