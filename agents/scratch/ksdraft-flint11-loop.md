@@ -274,7 +274,7 @@ it1_a baseline (block 8, lr 1.5e-4, muon 1e-3) | it1_b block 16 |
 it1_c lr 3e-4 / muon 2e-3 | it1_d lr 6e-4 / muon 4e-3. 10k steps each,
 anchor-frac 0.5, holdout 5%, proxy every 250 steps (256 windows).
 Logs `agents/tmp/train_flint11_it1_*.log`; report with
-`python agents/tmp/loop_report.py /home/curved/ksdraft/runs/flint11_it1_{a,b,c,d}`.
+`python agents/tmp/loop_report.py ~/ksdraft/runs/flint11_it1_{a,b,c,d}`.
 
 ### Data phase for iteration 2 (13:38-15:20 UTC)
 `agents/tmp/gen_flint11.sh shard1 1200 600 5000 12 100` (BF16 teacher at
@@ -465,6 +465,23 @@ Decision: cycle 3 trains on more data (data phase below), 8k-step cycles,
 and runs the package on a FRESH pair (full package vs control, same
 store) where no warm start anchors the adapters to the position-free
 solution; the Flint config flags stay off until that A/B reads out.
+
+Data phase launched 00:30 UTC Dec 4 (agents/tmp/data_phase_v3.sh 400 6000
+13 110 3; log agents/tmp/data_phase_v3.log): teacher up at 210 s, ~85
+conversations/min -> ~75 min of generation, then short3 + 3 long3 packs
+(~45 min), then concat into runs/flint11_signals/all_v3 (gate: merged-pack
+alignment; expect ~8M tokens / ~35 GB).
+
+Cycle 3 launch (after the data phase; STORE=all_v3; 8k steps, 2.6 s/step
+x 4 runs ~ 5.8 h; read every 250 steps):
+  it4_c  GPU0  resume it3_a ckpt_003999 (control), --warmup-steps 50
+  it4_p  GPU1  resume it3_a ckpt_003999 + --kv-rope-theta 10000 --kv-slot-bias --kv-trunk-attn, --warmup-steps 50
+  it4_fp GPU2  fresh + --kv-rope-theta 10000 --kv-slot-bias --kv-trunk-attn, --warmup-steps 200
+  it4_fc GPU3  fresh control, --warmup-steps 200
+Fresh reference on all_v1 (it1_b): E 0.063 @249, 0.125 @999, 0.149 @1999.
+Launcher: `STORE=~/ksdraft/runs/flint11_signals/all_v3 bash
+agents/tmp/train_flint11.sh <name> <gpu> 8000 [flags]`. Kill leftovers by
+explicit PID only (never pkill -f on a pattern that appears in the shell).
 
 ## Open items
 
