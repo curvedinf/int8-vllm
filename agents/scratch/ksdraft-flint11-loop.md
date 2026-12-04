@@ -472,12 +472,15 @@ conversations/min -> ~75 min of generation, then short3 + 3 long3 packs
 (~45 min), then concat into runs/flint11_signals/all_v3 (gate: merged-pack
 alignment; expect ~8M tokens / ~35 GB).
 
-Cycle 3 launch (after the data phase; STORE=all_v3; 8k steps, 2.6 s/step
-x 4 runs ~ 5.8 h; read every 250 steps):
+Cycle 3 launch (agents/tmp/launch_cycle3.sh; after the data phase and the
+BONUS_TOKEN=1 serving smoke; STORE=all_v3; 8k steps, ~2.6 s/step x 4 runs
+~ 5.8 h; read every 250 steps, 512 held-out windows per read):
   it4_c  GPU0  resume it3_a ckpt_003999 (control), --warmup-steps 50
-  it4_p  GPU1  resume it3_a ckpt_003999 + --kv-rope-theta 10000 --kv-slot-bias --kv-trunk-attn, --warmup-steps 50
-  it4_fp GPU2  fresh + --kv-rope-theta 10000 --kv-slot-bias --kv-trunk-attn, --warmup-steps 200
+  it4_b  GPU1  resume it3_a ckpt_003999 + --seq-len 17 --bonus-token, --warmup-steps 50
+  it4_fb GPU2  fresh + --seq-len 17 --bonus-token, --warmup-steps 200
   it4_fc GPU3  fresh control, --warmup-steps 200
+(The fresh package arm was dropped for the fresh bonus arm: the position
+fixes were neutral on warm starts and D13 has the measured premise.)
 Fresh reference on all_v1 (it1_b): E 0.063 @249, 0.125 @999, 0.149 @1999.
 Launcher: `STORE=~/ksdraft/runs/flint11_signals/all_v3 bash
 agents/tmp/train_flint11.sh <name> <gpu> 8000 [flags]`. Kill leftovers by
