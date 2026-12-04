@@ -508,6 +508,13 @@ the anchor's slot; unreplaced proxy; export roundtrip), fork b0c573f91b
 with BONUS_TOKEN=1 precedes cycle 3. Cycle 3's GPU1 arm is now
 it4_b = resume it3_a ckpt_003999 + --seq-len 17 --bonus-token (clean A/B
 against it4_c); the package moves to the fresh pair only.
+Measured premise (agents/tmp/bonus_token_ablation.py, it3_a ckpt_003999,
+128 held-out short-regime windows, anchor mix 0.5): the exact serving walk
+gives acc1 0.25 / E 0.29 (rate form 0.29); with the predecessor token fed
+to the head's last-write injection replaced by random ids, acc1 0.055 /
+E 0.06. The first real draft lives almost entirely on the bonus token, and
+today that dependence is one gated injection — the strongest evidence in
+this loop for running the bonus token through the trunk.
 
 ## Open items
 
