@@ -301,10 +301,12 @@ class KSDraftSpeculator(BaseSpeculator):
         if self._kv_ok:
             computed = self.req_states.num_computed_tokens.gpu[idx].long()
             end = (computed - 1).clamp_min(0)
-        pos = (end[:, None] + 1 - self.window + self._win).clamp_min(0)
+        # the token window ends at the anchor, or at the sampled (bonus) token
+        # after it in bonus mode; requests still prefilling have no sampled
+        # token (clamped here, masked below)
+        last = end + int(self._bonus)
+        pos = (last[:, None] + 1 - self.window + self._win).clamp_min(0)
         if self._bonus:
-            # last trunk position = the sampled token (lens - 1); requests
-            # still prefilling have none and are masked below
             pos = pos.clamp_max((lens - 1)[:, None])
         toks = token_ids[idx[:, None], pos]
         if self._kv_ok:
