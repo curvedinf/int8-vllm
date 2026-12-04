@@ -424,6 +424,48 @@ Muon + Adam fresh), so their first ~500 steps carry a colder optimizer
 than it3_r's. All three are zero-init additions (exact resume of the
 function); tests cover the resume paths and the GPU int8 paths.
 
+### Cycle 2 read (00:10 UTC Dec 4)
+Mean proxy E over all reads >= step 499: control 0.197 (12 reads),
+rotary 0.188 (11), rotary+bias 0.194 (4), rotary+bias+trunk 0.193 (1).
+All level within the +-0.03 read noise; the control's late reads reached
+0.245-0.252 (a1 0.22-0.23, block CE 5.8). The slot bias IS being learned:
+it3_b @999 layer 0 rms 0.67 / absmax 5.6 with a clean recency profile
+(+0.37 at the anchor's own slot and -1..-5, +0.16 at -5..-17, -0.08 for
+slots older than 257; per-head spread 0.62), layers 1-3 small (rms 0.03).
+So recency over the KV stream is learnable and was missing, yet it does
+not move the proxy: the recent slots' K/V (the target's layer-5/17/29/41
+representations of tokens whose identities the trunk already partly
+knows) add little beyond content retrieval + the 2-gram at this scale.
+Position-blindness was a real defect, not the binding constraint. The
+binding constraint is training volume: every arm's E still rises with
+steps (fresh control it1_b: 0.06 @249, 0.125 @999, 0.149 @1999 on all_v1),
+the store is 5.87M tokens (~1.7 epochs so far), and mining runs at
+~1.5M tokens/h (BF16 teacher prefill ~410 tok/s). The additions stay
+(defaults off; the Flint config decision is deferred to a fresh-run A/B
+where the warm start cannot anchor the adapters to the position-free
+solution).
+
+Next: serving gate on it3_a ckpt_003999 (control end), then a data phase
+(agents/tmp/data_phase_v3.sh: 400 w1 + 6000 short-answer conversations,
+~2.3M tokens, all_v3 ~8M tokens / ~35 GB — the page-cache cap for four
+trainers), then cycle 3 with 8k-step cycles (fewer warm-restart bounces).
+
+### Cycle 2 result (00:30 UTC Dec 4)
+4k cosine on all_v2 from it2_a ckpt_003999. Final reads: it3_a control E
+0.241 (a1 0.211), it3_r rotary E 0.235 / e_mean 0.371 (a1 0.211); it3_b
+(bias) stopped at 1.5k (E 0.189, block CE 5.69), it3_t (trunk) at 0.9k (E
+0.195; its trunk-attention out projections were still turning on: rms
+0.002 vs the reuse attention's 0.005-0.022). Serving gate on it3_a
+ckpt_003999 (no new flags): C12 greedy witness acceptance_length 1.2532
+(0.25 drafts/step, 13.7 tok/s per stream), W1 1.459 (0.46 drafts/step),
+W2 1.250 (0.25) — up from 1.221 / 1.294 / 1.214 on the cycle-1
+checkpoint (runs/witness_ksdraft_it3a.json, runs/prod_ksdraft_it3a.json).
+Proxy 0.24 -> serving 0.25 drafts/step: the proxy still tracks serving.
+Decision: cycle 3 trains on more data (data phase below), 8k-step cycles,
+and runs the package on a FRESH pair (full package vs control, same
+store) where no warm start anchors the adapters to the position-free
+solution; the Flint config flags stay off until that A/B reads out.
+
 ## Open items
 
 - First real serving gate after iteration 2; the production harness now
