@@ -145,3 +145,85 @@ def test_trained_vision_patch_and_position_grids(dist_init):
     torch.testing.assert_close(
         positions.weight, (codes.float() * scales[:, :1].float()).half(), rtol=0, atol=0
     )
+
+
+def test_qsa_stable_causal_order_at_native_cache_width():
+    from vllm.models.qwen4_exp.amd.ops.qsa import qsa_select_paged_tokens
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 wide-cache selection")
+
+    groups, block_size, budget, ratio = 780, 16, 2048, 4
+    k = budget // ratio
+    device = "cuda"
+    positions = torch.tensor(
+        [0, 3, 174, 2046, 2047, 2051, 2056, 3109],
+        dtype=torch.int32,
+        device=device,
+    )
+    cache = torch.zeros((49, block_size, 1, 128), dtype=torch.float16, device=device)
+    # Repeated quantized features force ties across the selection boundary.
+    scores = (torch.arange(groups, device=device) * 11) % 17
+    cache.view(-1, 128)[:groups, 0] = scores
+    queries = torch.zeros((len(positions), 1, 128), dtype=cache.dtype, device=device)
+    queries[..., 0] = 1
+    queries[1::2].zero_()
+    requests = torch.zeros_like(positions)
+    lengths = torch.tensor([groups * ratio], dtype=torch.int32, device=device)
+    expected = torch.full((len(positions), budget + ratio - 1), -1, dtype=torch.int32)
+    for row, position in enumerate(positions.tolist()):
+        complete, tail = divmod(position + 1, ratio)
+        values = scores[:complete].cpu() if row % 2 == 0 else torch.zeros(complete)
+        chosen = values.argsort(descending=True, stable=True)[:k].sort().values
+        tokens = (chosen[:, None] * ratio + torch.arange(ratio)).flatten()
+        tokens = torch.cat((tokens, complete * ratio + torch.arange(tail)))
+        expected[row, : len(tokens)] = tokens
+    for pages in (49, 16384):
+        # The same live groups can sit behind either a small or a native
+        # million-token page table. Physical capacity must not affect QSA.
+        table = torch.zeros((1, pages), dtype=torch.int32, device=device)
+        table[0, :49] = torch.arange(49, dtype=torch.int32, device=device)
+        for _ in range(3):
+            selected = qsa_select_paged_tokens(
+                queries, cache, table, requests, positions, lengths, budget, ratio
+            )
+            assert torch.equal(selected.cpu(), expected)
+
+
+def test_qsa_million_token_logical_block_indices():
+    from vllm.models.qwen4_exp.amd.ops.qsa import qsa_select_paged_tokens
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 wide-cache selection")
+
+    ratio, block_size, budget, pages = 4, 16, 2048, 16384
+    context = pages * block_size * ratio
+    position = context - 2
+    device = "cuda"
+    table = torch.zeros((1, pages), dtype=torch.int32, device=device)
+    table[:, -2:] = 1
+    cache = torch.zeros((2, block_size, 1, 128), dtype=torch.float16, device=device)
+    cache[1, :, :, 0] = 1
+    query = torch.zeros((1, 1, 128), dtype=cache.dtype, device=device)
+    query[..., 0] = 1
+
+    def meta(value):
+        return torch.tensor([value], dtype=torch.int32, device=device)
+
+    result = qsa_select_paged_tokens(
+        query, cache, table, meta(0), meta(position), meta(context), budget, ratio
+    )
+    # Two late physical pages have higher scores than the rest of the
+    # million-token prefix. All earlier ties must retain the lowest indices.
+    complete, tail = divmod(position + 1, ratio)
+    high = torch.arange((pages - 2) * block_size, complete)
+    chosen = torch.cat((torch.arange(budget // ratio - len(high)), high))
+    expected = torch.cat(
+        (
+            (chosen[:, None] * ratio + torch.arange(ratio)).flatten(),
+            complete * ratio + torch.arange(tail),
+        )
+    )
+    assert torch.equal(result[0].cpu(), expected.to(torch.int32))

@@ -48,3 +48,5 @@ MI100_RECIPE=qwen4 scripts/mi100-serve.sh status
 ```
 
 The launcher uses `int8_block_g128` KV, FP32 recurrent state, and automatic context sizing up to the model's 1,048,576-token limit. Its default GPU memory utilization is 0.92. It reserves 8 GiB of host RAM and budgets the pinned n-gram table and the runtime before assigning the remaining memory to CPU KV. The startup log reports the available cache and per-request context. [MI100 installation and API access](mi100-install.md)
+
+The server accepts ordinary text when a request supplies tools. If the model opens an automatic tool call, the recipe enforces the Qwen4 function header and argument delimiters.

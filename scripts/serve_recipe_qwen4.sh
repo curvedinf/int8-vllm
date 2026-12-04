@@ -55,7 +55,7 @@ print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOS
     --mm-encoder-tp-mode data --dtype float16 --kv-cache-dtype int8_block_g128 --mamba-ssm-cache-dtype float32
     --load-format "${LOAD_FORMAT:-auto}" --engram-config '{"cpu_offload":true}'
     --trust-remote-code --tokenizer-mode qwen4 --reasoning-parser qwen4
-    --enable-auto-tool-choice --tool-call-parser qwen4
+    --enable-auto-tool-choice --tool-call-parser qwen4 --tool-strict-level function
     --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20}'
   )
   local alloc_conf="${PYTORCH_ALLOC_CONF:-${PYTORCH_CUDA_ALLOC_CONF:-${PYTORCH_HIP_ALLOC_CONF:-}}}"

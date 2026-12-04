@@ -20,6 +20,7 @@ from xgrammar.openai_tool_call_schema import (
 )
 from xgrammar.structural_tag import (
     AnyTextFormat,
+    AnyTokensFormat,
     ConstStringFormat,
     JSONSchemaFormat,
     OptionalFormat,
@@ -30,6 +31,7 @@ from xgrammar.structural_tag import (
     StarFormat,
     TagFormat,
     TagsWithSeparatorFormat,
+    TokenFormat,
     TokenTriggeredTagsFormat,
     TriggeredTagsFormat,
 )
@@ -83,7 +85,7 @@ XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset(
     }
 )
 VLLM_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset(
-    {"flint", "glm_4_7", "hermes", "hy_v4", "kimi_k3", "longcat", "plamo3"}
+    {"flint", "glm_4_7", "hermes", "hy_v4", "kimi_k3", "longcat", "plamo3", "qwen4"}
 )
 SUPPORTED_STRUCTURAL_TAG_MODELS = (
     XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS | VLLM_BUILTIN_STRUCTURAL_TAG_MODELS
@@ -411,6 +413,85 @@ def _hermes_style_structural_tag(
         )
 
     return StructuralTag(format=suffix_tag)
+
+
+@register_vllm_structural_tag("qwen4")
+def get_qwen4_structural_tag(
+    tools: list[FunctionToolParam],
+    builtin_tools: list[BuiltinToolParam],
+    tool_choice: SimplifiedToolChoice,
+    reasoning: bool,
+    token_suffix: str = "",
+) -> StructuralTag:
+    """Qwen4 surrounds each XML call with two tokenizer control IDs."""
+    call_open, call_close = "<tool_call>", "</tool_call>"
+    function_tags = []
+    for tool in tools:
+        function = tool.function
+        schema = get_function_parameters(function)
+        arguments: StarFormat | JSONSchemaFormat
+        if schema is True:
+            # Unconstrained arguments still follow the checkpoint's line-based
+            # parameter syntax, including the newline on either side of a value.
+            arguments = StarFormat(
+                content=SequenceFormat(
+                    elements=[
+                        ConstStringFormat(value="<parameter="),
+                        RegexFormat(pattern=r"[^>\r\n]+"),
+                        TagFormat(
+                            begin=">\n",
+                            content=AnyTokensFormat(
+                                exclude_tokens=[
+                                    call_open, call_close, "<think>", "</think>"
+                                ]
+                            ),
+                            end="\n</parameter>\n",
+                        ),
+                    ]
+                )
+            )
+        else:
+            arguments = JSONSchemaFormat(json_schema=schema, style="qwen_xml")
+        function_tags.append(
+            TagFormat(
+                begin=f"\n<function={function.name}>\n",
+                content=arguments,
+                end="</function>\n",
+            )
+        )
+
+    call = TagFormat(
+        begin=TokenFormat(token=call_open),
+        content=OrFormat(elements=function_tags),
+        end=TokenFormat(token=call_close),
+    )
+    result: (
+        TokenTriggeredTagsFormat | TagsWithSeparatorFormat | TagFormat | SequenceFormat
+    )
+    if tool_choice == "auto":
+        result = TokenTriggeredTagsFormat(
+            trigger_tokens=[call_open],
+            tags=[call],
+            exclude_tokens=["<think>", "</think>", call_close],
+        )
+    elif tool_choice == "required":
+        result = TagsWithSeparatorFormat(tags=[call], separator="", at_least_one=True)
+    else:
+        result = call
+    if reasoning:
+        # The renderer prefills <think>. Qwen4 appends content or a call
+        # immediately after the closing control token.
+        result = SequenceFormat(
+            elements=[
+                TagFormat(
+                    begin="",
+                    content=AnyTokensFormat(),
+                    end=TokenFormat(token="</think>"),
+                ),
+                result,
+            ]
+        )
+    return StructuralTag(format=result)
 
 
 @register_vllm_structural_tag("hermes")

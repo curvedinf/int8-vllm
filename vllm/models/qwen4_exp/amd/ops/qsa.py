@@ -17,9 +17,11 @@ _TOPK_WORKSPACE_BYTES = 1024 * 1024
 if current_platform.is_rocm():
     from vllm.platforms.rocm import on_gfx908
 
-    _MIN_QUERY_TILE = 16 if on_gfx908() else 1
+    _GFX908 = on_gfx908()
 else:
-    _MIN_QUERY_TILE = 1
+    _GFX908 = False
+
+_MIN_QUERY_TILE = 16 if _GFX908 else 1
 
 
 @triton.jit
@@ -53,6 +55,7 @@ def _qsa_mqa_paged_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    SELECTION_KEYS: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -112,9 +115,17 @@ def _qsa_mqa_paged_kernel(
         score += tl.maximum(dot, 0.0)
 
     score /= score_divisor
+    if SELECTION_KEYS:
+        # QSA scores are nonnegative. Their IEEE bits sort by score, with
+        # the smaller logical block winning ties in the low word.
+        bits = score.to(tl.int32, bitcast=True).to(tl.int64)
+        key = (bits << 32) | (0x7FFFFFFF - columns).to(tl.int64)
+        output = tl.where(valid, key, -1)
+    else:
+        output = tl.where(valid, score, -float("inf"))
     tl.store(
         logits_ptr + row * stride_logits_row + columns,
-        tl.where(valid, score, -float("inf")),
+        output,
         mask=(row < num_rows) & (columns < num_columns),
     )
 
@@ -629,8 +640,10 @@ def qsa_mqa_paged(
     compress_ratio: int,
     num_columns: int | None = None,
     score_scale: float | None = None,
+    *,
+    selection_keys: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute QSA scores directly from a paged compressed-key cache."""
+    """Score compressed keys, optionally returning integer keys for stable selection."""
     _validate_mqa(q)
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA scoring requires a GPU and Triton")
@@ -658,7 +671,11 @@ def qsa_mqa_paged(
     columns = capacity if num_columns is None else num_columns
     if columns < 0:
         raise ValueError("QSA score width must be non-negative")
-    logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+    logits = torch.empty(
+        (q.shape[0], columns),
+        dtype=torch.int64 if selection_keys else torch.float32,
+        device=q.device,
+    )
     visible_blocks = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     if not q.shape[0] or not columns:
         return logits, visible_blocks
@@ -693,6 +710,7 @@ def qsa_mqa_paged(
         BLOCK_N=block_n,
         BLOCK_D=triton.next_power_of_2(q.shape[2]),
         COMPRESS_RATIO=compress_ratio,
+        SELECTION_KEYS=selection_keys,
         num_warps=4,
     )
     return logits, visible_blocks
@@ -778,7 +796,8 @@ def qsa_select_paged_tokens(
 
     columns = page_table.shape[1] * k_cache.shape[1]
     block_topk = token_topk // compress_ratio
-    rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
+    score_bytes = 8 if _GFX908 else 4
+    rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * score_bytes, 1))
     chunk_rows = min(rows, rows_per_chunk)
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
@@ -797,6 +816,7 @@ def qsa_select_paged_tokens(
             query_positions[row_slice],
             sequence_lengths,
             compress_ratio,
+            selection_keys=_GFX908,
         )
         blocks = blocks_buffer[: row_end - row_start]
         use_cooperative_topk = (
@@ -806,7 +826,17 @@ def qsa_select_paged_tokens(
             and current_platform.has_device_capability(90)
             and not current_platform.is_device_capability_family(120)
         )
-        if use_cooperative_topk:
+        if _GFX908:
+            # At native context the split ROCm top-k can emit the same set
+            # in different orders and pick different members at a cutoff
+            # tie. Both change target logits. Select unique keys and feed
+            # attention in causal order, as in the dense reference mask.
+            k = min(block_topk, columns)
+            values, indices = logits.topk(k, sorted=False)
+            chronological = torch.where(values >= 0, indices, columns).sort().values
+            blocks[:, :k].copy_(chronological.masked_fill(chronological == columns, -1))
+            blocks[:, k:].fill_(-1)
+        elif use_cooperative_topk:
             torch.ops._C.cooperative_topk(
                 logits,
                 visible_blocks,
