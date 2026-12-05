@@ -881,6 +881,7 @@ def _resample_kernel(
     WATERMARK: tl.constexpr,
     DEDUPLICATE_CONTEXTS: tl.constexpr,
     SALT_RESAMPLE: tl.constexpr = False,
+    SYNTHETIC_MODE: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -932,9 +933,9 @@ def _resample_kernel(
             & (temp != 0.0)
         )
 
-    if is_bonus or not is_valid_rejected_draft:
-        # Bonus token (no rejections) or -1 placeholder token. In either case,
-        # directly use the target logits.
+    if SYNTHETIC_MODE or is_bonus or not is_valid_rejected_draft:
+        # A synthetic rejection is independent of the draft distribution.
+        # Subtracting it can remove the only token allowed by a grammar.
         residual_logits = target_logits
     elif HAS_DRAFT_LOGITS:
         # draft_logits is stored pre-temperature, so apply scale first.
@@ -1454,6 +1455,7 @@ def rejection_sample(
         USE_FP64=use_fp64,
         USE_BLOCK_VERIFICATION=use_block_verification,
         SALT_RESAMPLE=salt_resample,
+        SYNTHETIC_MODE=synthetic_conditional_rates is not None,
         CONTEXT_WIDTH=context_width,
         WATERMARK=watermark,
         DEDUPLICATE_CONTEXTS=watermarking_skip_mask is not None,

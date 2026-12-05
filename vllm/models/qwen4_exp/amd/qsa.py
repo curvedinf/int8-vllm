@@ -400,6 +400,20 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         if self.kv_cache_dtype == "int8_block_g128":
             key_cache, value_cache, ks, vs = g128_cache_views(kv_cache, self.head_size)
             scales = (ks, vs)
+            if (
+                getattr(layer, "use_aiter_prefill", False)
+                and attn_metadata.max_query_len >= 64
+                and attn_metadata.max_seq_len <= layer.indexer.token_topk
+            ):
+                from .ops.qsa import qsa_aiter_prefill
+
+                qsa_aiter_prefill(
+                    query[:num_tokens], key_cache, value_cache, ks, vs,
+                    attn_metadata.block_table, attn_metadata.query_start_loc,
+                    attn_metadata.seq_lens, attn_metadata.max_query_len,
+                    attn_metadata.max_seq_len, output[:num_tokens], self.scale,
+                )
+                return output
         else:
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.head_size, dim=-1
@@ -530,6 +544,30 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
+        self.parallel_prefill_index = False
+        self.use_aiter_prefill = False
+        if current_platform.is_rocm() and self.kv_cache_dtype == "int8_block_g128":
+            from vllm._aiter_ops import rocm_aiter_ops
+            from vllm.platforms.rocm import on_gfx908
+
+            if on_gfx908():
+                self.parallel_prefill_index = (
+                    vllm_config.additional_config.get("qwen4_tp4_parallel_index", False)
+                    and tp_size == 4
+                    and model_config.dtype == torch.float16
+                    and vllm_config.scheduler_config.max_num_seqs == 16
+                    and config.indexer_n_heads == 4
+                    and config.indexer_kv_heads == 1
+                    and config.indexer_head_dim == 128
+                    and config.indexer_budget == 2048
+                    and config.indexer_compress_ratio == 4
+                )
+
+            self.use_aiter_prefill = (
+                on_gfx908()
+                and self.head_dim == 256
+                and rocm_aiter_ops.is_triton_unified_attn_enabled()
+            )
         if (
             self.kv_cache_dtype not in (*_OCTAVE_CACHE_DTYPES, "int8_block_g128")
             and self.kv_cache_torch_dtype != model_config.dtype
@@ -609,6 +647,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         output: torch.Tensor,
         qkv: torch.Tensor | None = None,
         gate: torch.Tensor | None = None,
+        selected: torch.Tensor | None = None,
     ) -> None:
         # query/key/value are None when the fused prepare runs inside the
         # indexer launch, which then writes the gate into ``gate``.
@@ -631,15 +670,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
-        selected, main_outputs = self.indexer(
-            hidden_states,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            attn=self,
-            qkv=qkv,
-            slot_mapping=main_metadata.slot_mapping,
-            gate_out=gate,
-        )
+        main_outputs = None
+        if selected is None:
+            selected, main_outputs = self.indexer(
+                hidden_states,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=main_metadata.slot_mapping,
+                gate_out=gate,
+            )
         if selected.shape != (
             num_tokens,
             self.indexer.output_width,
@@ -681,8 +722,36 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
+        selected = None
+        index_done = None
+        if (
+            self.parallel_prefill_index
+            and num_tokens >= 256
+            and not self.use_fused_qsa_prepare
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            metadata = self.indexer._metadata()
+            if (
+                metadata is not None
+                and metadata[1].num_actual_tokens >= 256
+                and 8192 < metadata[1].max_seq_len <= 32768
+            ):
+                from .ops.qsa_parallel_index import index_prefill_stream
+
+                stream = index_prefill_stream(hidden_states.device)
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    selected, _ = self.indexer(
+                        hidden_states,
+                        positions,
+                        self.topk_indices_buffer[: metadata[1].num_actual_tokens],
+                        attn=self,
+                        parallel_prefill=True,
+                    )
+                    index_done = stream.record_event()
+
+        qkv, _ = self.qkv_proj(hidden_states)
         encoded_layer_name = _encode_layer_name(self.layer_name)
         if self.use_fused_qsa_prepare:
             # Norm/RoPE/gate and the K/V cache write happen inside the op.
@@ -716,7 +785,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         attn_output = torch.empty_like(query)
-        if current_platform.opaque_attention_op():
+        if index_done is not None:
+            torch.cuda.current_stream().wait_event(index_done)
+            self._run_qsa(
+                hidden_states, positions, query, key, value, attn_output, selected=selected
+            )
+        elif current_platform.opaque_attention_op():
             torch.ops.vllm.qwen4_exp_qsa_with_output(
                 hidden_states,
                 positions,

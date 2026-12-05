@@ -441,12 +441,12 @@ def test_clearing_qsa_key_cache_releases_its_storage() -> None:
 
 @pytest.mark.parametrize(
     ("compress_ratio", "num_spec", "expected"),
-    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 12), (2, 3, 6)],
+    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 16), (2, 3, 8), (3, 2, 8)],
 )
 def test_qsa_ring_capacity_covers_one_speculative_step(
     compress_ratio: int, num_spec: int, expected: int
 ) -> None:
-    """Capacity spans the open group plus one speculative step, in whole groups."""
+    """The ring covers the open group and all rows of one speculative step."""
     spec = _qsa_key_cache(
         block_size=48, compress_ratio=compress_ratio
     ).get_kv_cache_spec(

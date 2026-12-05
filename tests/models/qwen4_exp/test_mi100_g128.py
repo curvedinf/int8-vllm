@@ -271,10 +271,11 @@ def test_native_mtp_mixer_uses_model_dtype(dtype, dist_init, monkeypatch):
     )
 
 
-@pytest.mark.parametrize(("n_spec", "block", "ring"), [(3, 1072, 8), (7, 1104, 12)])
-def test_qsa_side_caches_use_final_hybrid_page_size(n_spec, block, ring):
+@pytest.mark.parametrize(("n_spec", "block", "ring"), [(3, 1072, 8), (7, 1104, 16)])
+def test_qsa_side_caches_use_final_hybrid_page_size(n_spec, block, ring, monkeypatch):
     from types import SimpleNamespace
 
+    from vllm.models.qwen4_exp.common import qsa_cache
     from vllm.models.qwen4_exp.common.qsa_cache import (
         QSACompressedKeyCache,
         QSAKeyStateCache,
@@ -295,7 +296,11 @@ def test_qsa_side_caches_use_final_hybrid_page_size(n_spec, block, ring):
     )
     compressed = QSACompressedKeyCache(prefix="mtp.indexer.compressed", **args)
     raw = QSAKeyStateCache(prefix="mtp.indexer.raw", **args)
+    monkeypatch.setattr(qsa_cache, "get_current_vllm_config_or_none", lambda: config)
+    backend = raw.get_attn_backend()
+    assert backend.get_supported_kernel_block_sizes()[0].base == ring
     spec = compressed.get_kv_cache_spec(config)
+    assert backend.get_supported_kernel_block_sizes(spec)[0].base == 1
     assert spec.block_size == block and spec.num_states == block // 4
     assert raw.get_kv_cache_spec(config).block_size == ring
     config.cache_config.block_size = 20
@@ -340,11 +345,99 @@ def test_qsa_stable_causal_order_at_native_cache_width():
         # million-token page table. Physical capacity must not affect QSA.
         table = torch.zeros((1, pages), dtype=torch.int32, device=device)
         table[0, :49] = torch.arange(49, dtype=torch.int32, device=device)
-        for _ in range(3):
+        for bound in (None, groups * ratio, 1048576):
             selected = qsa_select_paged_tokens(
-                queries, cache, table, requests, positions, lengths, budget, ratio
+                queries,
+                cache,
+                table,
+                requests,
+                positions,
+                lengths,
+                budget,
+                ratio,
+                max_seq_len=bound,
             )
             assert torch.equal(selected.cpu(), expected)
+
+
+def test_qsa_batch_bound_preserves_holes_and_invalid_rows():
+    from vllm.models.qwen4_exp.amd.ops.qsa import qsa_select_paged_tokens
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 stable selection")
+    device = "cuda"
+    cache = torch.zeros((2, 4, 1, 128), dtype=torch.float16, device=device)
+    queries = torch.zeros((4, 4, 128), dtype=cache.dtype, device=device)
+    table = torch.full((2, 256), -1, dtype=torch.int32, device=device)
+    table[0, 0], table[0, 2] = 0, 1
+
+    def meta(values):
+        return torch.tensor(values, dtype=torch.int32, device=device)
+
+    args = (queries, cache, table, meta([0, 1, -1, 2]), meta([48, 0, 0, 0]))
+    lengths = meta([49, 0])
+    expected = torch.full((4, 67), -1, dtype=torch.int32)
+    expected[0, :32] = torch.cat((torch.arange(16), torch.arange(32, 48)))
+    expected[0, 48] = 48
+    for bound in (None, 49):
+        actual = qsa_select_paged_tokens(*args, lengths, 64, 4, max_seq_len=bound)
+        assert torch.equal(actual.cpu(), expected)
+    empty = qsa_select_paged_tokens(*args, meta([0, 0]), 64, 4, max_seq_len=0)
+    assert (empty == -1).all()
+
+
+def test_short_prefill_selector_compacts_missing_groups():
+    from vllm.models.qwen4_exp.amd.ops.qsa import qsa_select_paged_tokens
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 short QSA prefill")
+    d = "cuda"
+    q = torch.randn(4, 4, 128, device=d, dtype=torch.float16)
+    k = torch.randn(2, 16, 1, 128, device=d, dtype=q.dtype)
+    table = torch.tensor([[1, 77, -1, 77, 0, 77]], device=d, dtype=torch.int32)[:, ::2]
+    positions = torch.tensor([24, 127, 168, -1], device=d, dtype=torch.int32)
+    requests = torch.tensor([0, 0, 0, -1], device=d, dtype=torch.int32)
+    lengths = torch.tensor([169], device=d, dtype=torch.int32)
+    args = (q, k, table, requests, positions, lengths, 2048, 4)
+    reference = qsa_select_paged_tokens(*args)
+    shortcut = qsa_select_paged_tokens(*args, max_seq_len=169)
+    assert torch.equal(shortcut, reference)
+
+
+def test_short_prefill_aiter_hybrid_page_crossing():
+    from vllm.models.qwen4_exp.amd.ops.qsa import qsa_aiter_prefill
+    from vllm.models.qwen4_exp.amd.qsa import g128_cache_views
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 grouped INT8 prefill")
+    d, page, heads, dim = "cuda", 1104, 4, 256
+    torch.manual_seed(71659)
+    cache = torch.zeros(6, 1, page, 544, device=d, dtype=torch.int8)
+    k, v, ks, vs = g128_cache_views(cache, dim)
+    k.random_(-64, 65)
+    v.random_(-64, 65)
+    ks.uniform_(.004, .025)
+    vs.uniform_(.004, .025)
+    q = torch.randn(189, heads, dim, device=d, dtype=torch.float16)
+    out = torch.empty_like(q)
+    table = torch.tensor([[4, 1], [5, 2]], device=d, dtype=torch.int32)
+    offsets = torch.tensor([0, 65, 189], device=d, dtype=torch.int32)
+    lengths = torch.tensor([1122, 1195], device=d, dtype=torch.int32)
+    qsa_aiter_prefill(
+        q, k, v, ks, vs, table, offsets, lengths, 124, 1195, out, dim**-.5,
+    )
+    for row in (0, 45, 46, 47, 64, 65, 97, 98, 188):
+        req = int(row >= 65)
+        length = int(lengths[req] - offsets[req + 1]) + row + 1
+        token = torch.arange(length, device=d)
+        pages, slots = table[req, token // page].long(), token % page
+        key = k[pages, slots, 0].float() * ks[pages, slots, 0].float().repeat_interleave(128, -1)
+        val = v[pages, slots, 0].float() * vs[pages, slots, 0].float().repeat_interleave(128, -1)
+        expected = torch.softmax(q[row].float() @ key.T * dim**-.5, -1) @ val
+        torch.testing.assert_close(out[row].float(), expected, atol=.004, rtol=.01)
 
 
 def test_qsa_million_token_logical_block_indices():
@@ -383,3 +476,94 @@ def test_qsa_million_token_logical_block_indices():
         )
     )
     assert torch.equal(result[0].cpu(), expected.to(torch.int32))
+
+
+def test_qsa_partitioned_topk_reads_only_visible_keys():
+    from vllm.models.qwen4_exp.amd.ops.qsa import _select_visible_qsa_blocks
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 length-aware selection")
+    rows, width, k = 8, 65537, 512
+    lengths = [0, 1, 511, 512, 513, 16383, 32771, width]
+    col = torch.arange(width, device="cuda", dtype=torch.int64)
+    scores = ((col * 13 + col // 29) % 97) << 32
+    keys = (scores | (0x7FFFFFFF - col)).repeat(rows, 1)
+    keys[:, 3::17] = -1
+    # Make all out-of-bounds keys attractive to detect any padded read.
+    for row, n in enumerate(lengths):
+        keys[row, n:] = torch.iinfo(keys.dtype).max
+    actual = torch.empty((rows, k), device="cuda", dtype=torch.int32)
+    _select_visible_qsa_blocks(
+        keys, torch.tensor(lengths, dtype=torch.int32, device="cuda"), actual
+    )
+    expected = torch.full((rows, k), -1, dtype=torch.int32)
+    for row, n in enumerate(lengths):
+        visible = keys[row, :n].cpu()
+        valid = torch.where(visible >= 0)[0]
+        selected = valid[visible[valid].argsort(descending=True)[:k]].sort().values
+        expected[row, : len(selected)] = selected.int()
+    assert torch.equal(actual.cpu(), expected)
+
+
+def test_row_parallel_qsa_keeps_original_query_order(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.models.qwen4_exp.amd.ops import qsa, qsa_parallel_index
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 floating index schedule")
+    torch.manual_seed(41)
+    rows, page, width = 257, 128, 2250
+    pages = (width + page - 1) // page
+    q = torch.randn((rows, 4, 128), device="cuda", dtype=torch.float16)
+    cache = torch.randn((pages, page, 1, 128), device="cuda", dtype=torch.float16)
+    table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(2, 1)
+    table[1, 1] = -1
+    lengths = torch.tensor([9000, 8711], device="cuda", dtype=torch.int32)
+    owners = torch.arange(rows, device="cuda", dtype=torch.int32) % 2
+    owners[-1] = -1
+    positions = 8450 + torch.arange(rows, device="cuda", dtype=torch.int32)
+    md = SimpleNamespace(
+        block_table=table,
+        token_to_req=owners,
+        logical_positions=positions,
+        seq_lens=lengths,
+        max_seq_len=9000,
+    )
+    scores, visible = qsa.qsa_mqa_paged(
+        q,
+        cache,
+        table,
+        owners,
+        positions,
+        lengths,
+        4,
+        num_columns=width,
+        selection_keys=True,
+        visible_only=True,
+    )
+    part = (rows + 3) // 4
+    expected_blocks = torch.full((part * 4, 512), -1, device="cuda", dtype=torch.int32)
+    qsa._select_visible_qsa_blocks(scores, visible, expected_blocks[:rows])
+    expected = qsa.qsa_select_paged_tokens(
+        q, cache, table, owners, positions, lengths, 2048, 4, max_seq_len=9000
+    )
+    comm = SimpleNamespace(world_size=4, rank_in_group=0, device_group=object())
+    monkeypatch.setattr(qsa_parallel_index, "get_tp_group", lambda: comm)
+
+    def gather(joined, local, *, group, async_op):
+        assert group is comm.device_group and async_op
+        begin = comm.rank_in_group * part
+        torch.testing.assert_close(local, expected_blocks[begin : begin + part])
+        joined.copy_(expected_blocks)
+        return SimpleNamespace(wait=lambda: None)
+
+    monkeypatch.setattr(qsa_parallel_index.dist, "all_gather_into_tensor", gather)
+    for rank in range(4):
+        comm.rank_in_group = rank
+        output = torch.empty_like(expected)
+        result = qsa_parallel_index.select_parallel_qsa(q, cache, md, output)
+        assert result.data_ptr() == output.data_ptr()
+        torch.testing.assert_close(result, expected)

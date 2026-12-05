@@ -922,6 +922,10 @@ class SingleDirectionOffloadingHandler:
                     def _enqueue(done: threading.Event = done) -> None:
                         try:
                             with current_platform.stream(copy_stream):
+                                # On gfx908 the classic D2H entry point can read
+                                # the source before a device-side wait on stream 0
+                                # takes effect. Wait on the submitting thread.
+                                start_event.synchronize()
                                 self._swap_blocks_batch(
                                     src,
                                     dst,
@@ -936,6 +940,8 @@ class SingleDirectionOffloadingHandler:
 
                     self._classic_thread.submit(_enqueue)
                 else:
+                    if classic_default_stream_copy:
+                        start_event.synchronize()
                     self._swap_blocks_batch(
                         src,
                         dst,

@@ -788,3 +788,48 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
                 torch.testing.assert_close(gpu_tensor[block_id].cpu(), expected)
     finally:
         worker.shutdown()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="classic HIP copy")
+@pytest.mark.parametrize("background", [False, True])
+@torch.inference_mode()
+def test_classic_store_submits_after_the_producer_finishes(
+    default_vllm_config, monkeypatch: pytest.MonkeyPatch, background: bool
+) -> None:
+    monkeypatch.setenv("VLLM_OFFLOAD_TRITON_STORES", "classic")
+    monkeypatch.setenv("VLLM_OFFLOAD_ASYNC_CLASSIC_STORES", str(int(background)))
+    producer_ready = torch.cuda.Event()
+    submitted = []
+    copy = gpu_worker.swap_blocks_classic
+
+    def checked_copy(*args, **kwargs):
+        submitted.append(producer_ready.query())
+        return copy(*args, **kwargs)
+
+    monkeypatch.setattr(gpu_worker, "swap_blocks_classic", checked_copy)
+    page_size = 128 * 1024
+    source = torch.zeros((2, page_size), dtype=torch.uint8, device=DEVICES[0])
+    worker = CPUOffloadingWorker(
+        CanonicalKVCaches(
+            tensors=[CanonicalKVCacheTensor(source, page_size)],
+            group_data_refs=[[CanonicalKVCacheRef(0, page_size)]],
+        ),
+        blocks_per_chunk=1,
+        num_cpu_chunks=2,
+    )
+    stream = torch.cuda.Stream()
+    try:
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(50_000_000)
+            source[1].fill_(0x5A)
+            producer_ready.record()
+            assert worker.submit_store(
+                1, GPULoadStoreSpec([1], group_sizes=(1,), block_indices=(0,)),
+                CPULoadStoreSpec([0]),
+            )
+        worker.wait({1})
+        assert submitted == [True]
+        assert worker._store_handler.dst_tensors[0][0].eq(0x5A).all()
+    finally:
+        worker.shutdown()

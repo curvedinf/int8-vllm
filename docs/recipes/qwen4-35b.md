@@ -79,12 +79,12 @@ MI100_RECIPE=qwen4 MI100_CARDS=4 MI100_XGMI=on scripts/mi100-serve.sh start
 MI100_RECIPE=qwen4 scripts/mi100-serve.sh status
 ```
 
-The default TP4/C16 recipe uses the INT8 PTQR DFlash2 drafter. Set `DRAFTER=mtp` to use the released native MTP head. The native MTP loads the original BF16 weights in the target’s FP16 compute dtype. DFlash2 uses BF16 hidden states and its own INT8 block-G128 KV cache. The standalone target is available with `DRAFTER=none`. Apply the setting when starting or restarting the recipe.
+The default TP4/C16 recipe uses the INT8 PTQR DFlash2 drafter with seven speculative tokens and a limit of 8,192 scheduled tokens per batch. Set `DRAFTER=mtp` to use the released native MTP head. The native MTP loads the original BF16 weights in the target’s FP16 compute dtype. DFlash2 uses BF16 hidden states and its own INT8 block-G128 KV cache. The standalone target is available with `DRAFTER=none`. Apply the setting when starting or restarting the recipe.
 
 ```bash
 DRAFTER=mtp MI100_RECIPE=qwen4 MI100_CARDS=4 MI100_XGMI=on scripts/mi100-serve.sh restart
 ```
 
-The launcher uses `int8_block_g128` KV, FP32 recurrent state, and automatic context sizing up to the model's 1,048,576-token limit. Its default GPU memory utilization is 0.92. It reserves 8 GiB of host RAM and budgets the pinned n-gram table and the runtime before assigning the remaining memory to CPU KV. The startup log reports the available cache and per-request context. [MI100 installation and API access](mi100-install.md)
+The launcher uses `int8_block_g128` KV, FP32 recurrent state, and automatic context sizing up to the model's 1,048,576-token limit. Its default GPU memory utilization is 0.92. It reserves 8 GiB of host RAM and budgets the pinned n-gram table and the runtime before assigning the remaining memory to CPU KV. The startup log reports the shared GPU KV pool separately from the limit on one request. On the four-card XGMI deployment the pool holds 3,017,394 logical tokens across all requests. Each request can use up to 1,048,576. [MI100 installation and API access](mi100-install.md)
 
 The server accepts ordinary text when a request supplies tools. If the model opens an automatic tool call, the recipe enforces the Qwen4 function header and argument delimiters.

@@ -634,7 +634,10 @@ def causal_conv1d_fn(
     return out.to(original_x_dtype)
 
 
-@triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
+@triton.jit(
+    do_not_specialize=["batch"],
+    do_not_specialize_on_alignment=["num_cache_lines"],
+)
 def _causal_conv1d_update_kernel(
     # Pointers to matrices
     x_ptr,  # (batch, dim, seqlen)

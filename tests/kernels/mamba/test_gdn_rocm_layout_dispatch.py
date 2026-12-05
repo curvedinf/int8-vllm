@@ -133,6 +133,38 @@ def test_ds_conv_state_uses_the_generic_path(gqa_interleaved_layout: bool) -> No
         assert _run(layer, _make_metadata()) == "generic"
 
 
+@pytest.mark.parametrize("num_prefills", [0, 1])
+def test_generic_output_clears_padding_before_the_core(num_prefills):
+    layer = _make_layer(gqa_interleaved_layout=False)
+    meta = _make_metadata(num_prefills=num_prefills, num_decodes=2)
+    live = meta.num_actual_tokens
+    rows = live + 2
+    output = torch.full((rows, HV, V), float("nan"))
+
+    def write_rows(**kwargs):
+        buffer = kwargs["core_attn_out"]
+        assert (buffer[live:] == 0).all()
+        if num_prefills:
+            assert buffer[:live].isnan().all()
+        else:
+            assert (buffer[:live] == 0).all()
+        buffer[:live].fill_(3.0)
+
+    layer._forward_core = write_rows
+    ctx = types.SimpleNamespace(attn_metadata={PREFIX: meta})
+    with (
+        patch.object(qwen_gdn_linear_attn, "get_forward_context", return_value=ctx),
+        patch.object(qwen_gdn_linear_attn, "is_conv_state_dim_first", return_value=True),
+    ):
+        layer._forward_core_rocm(
+            qkvz=torch.zeros(rows, 2 * H * K + 2 * HV * V),
+            ba=torch.zeros(rows, 2 * HV),
+            z_out=torch.zeros(rows, HV, V),
+            core_attn_out=output,
+        )
+    assert (output[:live] == 3).all() and (output[live:] == 0).all()
+
+
 def _prefill_reference(q, k, v, g, beta, initial_state, lengths):
     """Independent token-wise recurrence in the layer's [value, key] layout."""
     q, k, v, g, beta, initial_state = (

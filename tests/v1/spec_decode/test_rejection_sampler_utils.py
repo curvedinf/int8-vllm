@@ -871,6 +871,21 @@ def test_synthetic_rejection_sample(
         )
 
 
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+def test_synthetic_rejection_preserves_single_allowed_token(has_draft_logits: bool):
+    logits = torch.tensor([-float("inf"), -float("inf"), 0.0], device="cuda")
+    inputs = _build_rejection_sample_inputs(logits, logits, 7, 1.0, 16)
+    if not has_draft_logits:
+        inputs["draft_logits"] = None
+    sampled, counts = rejection_sample(
+        **inputs,
+        num_speculative_steps=7,
+        synthetic_conditional_rates=torch.zeros(7, device="cuda"),
+    )
+    assert (counts == 1).all()
+    assert (sampled[:, 0] == 2).all()
+
+
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_all_nan_target_logits_in_range(temperature: float):
     """Regression test for NaN breaking tl.argmax index bounds.

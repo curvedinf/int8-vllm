@@ -25,6 +25,8 @@ serve() {
   export HIP_VISIBLE_DEVICES="${MI100_DEVICES:-0,1,2,3}" CUDA_VISIBLE_DEVICES="${MI100_DEVICES:-0,1,2,3}"
   export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=1
   export VLLM_ROCM_USE_AITER_CUSTOM_AR=0 VLLM_GFX908_ACT_QUANT=round
+  export VLLM_GDN_ZVIEW="${VLLM_GDN_ZVIEW:-1}"
+  export VLLM_OFFLOAD_ASYNC_CLASSIC_STORES="${VLLM_OFFLOAD_ASYNC_CLASSIC_STORES:-1}"
   export VLLM_TP_CAR_MAX_BYTES="${VLLM_TP_CAR_MAX_BYTES:-67108864}"
   export VLLM_AIS_REPACK_WINDOW_MB="${VLLM_AIS_REPACK_WINDOW_MB:-2}"
   if [[ ! ${VLLM_API_KEY+x} && -n "${API_KEY_FILE:-}" ]]; then
@@ -75,7 +77,7 @@ print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOS
     -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name"
     "${cpu_bind_args[@]}" --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}"
     --tensor-parallel-size "${TPS:-4}" --max-num-seqs "${C:-16}"
-    --max-model-len "${MAXLEN:-auto}" --max-num-batched-tokens "${MNBT:-4096}"
+    --max-model-len "${MAXLEN:-auto}" --max-num-batched-tokens "${MNBT:-8192}"
     --block-size "${BLOCK_SIZE:-16}" --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.92}"
     --mm-encoder-tp-mode data --dtype float16 --kv-cache-dtype int8_block_g128 --mamba-ssm-cache-dtype float32
     --load-format "${LOAD_FORMAT:-auto}" --engram-config '{"cpu_offload":true}'
@@ -106,8 +108,15 @@ elif forced != "0":
 print(json.dumps(config))' "$drafter" "$draft" "$ns" "${QWEN4_FORCE_REJECTION:-0}")"
     args+=(--speculative-config "$spec")
   fi
-  if [[ -n "${ADDITIONAL_CONFIG:-}" ]]; then
-    args+=(--additional-config "$ADDITIONAL_CONFIG")
+  local extra="${ADDITIONAL_CONFIG:-}"
+  if [[ "${TPS:-4}" == 4 && "${MI100_XGMI:-on}" == on && "${C:-16}" == 16 ]]; then
+    extra="$("$python" -S -c 'import json, sys
+config = json.loads(sys.argv[1] or "{}")
+config.setdefault("qwen4_tp4_parallel_index", True)
+print(json.dumps(config))' "$extra")"
+  fi
+  if [[ -n "$extra" ]]; then
+    args+=(--additional-config "$extra")
   fi
   if [[ "${EAGER:-0}" == 1 ]]; then
     args+=(--enforce-eager)

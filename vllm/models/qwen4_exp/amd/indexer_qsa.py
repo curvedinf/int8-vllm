@@ -336,7 +336,15 @@ class QSAIndexer(nn.Module):
         q: torch.Tensor,
         metadata: QSAForwardMetadata,
         out: torch.Tensor | None,
+        parallel_prefill: bool,
     ) -> torch.Tensor:
+        if parallel_prefill:
+            from .ops.qsa_parallel_index import select_parallel_qsa
+
+            return select_parallel_qsa(
+                q, self.compressed_key_cache.kv_cache, metadata, out
+            )
+
         from .ops.qsa import qsa_select_paged_tokens
 
         return qsa_select_paged_tokens(
@@ -349,6 +357,7 @@ class QSAIndexer(nn.Module):
             self.token_topk,
             self.compress_ratio,
             out,
+            max_seq_len=metadata.max_seq_len,
         )
 
     def forward(
@@ -361,6 +370,7 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
+        parallel_prefill: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Return fixed-width request-relative token indices padded with ``-1``.
 
@@ -417,7 +427,7 @@ class QSAIndexer(nn.Module):
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
-        return self._select(q, compressed_metadata, out), main_outputs
+        return self._select(q, compressed_metadata, out, parallel_prefill), main_outputs
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]

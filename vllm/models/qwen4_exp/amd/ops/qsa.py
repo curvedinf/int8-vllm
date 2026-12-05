@@ -56,9 +56,10 @@ def _qsa_mqa_paged_kernel(
     BLOCK_D: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SELECTION_KEYS: tl.constexpr,
+    VISIBLE_ONLY: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
-    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    first_tile = tl.program_id(1)
     dims = tl.arange(0, BLOCK_D)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
@@ -74,60 +75,160 @@ def _qsa_mqa_paged_kernel(
     )
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + row, visible)
-    logical_page = columns // PAGE_SIZE
-    page_offset = columns % PAGE_SIZE
-    valid = (
-        (row < num_rows)
-        & (columns < num_columns)
-        & (columns < visible)
-        & (request >= 0)
-        & (request < num_requests)
-        & (logical_page < PAGE_TABLE_WIDTH)
-    )
-    safe_logical_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
-    physical_page = tl.load(
-        page_table_ptr
-        + safe_request * stride_table_req
-        + safe_logical_page * stride_table_page,
-        mask=valid,
-        other=-1,
-    )
-    valid &= (physical_page >= 0) & (physical_page < num_pages)
-    # physical_page * block stride can overflow int32 for large caches.
-    safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
-    score = tl.zeros((BLOCK_N,), dtype=tl.float32)
-
-    for head in tl.static_range(0, NUM_HEADS):
-        query = tl.load(
-            q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
-            mask=dims < HEAD_DIM,
-            other=0.0,
-        ).to(tl.float32)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_physical_page[:, None] * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :] * stride_cache_dim,
-            mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
-        ).to(tl.float32)
-        dot = tl.sum(keys * query[None, :], axis=1)
-        score += tl.maximum(dot, 0.0)
-
-    score /= score_divisor
-    if SELECTION_KEYS:
-        # QSA scores are nonnegative. Their IEEE bits sort by score, with
-        # the smaller logical block winning ties in the low word.
-        bits = score.to(tl.int32, bitcast=True).to(tl.int64)
-        key = (bits << 32) | (0x7FFFFFFF - columns).to(tl.int64)
-        output = tl.where(valid, key, -1)
+    if VISIBLE_ONLY:
+        # The length-aware selector only reads the live prefix of each row.
+        end_tile = tl.cdiv(tl.minimum(visible, num_columns), BLOCK_N)
+        step = tl.num_programs(1)
     else:
-        output = tl.where(valid, score, -float("inf"))
+        end_tile = first_tile + 1
+        step = 1
+        if first_tile * BLOCK_N >= visible:
+            # ROCm topk reads the entire row, including graph padding.
+            columns = first_tile * BLOCK_N + tl.arange(0, BLOCK_N)
+            tl.store(
+                logits_ptr + row * stride_logits_row + columns,
+                -1 if SELECTION_KEYS else -float("inf"),
+                mask=columns < num_columns,
+            )
+            return
+    for tile in range(first_tile, end_tile, step):
+        columns = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+        logical_page = columns // PAGE_SIZE
+        page_offset = columns % PAGE_SIZE
+        valid = (
+            (row < num_rows)
+            & (columns < num_columns)
+            & (columns < visible)
+            & (request >= 0)
+            & (request < num_requests)
+            & (logical_page < PAGE_TABLE_WIDTH)
+        )
+        safe_logical_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
+        physical_page = tl.load(
+            page_table_ptr
+            + safe_request * stride_table_req
+            + safe_logical_page * stride_table_page,
+            mask=valid,
+            other=-1,
+        )
+        valid &= (physical_page >= 0) & (physical_page < num_pages)
+        # physical_page * block stride can overflow int32 for large caches.
+        safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
+        score = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        for head in tl.static_range(0, NUM_HEADS):
+            query = tl.load(
+                q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
+                mask=dims < HEAD_DIM,
+                other=0.0,
+            ).to(tl.float32)
+            keys = tl.load(
+                k_cache_ptr
+                + safe_physical_page[:, None] * stride_cache_block
+                + page_offset[:, None] * stride_cache_token
+                + dims[None, :] * stride_cache_dim,
+                mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
+                other=0.0,
+            ).to(tl.float32)
+            dot = tl.sum(keys * query[None, :], axis=1)
+            score += tl.maximum(dot, 0.0)
+
+        score /= score_divisor
+        if SELECTION_KEYS:
+            # QSA scores are nonnegative. Their IEEE bits sort by score, with
+            # the smaller logical block winning ties in the low word.
+            bits = score.to(tl.int32, bitcast=True).to(tl.int64)
+            key = (bits << 32) | (0x7FFFFFFF - columns).to(tl.int64)
+            output = tl.where(valid, key, -1)
+        else:
+            output = tl.where(valid, score, -float("inf"))
+        tl.store(
+            logits_ptr + row * stride_logits_row + columns,
+            output,
+            mask=(row < num_rows) & (columns < num_columns),
+        )
+
+
+@triton.jit
+def _qsa_all_visible_blocks(
+    table, request_ids, positions, lengths, blocks, table_stride, page_stride, num_requests,
+    num_pages, TABLE_WIDTH: tl.constexpr, PAGE_SIZE: tl.constexpr,
+    RATIO: tl.constexpr, K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    request = tl.load(request_ids + row)
+    pos = tl.load(positions + row)
+    active = (request >= 0) & (request < num_requests)
+    req = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    length = tl.load(lengths + req, mask=active, other=0)
+    ids = tl.arange(0, K)
+    page = ids // PAGE_SIZE
+    valid = (ids < tl.minimum((pos + 1) // RATIO, length // RATIO)) & (page < TABLE_WIDTH)
+    physical = tl.load(table + req * table_stride + page * page_stride, mask=valid, other=-1)
+    valid &= (physical >= 0) & (physical < num_pages)
+    # Compact real groups in chronological order, including a partially
+    # populated block table. Every lane writes a unique output column.
+    count = tl.cumsum(valid.to(tl.int32), axis=0)
+    dest = tl.where(valid, count - 1, tl.sum(valid.to(tl.int32), 0) + ids - count)
+    tl.store(blocks + row * K + dest, tl.where(valid, ids, -1))
+
+
+@triton.jit
+def _qsa_partition_topk(
+    keys,
+    lengths,
+    partial,
+    columns,
+    PARTS: tl.constexpr,
+    K: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    part = tl.program_id(1)
+    visible = tl.maximum(0, tl.minimum(tl.load(lengths + row), columns))
+    per_part = tl.cdiv(visible, PARTS)
+    first = part * per_part
+    end = tl.minimum(visible, first + per_part)
+    ranks = tl.arange(0, K)
+    base = keys + row * columns
+    if per_part <= K:
+        best = tl.load(base + first + ranks, first + ranks < end, -1)
+    else:
+        lane = tl.arange(0, TILE)
+        tile = tl.load(base + first + lane, first + lane < end, -1)
+        best = tl.topk(tile, K)
+        for start in range(first + TILE, end, TILE):
+            tile = tl.load(base + start + lane, start + lane < end, -1)
+            other = tl.topk(tile, K)
+            # Merge the two descending lists. Mirroring one list gives a
+            # bitonic sequence whose upper half consists of the paired maxima.
+            upper = tl.maximum(best, tl.gather(other, K - 1 - ranks, axis=0))
+            best = tl.bitonic_merge(upper, descending=True)
+    tl.store(partial + (row * PARTS + part) * K + ranks, best)
+
+
+@triton.jit
+def _qsa_merge_topk(partial, blocks, PARTS: tl.constexpr, K: tl.constexpr):
+    row = tl.program_id(0)
+    keys = tl.load(partial + row * (PARTS * K) + tl.arange(0, PARTS * K))
+    best = tl.topk(keys, K)
+    idx = 0x7FFFFFFF - (best.to(tl.int32) & 0x7FFFFFFF)
+    ordered = tl.sort(tl.where(best >= 0, idx, 0x7FFFFFFF))
     tl.store(
-        logits_ptr + row * stride_logits_row + columns,
-        output,
-        mask=(row < num_rows) & (columns < num_columns),
+        blocks + row * K + tl.arange(0, K), tl.where(ordered == 0x7FFFFFFF, -1, ordered)
     )
+
+
+def _select_visible_qsa_blocks(keys, lengths, blocks):
+    """Keep the global top-k from disjoint visible ranges, then order by position."""
+    rows, width = keys.shape
+    k = blocks.shape[1]
+    parts = min(16, triton.next_power_of_2(triton.cdiv(width, 2 * k)))
+    partial = torch.empty((rows, parts, k), device=keys.device, dtype=keys.dtype)
+    _qsa_partition_topk[(rows, parts)](
+        keys, lengths, partial, width, parts, k, 2 * k, num_warps=4
+    )
+    _qsa_merge_topk[(rows,)](partial, blocks, parts, k, num_warps=8)
 
 
 @triton.jit
@@ -642,8 +743,9 @@ def qsa_mqa_paged(
     score_scale: float | None = None,
     *,
     selection_keys: bool = False,
+    visible_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score compressed keys, optionally returning integer keys for stable selection."""
+    """Score compressed keys, optionally initializing only each row's visible prefix."""
     _validate_mqa(q)
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA scoring requires a GPU and Triton")
@@ -680,7 +782,10 @@ def qsa_mqa_paged(
     if not q.shape[0] or not columns:
         return logits, visible_blocks
     block_n = 32
-    _qsa_mqa_paged_kernel[(q.shape[0], triton.cdiv(columns, block_n))](
+    column_tiles = triton.cdiv(columns, block_n)
+    if visible_only:
+        column_tiles = min(column_tiles, 128)
+    _qsa_mqa_paged_kernel[(q.shape[0], column_tiles)](
         q,
         k_cache,
         page_table,
@@ -711,6 +816,7 @@ def qsa_mqa_paged(
         BLOCK_D=triton.next_power_of_2(q.shape[2]),
         COMPRESS_RATIO=compress_ratio,
         SELECTION_KEYS=selection_keys,
+        VISIBLE_ONLY=visible_only,
         num_warps=4,
     )
     return logits, visible_blocks
@@ -783,8 +889,10 @@ def qsa_select_paged_tokens(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor | None = None,
+    *,
+    max_seq_len: int | None = None,
 ) -> torch.Tensor:
-    """Score, select, and expand QSA indices without host synchronization."""
+    """Select causal QSA tokens using the host's batch length bound when available."""
     rows = q.shape[0]
     output_width = token_topk + compress_ratio - 1
     if out is None:
@@ -795,7 +903,25 @@ def qsa_select_paged_tokens(
         return out
 
     columns = page_table.shape[1] * k_cache.shape[1]
+    if max_seq_len is not None:
+        columns = min(columns, -(-max_seq_len // compress_ratio))
+        if columns == 0:
+            return out.fill_(-1)
     block_topk = token_topk // compress_ratio
+    use_partitions = _GFX908 and block_topk == 512
+    if use_partitions and max_seq_len is not None and max_seq_len <= token_topk:
+        # Every visible complete group fits. The result is independent of the
+        # Q/K scores; the side caches still receive their normal updates.
+        blocks = torch.empty((rows, block_topk), device=q.device, dtype=torch.int32)
+        _qsa_all_visible_blocks[(rows,)](
+            page_table, token_to_req, query_positions, sequence_lengths, blocks,
+            page_table.stride(0), page_table.stride(1), page_table.shape[0], k_cache.shape[0],
+            page_table.shape[1], k_cache.shape[1], compress_ratio, block_topk,
+        )
+        return expand_qsa_block_indices_cuda(
+            blocks, query_positions, sequence_lengths, token_to_req,
+            compress_ratio, token_topk, out,
+        )
     score_bytes = 8 if _GFX908 else 4
     rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * score_bytes, 1))
     chunk_rows = min(rows, rows_per_chunk)
@@ -816,7 +942,9 @@ def qsa_select_paged_tokens(
             query_positions[row_slice],
             sequence_lengths,
             compress_ratio,
+            num_columns=columns,
             selection_keys=_GFX908,
+            visible_only=use_partitions,
         )
         blocks = blocks_buffer[: row_end - row_start]
         use_cooperative_topk = (
@@ -826,7 +954,9 @@ def qsa_select_paged_tokens(
             and current_platform.has_device_capability(90)
             and not current_platform.is_device_capability_family(120)
         )
-        if _GFX908:
+        if use_partitions:
+            _select_visible_qsa_blocks(logits, visible_blocks, blocks)
+        elif _GFX908:
             # At native context the split ROCm top-k can emit the same set
             # in different orders and pick different members at a cutoff
             # tie. Both change target logits. Select unique keys and feed
@@ -875,6 +1005,63 @@ def qsa_select_paged_tokens(
             out[row_slice],
         )
     return out
+
+
+@triton.jit
+def _copy_qsa_prefill_pages(
+    k, v, ks, vs, table, lengths, dest_k, dest_v,
+    k_block, k_slot, k_head, s_block, s_slot, s_head, table_row, table_col,
+    NHEAD: tl.constexpr, DIM: tl.constexpr, SOURCE_PAGE: tl.constexpr,
+    TOKENS_PER_REQUEST: tl.constexpr, TILE: tl.constexpr,
+):
+    req, head = tl.program_id(1), tl.program_id(2)
+    token = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    channel = tl.arange(0, DIM)
+    valid = token < tl.load(lengths + req)
+    page = tl.load(
+        table + req * table_row + token // SOURCE_PAGE * table_col, valid, other=0
+    ).to(tl.int64)
+    pos = token % SOURCE_PAGE
+    base = page * k_block + pos * k_slot + head * k_head
+    sbase = page * s_block + pos * s_slot + head * s_head
+    index = base[:, None] + channel[None, :]
+    scales = sbase[:, None] + channel[None, :] // 128
+    kval = tl.load(k + index, valid[:, None], other=0).to(tl.float32)
+    vval = tl.load(v + index, valid[:, None], other=0).to(tl.float32)
+    kscale = tl.load(ks + scales, valid[:, None], other=0)
+    vscale = tl.load(vs + scales, valid[:, None], other=0)
+    target = ((req * TOKENS_PER_REQUEST + token) * NHEAD + head) * DIM
+    off = target[:, None] + channel[None, :]
+    tl.store(dest_k + off, kval * kscale)
+    tl.store(dest_v + off, vval * vscale)
+
+
+def qsa_aiter_prefill(q, k, v, ks, vs, table, offsets, lengths, max_q, max_k, out, scale):
+    """Read the active G128 prefix into the layout accepted by AITER unified attention."""
+    from aiter.ops.triton.unified_attention import unified_attention
+
+    # AITER expects one scale per KV head. The target has two independent
+    # G128 scales, so convert just the pages used in this short prefill step.
+    block = 32
+    seqs, heads, dim = lengths.shape[0], k.shape[2], q.shape[-1]
+    pages_per_seq = triton.cdiv(max_k, block)
+    pages = seqs * pages_per_seq
+    transient = q.new_empty((2, pages, block, heads, dim))
+    dense_k, dense_v = transient.unbind()
+    dense_table = torch.arange(pages, device=q.device, dtype=torch.int32).view(seqs, -1)
+    extent = pages_per_seq * block
+    _copy_qsa_prefill_pages[(extent // 16, seqs, heads)](
+        k, v, ks, vs, table, lengths, dense_k, dense_v,
+        *k.stride()[:3], *ks.stride()[:3], *table.stride(),
+        heads, dim, k.shape[1], extent, 16,
+    )
+    unified_attention(
+        q=q, k=dense_k, v=dense_v, out=out, cu_seqlens_q=offsets,
+        max_seqlen_q=max_q, seqused_k=lengths, max_seqlen_k=max_k,
+        softmax_scale=scale, causal=True, window_size=(-1, -1),
+        block_table=dense_table, softcap=0.0, q_descale=None, k_descale=None,
+        v_descale=None,
+    )
 
 
 def qsa_sparse_paged_attention(

@@ -1312,12 +1312,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            z = torch.empty(
-                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                dtype=projected_states_qkvz.dtype,
-                device=projected_states_qkvz.device,
-            )
-
             self._fused_spec_last = False
             _zview = (
                 os.environ.get("VLLM_GDN_ZVIEW", "0") == "1"
@@ -1775,7 +1769,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 attn_metadata=attn_metadata,
             )
 
-        core_attn_out.zero_()
+        if attn_metadata.num_prefills > 0:
+            # Prefill writes each real output, including mixed decode rows.
+            core_attn_out[attn_metadata.num_actual_tokens :].zero_()
+        else:
+            # The decode kernels skip null state slots.
+            core_attn_out.zero_()
         num_tokens_all = qkvz.shape[0]
         mixed_qkv, z, b, a = self.prepare_gdn_attention_core_inputs(
             qkvz, ba, num_tokens_all
