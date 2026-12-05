@@ -358,6 +358,7 @@ class QSAIndexer(nn.Module):
             self.compress_ratio,
             out,
             max_seq_len=metadata.max_seq_len,
+            mi100_verify=getattr(self, "decode_fusion", False),
         )
 
     def forward(

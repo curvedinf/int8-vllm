@@ -16,6 +16,10 @@ description: Build, debug, and interpret vLLM GPU kernel microbenchmarks for CUD
    result: GPU, dtype, shape, command, branch/commit, and relevant env vars.
 5. Treat explanations as hypotheses until backed by an artifact: ablation,
    generated PTX/SASS or AMD ISA, profiler output, or controlled benchmark.
+   For captured graphs, check that the trace contains device kernel events
+   from the measured replays before assigning time to an operator. If the
+   profiler records only host events or metadata, use device events around
+   isolated replays or calibrate in-graph timestamps against a full replay.
 6. If the result changes the conclusion, preserve the compact lesson in a note,
    comment, benchmark table, or final summary. For experiments, a short
    `Question / Change / Correctness / Result / Observation / Next` note is

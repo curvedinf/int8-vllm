@@ -109,11 +109,13 @@ print(json.dumps(config))' "$drafter" "$draft" "$ns" "${QWEN4_FORCE_REJECTION:-0
     args+=(--speculative-config "$spec")
   fi
   local extra="${ADDITIONAL_CONFIG:-}"
-  if [[ "${TPS:-4}" == 4 && "${MI100_XGMI:-on}" == on && "${C:-16}" == 16 ]]; then
+  if [[ "${C:-16}" == 16 ]]; then
     extra="$("$python" -S -c 'import json, sys
 config = json.loads(sys.argv[1] or "{}")
-config.setdefault("qwen4_tp4_parallel_index", True)
-print(json.dumps(config))' "$extra")"
+config.setdefault("qwen4_decode_fusion", True)
+if sys.argv[2:] == ["4", "on"]:
+    config.setdefault("qwen4_tp4_parallel_index", True)
+print(json.dumps(config))' "$extra" "${TPS:-4}" "${MI100_XGMI:-on}")"
   fi
   if [[ -n "$extra" ]]; then
     args+=(--additional-config "$extra")

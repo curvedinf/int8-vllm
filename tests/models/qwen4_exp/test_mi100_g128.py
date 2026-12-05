@@ -567,3 +567,70 @@ def test_row_parallel_qsa_keeps_original_query_order(monkeypatch):
         result = qsa_parallel_index.select_parallel_qsa(q, cache, md, output)
         assert result.data_ptr() == output.data_ptr()
         torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize("rows", [8, 63, 65, 128])
+def test_mi100_hc_decode_projection(rows):
+    from vllm.models.qwen4_exp.amd.ops.hc_decode import hc_decode_projection
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 single-pass projection")
+    generator = torch.Generator(device="cuda").manual_seed(338 + rows)
+    x = torch.randn(rows, 8192, dtype=torch.float16, device="cuda", generator=generator)
+    weight = (
+        torch.randn(272, 8192, dtype=torch.float16, device="cuda", generator=generator)
+        / 64
+    )
+    expected = torch.nn.functional.linear(x.float(), weight.float()).half()
+    actual = hc_decode_projection(x, weight)
+    torch.testing.assert_close(
+        actual[:, :256],
+        torch.nn.functional.silu(expected[:, :256].float() / 4).half(),
+        atol=0.001,
+        rtol=0.001,
+    )
+    torch.testing.assert_close(
+        actual[:, 256:260],
+        expected[:, 256:260],
+        atol=0.001,
+        rtol=0.001,
+    )
+
+
+def test_decode_selection_ties_holes_short_rows_and_invalid_owners():
+    from vllm.models.qwen4_exp.amd.ops.qsa import (
+        _select_visible_qsa_blocks,
+        expand_qsa_block_indices_cuda,
+    )
+    from vllm.models.qwen4_exp.amd.ops.qsa_decode import select_decode_tokens
+    from vllm.platforms.rocm import on_gfx908
+
+    if not on_gfx908():
+        pytest.skip("MI100 verification selector")
+    device = "cuda"
+    columns = torch.arange(12288, dtype=torch.int64, device=device)[None, :]
+    rows = torch.arange(8, dtype=torch.int64, device=device)[:, None]
+    visible = torch.tensor(
+        [0, 2, 32, 509, 512, 513, 4100, 9500], dtype=torch.int32, device=device
+    )
+    # Repeated scores force the logical-index tie breaker at the selection cutoff.
+    scores = (((17 * columns + rows) % 13) << 32) | (0x7FFFFFFF - columns)
+    scores.masked_fill_(
+        (columns >= visible[:, None]) | ((columns + rows) % 17 == 0), -1
+    )
+    positions = 4 * visible + torch.tensor(
+        [-1, 0, 1, 2, -1, 0, 1, 2], device=device, dtype=torch.int32
+    )
+    owners = torch.arange(-1, 7, device=device, dtype=torch.int32)
+    lengths = positions[1:] + 1
+    blocks = torch.empty((8, 512), device=device, dtype=torch.int32)
+    _select_visible_qsa_blocks(scores, visible, blocks)
+    reference = expand_qsa_block_indices_cuda(
+        blocks, positions, lengths, owners, 4, 2048
+    )
+    storage = torch.full((8, 2059), -42, dtype=torch.int32, device=device)
+    result = storage[:, 4:-4]
+    select_decode_tokens(scores, visible, positions, lengths, owners, result)
+    assert torch.equal(result, reference)
+    assert torch.all(storage[:, :4] == -42) and torch.all(storage[:, -4:] == -42)

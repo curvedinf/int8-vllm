@@ -891,6 +891,7 @@ def qsa_select_paged_tokens(
     out: torch.Tensor | None = None,
     *,
     max_seq_len: int | None = None,
+    mi100_verify: bool = False,
 ) -> torch.Tensor:
     """Select causal QSA tokens using the host's batch length bound when available."""
     rows = q.shape[0]
@@ -954,6 +955,25 @@ def qsa_select_paged_tokens(
             and current_platform.has_device_capability(90)
             and not current_platform.is_device_capability_family(120)
         )
+        if (
+            mi100_verify
+            and use_partitions
+            and compress_ratio == 4
+            and 8 <= rows <= 128
+            and columns > 8 * 1024
+            and out.stride(1) == 1
+        ):
+            from .qsa_decode import select_decode_tokens
+
+            select_decode_tokens(
+                logits,
+                visible_blocks,
+                query_positions[row_slice],
+                sequence_lengths,
+                token_to_req[row_slice],
+                out[row_slice],
+            )
+            continue
         if use_partitions:
             _select_visible_qsa_blocks(logits, visible_blocks, blocks)
         elif _GFX908:

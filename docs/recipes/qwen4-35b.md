@@ -85,6 +85,8 @@ The default TP4/C16 recipe uses the INT8 PTQR DFlash2 drafter with seven specula
 DRAFTER=mtp MI100_RECIPE=qwen4 MI100_CARDS=4 MI100_XGMI=on scripts/mi100-serve.sh restart
 ```
 
-The launcher uses `int8_block_g128` KV, FP32 recurrent state, and automatic context sizing up to the model's 1,048,576-token limit. Its default GPU memory utilization is 0.92. It reserves 8 GiB of host RAM and budgets the pinned n-gram table and the runtime before assigning the remaining memory to CPU KV. The startup log reports the shared GPU KV pool separately from the limit on one request. On the four-card XGMI deployment the pool holds 3,017,394 logical tokens across all requests. Each request can use up to 1,048,576. [MI100 installation and API access](mi100-install.md)
+The launcher uses `int8_block_g128` KV, FP32 recurrent state, and automatic context sizing up to the model's 1,048,576-token limit. Its default GPU memory utilization is 0.92. It reserves 8 GiB of host RAM and budgets the pinned n-gram table and the runtime before assigning the remaining memory to CPU KV. The startup log reports the shared GPU KV pool separately from the limit on one request. On the four-card XGMI deployment the pool holds 3,016,351 logical tokens across all requests. Each request can use up to 1,048,576. [MI100 installation and API access](mi100-install.md)
+
+With separate prefixes, the four-card recipe served sixteen 155,744-token inputs with 1,024 output tokens each and zero preemptions. The same recipe also served sixteen requests sharing a native-length prefix. [Kernel profile and serving measurements](../mi100_decode_opt/qwen4_decode_fusion.md)
 
 The server accepts ordinary text when a request supplies tools. If the model opens an automatic tool call, the recipe enforces the Qwen4 function header and argument delimiters.

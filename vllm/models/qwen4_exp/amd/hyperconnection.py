@@ -5,8 +5,8 @@
 Implements the HyperConnection residual scheme proposed in
 "HyperConnections" (https://arxiv.org/abs/2409.19606). This AMD variant
 delays each HC combine to the following HC mix boundary. HC glue kernels,
-including fused combine+RMSNorm, live in ``ops/hc.py``; projections remain
-standard vLLM Linear modules.
+including fused combine+RMSNorm, live in ``ops/hc.py``. The gfx908 C16
+verifier can fuse the replicated down projection and scaled SiLU.
 
 Hidden states between layers have shape ``[..., HC*HS]`` with HS inner
 (HC outer, HS inner — checkpoint-native layout).
@@ -25,11 +25,13 @@ Typical usage inside a transformer decoder layer::
 import torch
 from torch import nn
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.platforms import current_platform
 
 from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
@@ -42,6 +44,7 @@ from .ops.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from .ops.hc_decode import hc_decode_projection
 
 
 # ---------------------------------------------------------------------------
@@ -57,9 +60,8 @@ class GatedResidual(nn.Module):
     ``use_combine=False`` and do not produce a new injection.
 
     Weights: the norm owns the grouped GemmaRMSNorm affine; the projections
-    are vLLM Linear modules (merged replicated linear for down+inject), so
-    GEMM dispatch (e.g. the low-latency skinny GEMM) applies through the
-    standard quant_method mechanism.
+    are vLLM Linear modules. The merged replicated down and injection
+    weights also feed the gfx908 decode projection when enabled.
     """
 
     def __init__(
@@ -74,6 +76,23 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+
+        vllm_config = get_current_vllm_config_or_none()
+        # The merged down projection is replicated at every tensor-parallel size.
+        self.decode_projection = False
+        if (
+            use_combine
+            and current_platform.is_rocm()
+            and vllm_config is not None
+            and vllm_config.additional_config.get("qwen4_decode_fusion", False)
+            and vllm_config.scheduler_config.max_num_seqs == 16
+            and config.params_dtype == torch.float16
+            and (self.hc_count, self.hc_lowrank, self.hyper_hidden_size)
+            == (4, 256, 8192)
+        ):
+            from vllm.platforms.rocm import on_gfx908
+
+            self.decode_projection = on_gfx908()
 
         norm_size = (
             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
@@ -124,6 +143,25 @@ class GatedResidual(nn.Module):
             return_bias=False,
         )
 
+    def _project(self, xn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.decode_projection and 8 <= xn.shape[0] <= 128:
+            weight = self.input_mix_weight_down_block_inject.weight
+            if xn.is_contiguous() and weight.is_contiguous():
+                packed = hc_decode_projection(xn, weight)
+                return packed[:, : self.hc_lowrank], packed[
+                    :, self.hc_lowrank : self.hc_lowrank + self.hc_count
+                ]
+
+        if self.use_combine:
+            packed = self.input_mix_weight_down_block_inject(xn)
+            lowrank, injection, _ = packed.split(
+                (self.hc_lowrank, self.hc_count, self.pad_size), dim=-1
+            )
+        else:
+            lowrank = self.input_mix_weight_down(xn)
+            injection = None
+        return hc_silu(lowrank, self.hc_count), injection
+
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -134,16 +172,7 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
-        if self.use_combine:
-            # produce injection logits for combine
-            split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
-            down_and_injection = self.input_mix_weight_down_block_inject(xn)
-            lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
-        else:
-            lowrank = self.input_mix_weight_down(xn)
-            injection = None
-
-        lowrank = hc_silu(lowrank, self.hc_count)
+        lowrank, injection = self._project(xn)
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         block_input = hc_gate_mix(xn, gate, self.hc_count)
 
@@ -170,16 +199,7 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
-        if self.use_combine:
-            # produce injection logits for combine
-            split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
-            down_and_injection = self.input_mix_weight_down_block_inject(xn)
-            lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
-        else:
-            lowrank = self.input_mix_weight_down(xn)
-            injection = None
-
-        lowrank = hc_silu(lowrank, self.hc_count)
+        lowrank, injection = self._project(xn)
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         block_input = hc_gate_mix(xn, gate, self.hc_count)
 

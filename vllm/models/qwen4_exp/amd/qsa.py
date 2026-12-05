@@ -544,6 +544,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
+        self.decode_fusion = False
         self.parallel_prefill_index = False
         self.use_aiter_prefill = False
         if current_platform.is_rocm() and self.kv_cache_dtype == "int8_block_g128":
@@ -551,6 +552,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             from vllm.platforms.rocm import on_gfx908
 
             if on_gfx908():
+                self.decode_fusion = (
+                    vllm_config.additional_config.get("qwen4_decode_fusion", False)
+                    and tp_size == 4
+                    and model_config.dtype == torch.float16
+                    and vllm_config.scheduler_config.max_num_seqs == 16
+                    and config.indexer_budget == 2048
+                    and config.indexer_compress_ratio == 4
+                )
                 self.parallel_prefill_index = (
                     vllm_config.additional_config.get("qwen4_tp4_parallel_index", False)
                     and tp_size == 4
@@ -600,6 +609,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
+        self.indexer.decode_fusion = self.decode_fusion
         # The fused prepare writes raw BF16 K/V; an Octave cache is packed by
         # do_kv_cache_update instead.
         self.use_fused_qsa_prepare = (
