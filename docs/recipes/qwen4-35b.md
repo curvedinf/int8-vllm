@@ -72,7 +72,9 @@ The cache builder resumes completed trajectories. The trainer chooses the target
 
 ## Serve at C16
 
-Open a new serving shell to use the pinned serving environment. Export `MODELS_DIR` with the same value used for training. The API model name is `qwen4-35b-a3b`.
+The launcher uses checkpoints in `MODELS_DIR` when present and downloads the pinned VoodooQuant releases when needed. The model cards describe the quantization and held-out quality checks. [INT4 PTQR target](https://huggingface.co/voodooquant/Qwen4-35B-A3B-INT4-PTQR/tree/38f6bad714fadb8a9e81a796ae02b75f8caca8cc) · [INT8 PTQR DFlash2](https://huggingface.co/voodooquant/Qwen4-35B-A3B-DFlash2-INT8-PTQR/tree/ebaf9ccd06943146406a3592bfc087348ed6634a)
+
+Open a new serving shell to use the pinned serving environment. If you built the weights locally, export `MODELS_DIR` with the same value used for training. The API model name is `qwen4-35b-a3b`.
 
 ```bash
 MI100_RECIPE=qwen4 MI100_CARDS=4 MI100_XGMI=on scripts/mi100-serve.sh start

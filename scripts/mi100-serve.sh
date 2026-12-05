@@ -61,11 +61,14 @@ export LOG_DIR="${LOG_DIR:-$root/logs/mi100/$recipe-$cards-$link}"
 case "$recipe" in
   qwen4)
     target=Qwen4-35B-A3B-PTQR-W4A8-G128-r2
+    target_repo=voodooquant/Qwen4-35B-A3B-INT4-PTQR
+    target_rev=38f6bad714fadb8a9e81a796ae02b75f8caca8cc
     draft=
-    target_repo=Qwen/Qwen4-35B-A3B
-    target_rev=c06f0c19d9411aba77f8d5948f69ae825c7161cb
-    # The recipe consumes the local PTQR export built from the pinned source.
-    export MODEL_DIR="${MODEL_DIR:-${MODELS_DIR:-$HOME/models}/$target}"
+    if [[ "${DRAFTER:-dflash}" == dflash ]]; then
+      draft=Qwen4-35B-A3B-DFlash2-PTQR-W8A8-GS128-r2
+      draft_repo=voodooquant/Qwen4-35B-A3B-DFlash2-INT8-PTQR
+      draft_rev=ebaf9ccd06943146406a3592bfc087348ed6634a
+    fi
     export C="${C:-16}" ;;
   qwen38)
     target=Qwen3.8-27B-PTQR-R10S60
