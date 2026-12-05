@@ -90,3 +90,35 @@ The launcher uses `int8_block_g128` KV, FP32 recurrent state, and automatic cont
 With separate prefixes, the four-card recipe served sixteen 155,744-token inputs with 1,024 output tokens each and zero preemptions. The same recipe also served sixteen requests sharing a native-length prefix. [Kernel profile and serving measurements](../mi100_decode_opt/qwen4_decode_fusion.md)
 
 The server accepts ordinary text when a request supplies tools. If the model opens an automatic tool call, the recipe enforces the Qwen4 function header and argument delimiters.
+
+## Serve without XGMI
+
+Set `MI100_CARDS` to 1, 2, 3, or 4. The value selects the actual tensor-parallel size for both the target and DFlash2. Each profile uses one pipeline stage and serves up to 16 concurrent requests. The multi-GPU profiles route RCCL collectives through host memory with GPU peer transfers disabled, including on a host with physical XGMI links.
+
+On one card, the launcher uses one DFlash2 proposal and schedules up to 2,208 tokens per batch. At C16, the 30 gated delta network layers need 1.875 GiB for two FP32 recurrent states per stream. Seven proposals would require 7.5 GiB for these states alone.
+
+```bash
+export MI100_RECIPE=qwen4 MI100_XGMI=off MI100_CARDS=3
+scripts/mi100-serve.sh start
+scripts/mi100-serve.sh status
+scripts/mi100-serve.sh stop
+```
+
+On the first three-card start, the launcher prepares a TP3 layout of both trained checkpoints. It duplicates the KV head shared by two ranks and pads query heads, recurrent heads and expert groups. Every rank receives real heads and expert channels. The tokenizer, logical vocabulary, Engram lookup and vision encoder retain their trained values. Subsequent starts reuse the layouts.
+
+Allow about 28 GiB of additional disk space for the three-rank target and draft, plus the serving loader’s own cache. The launcher writes the layouts beside the trained checkpoints when that directory is writable. With a read-only model mount, they go in the vLLM cache under `qwen4_tp3`. Set `QWEN4_TP3_CACHE_DIR` to select a different writable directory. Keep the trained checkpoints mounted while using the layouts.
+
+### Measured no-XGMI capacity
+
+All four profiles recovered the midpoint record at the API context limit and served sixteen independent requests with overlapping decode. The GPU KV pool is shared across requests. Host KV reflects memory available at startup. These measurements used MI100 cards with physical XGMI links and host-only RCCL transport for multi-GPU profiles.
+
+| Tensor-parallel size | DFlash2 proposals | Maximum tokens per request | Shared GPU KV tokens | Independent C16 input per request | Host KV (GiB) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 447,744 | 449,690 | 3,952 | 4 |
+| 2 | 7 | 1,048,576 | 2,145,362 | 16,128 | 4 |
+| 3 | 7 | 1,048,576 | 2,220,332 | 16,128 | 4 |
+| 4 | 7 | 1,048,576 | 3,063,302 | 16,128 | 3 |
+
+Each concurrent request also generated 256 output tokens. The independent input column gives the tested length at C16. Each single-request input was 20 tokens below the reported maximum, leaving room for the answer.
+
+On two separate four-card host-transport boots, automatic tool selection sometimes called the clock function for an airport lookup. Both boots scored 7/8 on the initial tool checks and 6/8 on each of three warm repeats. Named and required calls passed throughout. All four profiles passed the image, video, held-out text and long-answer checks. [Experiment ledger](surface_experiments_ledger.jsonl)

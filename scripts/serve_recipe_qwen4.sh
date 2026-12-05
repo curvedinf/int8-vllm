@@ -36,6 +36,13 @@ serve() {
   source "$root/scripts/mi100-cpu-map.sh"
   local host_kv_gib runtime_gib runtime_default=16
   local drafter="${DRAFTER:-dflash}" draft="" ns=0
+  local dflash_width=7 batch_tokens=8192
+  if [[ "${TPS:-4}-${MI100_XGMI:-on}" == 1-off ]]; then
+    # Seven proposed tokens require 7.5 GiB of FP32 GDN states at C16.
+    # Use one proposal and cap prefill at the 2,208-token page measured there.
+    dflash_width=1
+    batch_tokens=2208
+  fi
   case "$drafter" in
     none) ;;
     mtp)
@@ -44,7 +51,7 @@ serve() {
       ;;
     dflash)
       draft="${DRAFT_MODEL_DIR:-${MODELS_DIR:-$HOME/models}/Qwen4-35B-A3B-DFlash2-PTQR-W8A8-GS128-r2}"
-      ns="${SPECULATIVE_TOKENS:-7}"
+      ns="${SPECULATIVE_TOKENS:-$dflash_width}"
       # The trained auxiliary projections are stored on a dequantized INT8
       # grid. Preserve that grid, the original selector codebooks and ctx KV.
       export VLLM_GFX908_CK_W8A8=1 VLLM_GFX908_DECODE_BLOCKSCALE=0
@@ -53,6 +60,19 @@ serve() {
       ;;
     *) echo "DRAFTER must be none, mtp or dflash." >&2; return 2 ;;
   esac
+  if [[ "${MI100_XGMI:-on}" == off ]]; then
+    # Force the host transport even on machines with physically connected peers.
+    export NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=0 NCCL_IB_DISABLE=1
+    export NCCL_NET=Socket
+    export NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-1048576}"
+    export NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-4}"
+    if [[ "${TPS:-4}" == 3 ]]; then
+      model="$("$python" "$root/scripts/qwen4_tp3_layout.py" "$model")"
+      if [[ "$drafter" == dflash ]]; then
+        draft="$("$python" "$root/scripts/qwen4_tp3_layout.py" "$draft")"
+      fi
+    fi
+  fi
   if [[ "$drafter" != none ]]; then
     if [[ ! -r "$draft/config.json" ]]; then
       echo "Missing Qwen4 $drafter checkpoint at $draft." >&2
@@ -77,7 +97,7 @@ print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOS
     -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name"
     "${cpu_bind_args[@]}" --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}"
     --tensor-parallel-size "${TPS:-4}" --max-num-seqs "${C:-16}"
-    --max-model-len "${MAXLEN:-auto}" --max-num-batched-tokens "${MNBT:-8192}"
+    --max-model-len "${MAXLEN:-auto}" --max-num-batched-tokens "${MNBT:-$batch_tokens}"
     --block-size "${BLOCK_SIZE:-16}" --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.92}"
     --mm-encoder-tp-mode data --dtype float16 --kv-cache-dtype int8_block_g128 --mamba-ssm-cache-dtype float32
     --load-format "${LOAD_FORMAT:-auto}" --engram-config '{"cpu_offload":true}'
@@ -85,6 +105,9 @@ print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOS
     --enable-auto-tool-choice --tool-call-parser qwen4 --tool-strict-level function
     --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20}'
   )
+  if [[ "${MI100_XGMI:-on}" == off ]]; then
+    args+=(--disable-custom-all-reduce)
+  fi
   local alloc_conf="${PYTORCH_ALLOC_CONF:-${PYTORCH_CUDA_ALLOC_CONF:-${PYTORCH_HIP_ALLOC_CONF:-}}}"
   if [[ "$alloc_conf" != *pinned_max_round_threshold_mb:* ]]; then
     export PYTORCH_ALLOC_CONF="${alloc_conf:+$alloc_conf,}pinned_max_round_threshold_mb:16"

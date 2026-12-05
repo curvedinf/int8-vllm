@@ -166,3 +166,21 @@ def test_embedding_optionally_reduces_output(dtype, use_fused, default_vllm_conf
                     atol=0,
                     rtol=0,
                 )
+
+
+def test_three_rank_vocabulary_padding_preserves_original_and_added_ids():
+    # The original 256 rows divide into complete 64-row blocks, but dividing
+    # those four blocks among three ranks also needs padding at the boundary.
+    all_ids = []
+    for rank in range(3):
+        group = Mock(world_size=3, rank_in_group=rank)
+        layer = VocabParallelEmbedding(
+            265, 8, org_num_embeddings=256, padding_size=64, parallel_group=group
+        )
+        shard = layer.shard_indices
+        assert layer.num_embeddings_padded % 3 == 0
+        all_ids.extend(range(shard.org_vocab_start_index, shard.org_vocab_end_index))
+        all_ids.extend(
+            range(shard.added_vocab_start_index, shard.added_vocab_end_index)
+        )
+    assert sorted(all_ids) == list(range(265))

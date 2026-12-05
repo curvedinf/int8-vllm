@@ -13,6 +13,12 @@ esac
 pp=1
 tp=$cards
 case "$cards" in
+  1)
+     if [[ "$recipe-$link" != qwen4-off ]]; then
+       echo "The one-card profile requires MI100_RECIPE=qwen4 MI100_XGMI=off." >&2
+       exit 2
+     fi
+     devices=0 ;;
   2) devices=0,1 ;;
   3) devices=0,1,2
      if [[ "$recipe" == inkling2mini ]]; then
@@ -21,9 +27,9 @@ case "$cards" in
        echo "MI100_CARDS=3 is not supported for inkling2mini: use 2 or 4 cards." >&2
        exit 2
      fi
-     if [[ "$recipe" != hy4 ]]; then tp=1; pp=3; fi ;;
+     if [[ "$recipe" != hy4 && "$recipe-$link" != qwen4-off ]]; then tp=1; pp=3; fi ;;
   4) devices=0,1,2,3 ;;
-  *) echo "MI100_CARDS must be 2, 3 or 4." >&2; exit 2 ;;
+  *) echo "MI100_CARDS must be 2, 3 or 4, or 1 for the Qwen4 no-XGMI profile." >&2; exit 2 ;;
 esac
 case "$link" in
   on) ;;
@@ -228,7 +234,7 @@ if [[ -n "${MI100_CPU_MAP:-}" ]]; then
 fi
 # Fail before a large checkpoint download on a misconfigured host.
 # Return the shared CU count separately from library diagnostics.
-reported_cus=$("$root/.venv/bin/python" - "$cards" "$link" "$action" 3>&1 1>&2 <<'PYTHON'
+reported_cus=$("$root/.venv/bin/python" - "$cards" "$link" "$action" "$recipe" 3>&1 1>&2 <<'PYTHON'
 import os
 import sys
 import torch
@@ -275,7 +281,10 @@ if sys.argv[3] == "check":
         for dest in range(cards):
             if source == dest:
                 continue
-            received = expected.to(f"cuda:{dest}").to(expected.device)
+            if sys.argv[2] == "off" and sys.argv[4] == "qwen4":
+                received = expected.cpu().to(f"cuda:{dest}").cpu().to(expected.device)
+            else:
+                received = expected.to(f"cuda:{dest}").to(expected.device)
             if not torch.equal(received, expected):
                 sys.exit(f"Incorrect round-trip copy from GPU {source} to GPU {dest}.")
             peer = torch.cuda.can_device_access_peer(source, dest)
