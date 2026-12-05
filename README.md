@@ -5,7 +5,7 @@
 # int8-vllm
 
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
-![Hardware](https://img.shields.io/badge/hardware-2x--4x%20AMD%20MI100%20(gfx908)-red)
+![Hardware](https://img.shields.io/badge/hardware-1x--4x%20AMD%20MI100%20(gfx908)-red)
 
 **vLLM with opt-in INT8 acceleration for AMD Instinct MI100.**
 
@@ -22,29 +22,33 @@ decoding to reduce memory traffic and accelerate serving.
 
 ## Optimized model recipes
 
-This fork is compatible with all stock vLLM-supported models, but the following recipes
-have been heavily optimized and tested.
+The table shows the serving defaults on four 32 GiB MI100s connected over XGMI. Sequence context length includes input and output tokens for one request.
 
 | Model | Checkpoints | Concurrent sequences | Speculative tokens | Sequence Context Length | Total Context Tokens | Recipe |
 | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.8-27B | [INT8 PTQR target](https://huggingface.co/curvedinf/Qwen3.8-27B-GPTQ-INT8-W8A8-GS128-PTQR) + [DFlash2 draft](https://huggingface.co/curvedinf/Qwen3.8-27B-DFlash2-GPTQ-INT8-W8A8-GS128-PTQR) | 8 | 7 | 262,144 | ~1.61M | [Qwen setup](docs/recipes/README.md) |
+| Qwen4-35B-A3B | [INT4 PTQR target](https://huggingface.co/voodooquant/Qwen4-35B-A3B-INT4-PTQR) + [INT8 PTQR DFlash2 draft](https://huggingface.co/voodooquant/Qwen4-35B-A3B-DFlash2-INT8-PTQR) | 16 | 7 | 1,048,576 | ~3.02M | [Qwen4 setup](docs/recipes/qwen4-35b.md#serve-at-c16) |
+| Qwen3.8-27B | [INT8 PTQR target](https://huggingface.co/curvedinf/Qwen3.8-27B-GPTQ-INT8-W8A8-GS128-PTQR) + [DFlash2 draft](https://huggingface.co/curvedinf/Qwen3.8-27B-DFlash2-GPTQ-INT8-W8A8-GS128-PTQR) | 8 | 7 | 262,144 | ~1.61M | [Qwen3.8 setup](docs/recipes/README.md) |
 | Nemotron 3.5 Bolt 74B-A9B | [Official packed target](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB) + [LiLiCorr draft](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr) | 8 | 7 | 262,144 | ~1.99M | [Bolt setup](docs/recipes/nemotron_bolt.md) |
 | Flint | [INT8 PTQR target](https://huggingface.co/voodooquant/Flint-GPTQ-INT8-PTQR) + [DFlash2 draft](https://huggingface.co/voodooquant/Flint-DFlash2-GPTQ-INT8-PTQR) | 12 | 7 | 524,288 | ~4.4M | [Flint setup](docs/recipes/flint.md) |
 | Hy4-flash | [INT4 NeUQI target](https://huggingface.co/voodooquant/Hy4-flash-INT4-NeUQI) + [DFly2 draft](https://huggingface.co/voodooquant/Hy4-flash-DFly2-INT8-PTQR) | 8 | 7 | 262,144 | ~1.34M | [HY4 setup](docs/recipes/hy4-flash.md) |
 | Inkling 2 Mini | [INT4 PTQR target](https://huggingface.co/voodooquant/Inkling-2-Mini-INT4-PTQR) + [DSpark draft](https://huggingface.co/voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR) | 12 | 7 | 1,048,576 | ~3.79M | [Inkling setup](https://huggingface.co/voodooquant/Inkling-2-Mini-INT4-PTQR#serving) |
 
-Qwen, Bolt and Flint were tested on two to four MI100s across PCIe and XGMI. HY4 supports TP4 on four 32 GiB MI100s with either XGMI or PCIe and keeps its packed Engram tables on SSD.
+Qwen4's total is the measured GPU KV cache shared across active requests. Qwen4 also supports one to four MI100s with `MI100_XGMI=off`. On one 32 GiB card, the measured limit was 447,744 tokens per request with one DFlash2 proposal per step. [Qwen4 capacity by card count](docs/recipes/qwen4-35b.md#measured-no-xgmi-capacity)
+
+Qwen3.8, Bolt and Flint were tested on two to four MI100s across PCIe and XGMI. HY4 supports TP4 on four 32 GiB MI100s with either XGMI or PCIe and keeps its packed Engram tables on SSD.
 
 ## Getting started
 
-From the root of this checkout, start Qwen on four MI100 cards connected in a full XGMI mesh.
+From the root of this checkout, start Qwen4-35B-A3B on four MI100s connected in a full XGMI mesh. The launcher downloads any missing checkpoints from VoodooQuant at the revisions pinned in the recipe.
 
 ```bash
-MI100_CARDS=4 MI100_XGMI=on MI100_RECIPE=qwen38 \
-  docker compose -f docker/mi100/compose.yaml up --build -d
+MI100_RECIPE=qwen4 MI100_CARDS=4 MI100_XGMI=on \
+  docker compose -f docker/mi100/compose.yaml up --build --wait
 ```
 
-Choose `qwen38`, `flint`, `bolt`, `hy4` or `inkling2mini`. The launcher downloads the target and draft and selects the recipe defaults. See [Docker and native installation](docs/recipes/mi100-install.md) for supported layouts, API access and overrides. For GPU visibility, topology or startup errors, see [common issues](docs/recipes/mi100-install.md#common-issues).
+Once the service is healthy, send text, images or video to the OpenAI-compatible API at `http://127.0.0.1:8020/v1` using model ID `qwen4-35b-a3b`. [API key and connection details](docs/recipes/mi100-install.md#api-access)
+
+`MI100_RECIPE` accepts `qwen4`, `qwen38` (the default), `flint`, `bolt`, `hy4` or `inkling2mini`. See [Docker and native installation](docs/recipes/mi100-install.md) for supported layouts and overrides. For GPU visibility, topology or startup errors, see [common issues](docs/recipes/mi100-install.md#common-issues).
 
 For a native start from this checkout, use the same launcher after [building the environment](docs/recipes/mi100-install.md#native). This example selects Inkling 2 Mini on four XGMI-connected cards.
 
@@ -67,6 +71,8 @@ stability alongside their speed and memory benefits. HY4-Flash has a dedicated
 release gate covering 64 original-teacher prefixes, 52 chat checks, 114
 multiple-choice questions, image and video inputs, and DFly2 decoding.
 [HY4-Flash release results](https://github.com/curvedinf/int8-vllm/blob/2660cf5ec3cfc9ded4b4b26c278bbacfc7c5cf44/docs/recipes/hy4-flash.md#quality-and-memory)
+
+On four XGMI-connected MI100s, Qwen4 with DFlash2 matched the BF16 model's first token on 42 of 52 prompts. Sixteen requests with distinct 155,744-token inputs each generated 1,024 tokens with zero preemptions. [Qwen4 serving measurements](docs/mi100_decode_opt/qwen4_decode_fusion.md#production-validation)
 
 - **Model fidelity:** compare 52 prompts with BF16 using KLD, output agreement and stop probability to measure quantization drift.
 - **Weight integrity:** byte-check loaded/repacked weights and verify exports against the trained quantization grid to catch loading errors.
@@ -103,6 +109,7 @@ the second column identifies the models and architectures each path supports.
 | **Fused round-to-nearest INT8 activation quantization** | Models using the fork's W8A8 linear layers |
 | **INT8 embedding gathers and language-model heads** | Models using vLLM's vocabulary-parallel embedding/head layers on gfx908 |
 | **Packed IQ2_XXS, Q8_0 and NVFP4 execution through GS128 INT8** | Compatible ModelOpt packed checkpoints, including Nemotron Bolt |
+| **W4A8 decoder projections and experts in groups of 128**, with a row-scaled INT8 Engram table in host RAM and a W8A8 image/video encoder | Qwen4-35B-A3B |
 | **Static dense-weight and adaptive expert INT8 caches** | Packed dense/MoE models using the gfx908 ModelOpt loader |
 | **Native HIP packed-expert GEMMs, route-aware prefill tiles and weighted expert reduction** | Packed IQ2_XXS MoE models, including Nemotron Bolt |
 | **Shared/routed expert overlap, fused MoE norm/quantization and INT8 prefill routing** | Nemotron-H latent/shared-expert models, including Bolt |
@@ -116,6 +123,7 @@ the second column identifies the models and architectures each path supports.
 | **INT8 KV cache:** per-token/head scales and grouped scales from G4 to G128 | Attention models using the fork's AITER/Triton backends |
 | **Gluon MFMA G128 decode/prefill attention**, including packed, split-K and segmented variants | Compatible 256-dimensional grouped-attention heads, including Qwen3.8-27B |
 | **Native INT8-MFMA QK decode/verification attention** | Qwen-style 256-dimensional heads with 6:1 grouped-query attention at TP4 |
+| **Sparse attention over INT8 KV with fused selection and expansion of the top 512 groups** | Qwen4-35B-A3B on four MI100s with the 16-sequence recipe |
 | **Gluon split-window draft attention** | DFlash2 drafts with 128-dimensional heads and a 2,048-token sliding window |
 | **Page-specialized G128 prefill attention** | Bolt-style 128-dimensional heads, 8:1 grouped-query attention and 4,256-token pages |
 | **FP32-WY GDN prefill, exact scans, fused gating and tiny b/a projections** | Qwen3-Next/3.5/3.8 Gated DeltaNet hybrids |
@@ -135,7 +143,7 @@ the second column identifies the models and architectures each path supports.
 
 | Kernel or feature | Applicable models |
 | --- | --- |
-| **DFlash/DFlash2 and LiLiCorr speculative decoding**, including INT8 draft projections and optional INT8 convolution taps | Models with compatible draft checkpoints; Qwen3.8-27B and Nemotron Bolt |
+| **DFlash/DFlash2 and LiLiCorr speculative decoding**, including INT8 draft projections and optional INT8 convolution taps | Models with compatible drafts, including Qwen4-35B-A3B and Qwen3.8-27B with DFlash2, and Nemotron Bolt with LiLiCorr |
 | **Adaptive speculative-token budgets and synchronized TP sampling** | Compatible speculative target/draft pairs |
 
 ### Scheduling, caching and loading
@@ -153,7 +161,7 @@ the second column identifies the models and architectures each path supports.
 | --- | --- |
 | **MI100 torch.compile and graph-replay integration** | Models using vLLM's supported compilation/graph paths |
 | **Chunked prompt-logprob computation** | Models exposing prompt log-probabilities through the GPU runner |
-| **PTQR target/draft retraining and quantized export tools** | Qwen3.8-27B and its DFlash2 draft |
+| **PTQR target/draft retraining and quantized export tools** | Qwen4-35B-A3B, Qwen3.8-27B and their DFlash2 drafts |
 | **Thermal power control and service supervision** | All models served on the MI100 host |
 
 ## Documentation
