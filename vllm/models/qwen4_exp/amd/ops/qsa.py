@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -146,6 +147,167 @@ def _qsa_mqa_paged_kernel(
             logits_ptr + row * stride_logits_row + columns,
             output,
             mask=(row < num_rows) & (columns < num_columns),
+        )
+
+
+@triton.jit
+def _qsa_mqa_paged_tiled_kernel(
+    q_ptr,
+    k_cache_ptr,
+    page_table_ptr,
+    token_to_req_ptr,
+    query_positions_ptr,
+    sequence_lengths_ptr,
+    visible_blocks_ptr,
+    logits_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_q_dim,
+    stride_cache_block,
+    stride_cache_token,
+    stride_cache_dim,
+    stride_table_req,
+    stride_table_page,
+    stride_logits_row,
+    num_rows,
+    num_columns,
+    num_pages,
+    num_requests,
+    score_divisor,
+    block_q,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    SELECTION_KEYS: tl.constexpr,
+) -> None:
+    """Score BLOCK_Q query rows per program against shared key tiles.
+
+    Rows of one request read the same compressed-key pages, so the per-head
+    dots become matrix products of [BLOCK_Q, HEAD_DIM] by [HEAD_DIM, BLOCK_N]
+    instead of per-row vector reductions. A row block that spans requests
+    (mixed batches) scores one row at a time with 16-row padded dots. Scores
+    match _qsa_mqa_paged_kernel up to the fp32 summation order.
+    """
+    row_block = tl.program_id(0)
+    first_tile = tl.program_id(1)
+    lanes = tl.arange(0, BLOCK_Q)
+    rows = row_block * BLOCK_Q + lanes
+    row_ok = rows < num_rows
+    request = tl.load(token_to_req_ptr + rows, mask=row_ok, other=-1)
+    active = (request >= 0) & (request < num_requests)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    position = tl.load(query_positions_ptr + rows, mask=row_ok, other=0)
+    length = tl.load(sequence_lengths_ptr + safe_request, mask=active, other=0)
+    visible = tl.minimum((position + 1) // COMPRESS_RATIO, length // COMPRESS_RATIO)
+    if first_tile == 0:
+        tl.store(visible_blocks_ptr + rows, visible, mask=row_ok)
+    dims = tl.arange(0, BLOCK_D)
+    dim_ok = dims < HEAD_DIM
+    end_tile = tl.cdiv(tl.minimum(tl.max(visible, axis=0), num_columns), BLOCK_N)
+    step = tl.num_programs(1)
+    uniform = tl.min(request, axis=0) == tl.max(request, axis=0)
+    for tile in range(first_tile, end_tile, step):
+        columns = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+        col_ok = columns < num_columns
+        logical_page = columns // PAGE_SIZE
+        page_offset = columns % PAGE_SIZE
+        page_ok = col_ok & (logical_page < PAGE_TABLE_WIDTH)
+        if uniform:
+            request0 = tl.min(safe_request, axis=0)
+            physical = tl.load(
+                page_table_ptr
+                + request0 * stride_table_req
+                + logical_page * stride_table_page,
+                mask=page_ok,
+                other=-1,
+            )
+            page_valid = page_ok & (physical >= 0) & (physical < num_pages)
+            keys = tl.load(
+                k_cache_ptr
+                + tl.maximum(physical, 0).to(tl.int64)[:, None] * stride_cache_block
+                + page_offset[:, None] * stride_cache_token
+                + dims[None, :] * stride_cache_dim,
+                mask=page_valid[:, None] & dim_ok[None, :],
+                other=0.0,
+            )
+            keys_t = tl.trans(keys)
+            score = tl.zeros((BLOCK_Q, BLOCK_N), dtype=tl.float32)
+            for head in tl.static_range(0, NUM_HEADS):
+                query = tl.load(
+                    q_ptr
+                    + rows[:, None] * stride_q_row
+                    + head * stride_q_head
+                    + dims[None, :] * stride_q_dim,
+                    mask=row_ok[:, None] & dim_ok[None, :],
+                    other=0.0,
+                )
+                score += tl.maximum(tl.dot(query, keys_t), 0.0)
+            valid = (row_ok & active)[:, None] & (
+                col_ok & (columns < visible[:, None])
+            ) & page_valid[None, :]
+        else:
+            score = tl.zeros((BLOCK_Q, BLOCK_N), dtype=tl.float32)
+            valid = (row_ok & active)[:, None] & col_ok[None, :] & (
+                columns[None, :] < visible[:, None]
+            )
+            padded = tl.arange(0, 16)
+            for r in range(0, block_q):
+                pick = lanes == r
+                row_r = tl.sum(tl.where(pick, rows, 0), axis=0)
+                request_r = tl.sum(tl.where(pick, safe_request, 0), axis=0)
+                visible_r = tl.sum(tl.where(pick, visible, 0), axis=0)
+                physical_r = tl.load(
+                    page_table_ptr
+                    + request_r * stride_table_req
+                    + logical_page * stride_table_page,
+                    mask=page_ok,
+                    other=-1,
+                )
+                page_valid_r = page_ok & (physical_r >= 0) & (physical_r < num_pages)
+                keys_r = tl.load(
+                    k_cache_ptr
+                    + tl.maximum(physical_r, 0).to(tl.int64)[:, None]
+                    * stride_cache_block
+                    + page_offset[:, None] * stride_cache_token
+                    + dims[None, :] * stride_cache_dim,
+                    mask=page_valid_r[:, None] & dim_ok[None, :],
+                    other=0.0,
+                )
+                query_r = tl.load(
+                    q_ptr
+                    + row_r * stride_q_row
+                    + (padded % NUM_HEADS)[:, None] * stride_q_head
+                    + dims[None, :] * stride_q_dim,
+                    mask=dim_ok[None, :],
+                    other=0.0,
+                )
+                dots = tl.dot(query_r, tl.trans(keys_r))
+                score_r = tl.sum(
+                    tl.where((padded < NUM_HEADS)[:, None], tl.maximum(dots, 0.0), 0.0),
+                    axis=0,
+                )
+                score = tl.where(pick[:, None], score_r[None, :], score)
+                valid = tl.where(
+                    pick[:, None],
+                    (col_ok & (columns < visible_r) & page_valid_r)[None, :],
+                    valid,
+                )
+        score = score / score_divisor
+        if SELECTION_KEYS:
+            bits = score.to(tl.int32, bitcast=True).to(tl.int64)
+            key = (bits << 32) | (0x7FFFFFFF - columns)[None, :].to(tl.int64)
+            output = tl.where(valid, key, -1)
+        else:
+            output = tl.where(valid, score, -float("inf"))
+        tl.store(
+            logits_ptr + rows[:, None] * stride_logits_row + columns[None, :],
+            output,
+            mask=row_ok[:, None] & col_ok[None, :],
         )
 
 
@@ -731,6 +893,25 @@ def _validate_mqa(q: torch.Tensor) -> None:
         raise ValueError("QSA query must be [rows, heads, head_dim]")
 
 
+def _tiled_score_enabled(
+    selection_keys: bool, visible_only: bool, q: torch.Tensor
+) -> bool:
+    """Query-tiled scoring for selection runs (VLLM_QSA_TILED_SCORE=1).
+
+    Rows of one request share the compressed-key pages; a row block that
+    spans requests takes the kernel's one-row-at-a-time path.
+    """
+    if os.environ.get("VLLM_QSA_TILED_SCORE", "0") != "1":
+        return False
+    return (
+        selection_keys
+        and visible_only
+        and q.shape[0] >= 32
+        and 1 <= q.shape[1] <= 8
+        and q.shape[2] in (64, 128, 256)
+    )
+
+
 def qsa_mqa_paged(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -785,6 +966,46 @@ def qsa_mqa_paged(
     column_tiles = triton.cdiv(columns, block_n)
     if visible_only:
         column_tiles = min(column_tiles, 128)
+    if _tiled_score_enabled(selection_keys, visible_only, q):
+        block_q, block_n = 32, 64
+        tiles = min(triton.cdiv(columns, block_n), 128)
+        _qsa_mqa_paged_tiled_kernel[(triton.cdiv(q.shape[0], block_q), tiles)](
+            q,
+            k_cache,
+            page_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+            visible_blocks,
+            logits,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(3),
+            page_table.stride(0),
+            page_table.stride(1),
+            logits.stride(0),
+            q.shape[0],
+            columns,
+            k_cache.shape[0],
+            page_table.shape[0],
+            float(score_divisor),
+            block_q,
+            PAGE_SIZE=k_cache.shape[1],
+            PAGE_TABLE_WIDTH=page_table.shape[1],
+            NUM_HEADS=q.shape[1],
+            HEAD_DIM=q.shape[2],
+            BLOCK_Q=block_q,
+            BLOCK_N=block_n,
+            BLOCK_D=triton.next_power_of_2(q.shape[2]),
+            COMPRESS_RATIO=compress_ratio,
+            SELECTION_KEYS=selection_keys,
+            num_warps=4,
+            num_stages=1,
+        )
+        return logits, visible_blocks
     _qsa_mqa_paged_kernel[(q.shape[0], column_tiles)](
         q,
         k_cache,
