@@ -51,3 +51,11 @@ On 2026-11-29, the user directed that the scratch note recording the DSpark
 default and the power-service state be committed and pushed to main. This
 approves the configured Git name and email as author and committer
 attribution for that commit only.
+
+On 2026-12-05 the user directed running the Qwen4 optimization experiments and
+committing and pushing the ones that work well, and on 2026-12-06 to continue
+the optimization loop. This approves the configured Git name and email as
+author and committer attribution for the commits carrying that work, in
+int8-vllm and in the sibling int8-aiter repository (the user's upstream tuning
+commits integrated onto its main). It does not approve contact details in file
+content, local account paths, or any other disclosure.

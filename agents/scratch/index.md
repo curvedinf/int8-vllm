@@ -1,6 +1,8 @@
 # Scratch index
 
 - [Qwen4 35B](qwen4-35b.md) tracks the ordered base, draft, TP4 and no-XGMI runs.
+- [Paiton Qwen4 release evaluation](paiton-qwen4-evaluation.md): what transfers from the R9700 plugin and what was ruled out.
+- [Qwen4 optimization pass](qwen4-paiton-pass.md): the running experiment campaign (arms, AITER PR integration, status log).
 
 - [HY4 Flash](hy4-flash.md) records the port, checkpoint and direct-storage state.
 
