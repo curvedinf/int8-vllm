@@ -84,3 +84,21 @@ in this fork are tuned against that number (`VLLM_TP_CAR_MAX_BYTES`).
 - int8 W8A8 for the hyper-connection or indexer weights would not be
   faster: on gfx908 int8 MFMA runs at the fp16 rate and those weights are
   small, so no bandwidth is saved. It would only change numerics.
+
+## MFMA register layout (fp16 16x16x16, measured)
+
+`mfma16_layout_probe.cpp` runs the instruction with one-hot operands and
+reads the result back per lane. For the 64-lane wave, each lane holding four
+elements `i = 0..3`:
+
+| Operand | Element held by lane `l`, element `i` |
+| --- | --- |
+| A (16 rows x 16 k) | row `l % 16`, k `(l // 16) * 4 + i` |
+| B (16 k x 16 columns) | column `l % 16`, k `(l // 16) * 4 + i` |
+| C / D (16 rows x 16 columns, fp32) | column `l % 16`, row `(l // 16) * 4 + i` |
+
+So for a QK^T tile both the Q row and the key column need four consecutive
+k values per lane (8-byte loads), and the score of (row, column) lives in
+lane `column` at element `row // 4` of register group `row % 4`. The
+32x32x8 shape uses the same lane rule with 32 rows and columns over the
+lane's 16 accumulators.
