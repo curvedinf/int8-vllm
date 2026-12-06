@@ -1362,6 +1362,17 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
+    dump = os.environ.get("VLLM_QSA_DUMP_INDICES")
+    if dump and q.shape[0] >= 4096 and not os.path.exists(dump):
+        # Research hook: the first prefill-sized selection, for overlap analysis.
+        torch.save(
+            {
+                "logical_indices": logical_indices.cpu(),
+                "token_to_req": token_to_req.cpu(),
+                "q_shape": tuple(q.shape),
+            },
+            dump,
+        )
     group_size = q.shape[1] // k_cache.shape[2]
     # CDNA1 MFMA needs at least 16 rows. Mask the padded query heads.
     block_m = max(
