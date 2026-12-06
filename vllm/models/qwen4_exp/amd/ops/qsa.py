@@ -896,12 +896,13 @@ def _validate_mqa(q: torch.Tensor) -> None:
 def _tiled_score_enabled(
     selection_keys: bool, visible_only: bool, q: torch.Tensor
 ) -> bool:
-    """Query-tiled scoring for selection runs (VLLM_QSA_TILED_SCORE=1).
+    """Query-tiled scoring for selection runs; gfx908 default, VLLM_QSA_TILED_SCORE=0 disables.
 
     Rows of one request share the compressed-key pages; a row block that
     spans requests takes the kernel's one-row-at-a-time path.
     """
-    if os.environ.get("VLLM_QSA_TILED_SCORE", "0") != "1":
+    default = "1" if _GFX908 else "0"
+    if os.environ.get("VLLM_QSA_TILED_SCORE", default) != "1":
         return False
     return (
         selection_keys
