@@ -114,6 +114,24 @@ print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOS
     --enable-auto-tool-choice --tool-call-parser qwen4 --tool-strict-level function
     --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20}'
   )
+  # Expert parallelism: whole experts per rank over the TP group (the rest of
+  # the model stays tensor-parallel). QWEN4_EP=1 splits the 256 routed experts
+  # evenly; EXPERT_RANK_COUNTS gives one count per rank in rank order (summing
+  # to the routed expert count) so a slower card can own fewer experts;
+  # MI100_EP=auto calibrates and caches that split before serving. The
+  # drafter is dense and unaffected. See docs/recipes/mi100-install.md.
+  if [[ "${MI100_EP:-0}" == 1 || "${QWEN4_EP:-0}" == 1 || -n "${EXPERT_RANK_COUNTS:-}" ]]; then
+    args+=(--enable-expert-parallel)
+    if [[ -n "${EXPERT_RANK_COUNTS:-}" ]]; then
+      local -a expert_counts
+      read -r -a expert_counts <<<"$EXPERT_RANK_COUNTS"
+      if (( ${#expert_counts[@]} != ${TPS:-4} )); then
+        echo "EXPERT_RANK_COUNTS needs one count per tensor-parallel rank (${TPS:-4}); got '$EXPERT_RANK_COUNTS'" >&2
+        return 1
+      fi
+      args+=(--expert-rank-counts "${expert_counts[@]}")
+    fi
+  fi
   if [[ "${MI100_XGMI:-on}" == off ]]; then
     args+=(--disable-custom-all-reduce)
   fi

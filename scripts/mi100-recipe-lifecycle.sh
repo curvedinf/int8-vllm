@@ -1,4 +1,12 @@
 # Sourced after the recipe defines serve(), launcher, served_name, logs and recipe_label.
+#
+# Expert parallelism (opt in per recipe): a recipe that passes
+# --enable-expert-parallel/--expert-rank-counts for MI100_EP=1 sets
+# `export MI100_EP="${MI100_EP:-auto}"` at its top. `start` then boots with
+# the expert split cached for the model, or calibrates it first: boot with an
+# even split, drive the cards to their hot state, send the calibration
+# prompts, read each card's expert time, re-plan and cache
+# (scripts/mi100_expert_calibrate.py), then boot with the result.
 is_running() {
   [[ -r "$pid_file" ]] || return 1
   local pid arg previous='' api=0
@@ -13,10 +21,32 @@ is_running() {
   return 1
 }
 
+mi100_expert_split() {
+  local python="${VLLM_PYTHON:-$root/.venv/bin/python}" counts recipe
+  recipe="${MI100_RECIPE:-${launcher##*/serve_recipe_}}"; recipe="${recipe%.sh}"
+  if [[ -z "${EXPERT_RANK_COUNTS:-}" ]]; then
+    local -a calib=(--recipe "$recipe" --model "$model" --tp "${TPS:-4}"
+      --served-name "$served_name" --if-missing)
+    [[ -n "${MI100_EXPERT_PROMPTS:-}" ]] && calib+=(--prompts "$MI100_EXPERT_PROMPTS")
+    # Not under the start lock: the calibration boots and stops the server.
+    "$python" "$root/scripts/mi100_expert_calibrate.py" "${calib[@]}" \
+      || echo "$recipe_label: expert split calibration failed; starting without expert parallelism" >&2
+    counts="$("$python" "$root/scripts/mi100_expert_balance.py" show \
+      --model "$model" --tp "${TPS:-4}" --counts-only 2>/dev/null)" || counts=""
+    if [[ -n "$counts" ]]; then
+      export MI100_EP=1 EXPERT_RANK_COUNTS="$counts"
+      echo "$recipe_label expert parallelism: $counts experts per rank"
+    else
+      unset MI100_EP
+    fi
+  fi
+}
+
 case "${1:-serve}" in
   serve|supervise) [[ $# -eq 0 ]] || shift; serve "$@" ;;
   start)
     mkdir -p -- "$logs"
+    if [[ "${MI100_EP:-0}" == auto ]]; then mi100_expert_split; fi
     exec 9>"$logs/recipe.lock"
     flock 9
     if is_running; then echo "$recipe_label is already running"; exit 0; fi

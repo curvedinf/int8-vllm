@@ -2,15 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Native HY4 affine W4A8 target and symmetric W8A8 companion weights."""
 
+import atexit
+import json
+import os
 from typing import NamedTuple
 
 import torch
 from torch.nn import Parameter
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     apply_moe_activation,
 )
+from vllm.model_executor.layers.fused_moe.expert_map_manager import expert_range
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
@@ -23,6 +28,8 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.model_executor.utils import set_weight_attrs
+
+logger = init_logger(__name__)
 
 
 def canonical_module(name):
@@ -83,6 +90,110 @@ def _gemm_options():
 
     config = get_current_vllm_config_or_none()
     return config.additional_config if config is not None else {}
+
+
+# Expert routing histogram and expert GEMM time per rank, for balancing expert
+# counts across cards (scripts/mi100_expert_balance.py). Off unless
+# VLLM_HY4_EXPERT_HIST names an output prefix; each rank then rewrites
+# <prefix>.rank<r>.json every VLLM_HY4_EXPERT_HIST_EVERY expert-layer calls;
+# VLLM_HY4_EXPERT_HIST_TIMING=1 adds per-rank expert GEMM time (HIP events).
+_HIST_PREFIX = os.environ.get("VLLM_HY4_EXPERT_HIST", "")
+_HIST_EVERY = max(1, int(os.environ.get("VLLM_HY4_EXPERT_HIST_EVERY", "200")))
+_HIST_TIMING = os.environ.get("VLLM_HY4_EXPERT_HIST_TIMING", "0") == "1"
+_hist = {
+    "rank": None,
+    "counts": {},
+    "order": [],
+    "calls": 0,
+    "tokens": 0,
+    "gemm_us": 0.0,
+    "timed": 0,
+    "events": [],
+}
+
+
+def _hist_record(layer, topk_ids):
+    if torch.cuda.is_current_stream_capturing():
+        # Graph replays never run this Python; capture-time dummy routing is
+        # not traffic, and the dump below syncs.
+        return
+    name = layer.layer_name
+    counts = _hist["counts"].get(name)
+    if counts is None:
+        counts = torch.zeros(
+            layer.global_num_experts, dtype=torch.int64, device=topk_ids.device
+        )
+        _hist["counts"][name] = counts
+        _hist["order"].append(name)
+    ids = topk_ids.reshape(-1).long()
+    valid = (ids >= 0) & (ids < counts.numel())
+    if _hist["calls"] < 4 and not bool(valid.all()):
+        logger.info(
+            "HY4 expert routing: %s ids %s %s, %d of %d outside [0, %d)",
+            name,
+            tuple(topk_ids.shape),
+            topk_ids.dtype,
+            int((~valid).sum()),
+            ids.numel(),
+            counts.numel(),
+        )
+    # Sync-free: invalid routes add zero to expert 0.
+    counts.scatter_add_(0, ids.clamp(0, counts.numel() - 1), valid.long())
+    _hist["calls"] += 1
+    _hist["tokens"] += topk_ids.shape[0]
+    if _hist["rank"] is None:
+        parallel = layer.moe_config.moe_parallel_config
+        _hist["rank"] = parallel.ep_rank if parallel.use_ep else parallel.tp_rank
+    if _hist["calls"] % _HIST_EVERY == 0:
+        _hist_dump()
+
+
+def _hist_start():
+    if not _HIST_TIMING or torch.cuda.is_current_stream_capturing():
+        return None
+    start = torch.cuda.Event(enable_timing=True)
+    start.record()
+    return start
+
+
+def _hist_stop(start):
+    if start is None:
+        return
+    end = torch.cuda.Event(enable_timing=True)
+    end.record()
+    _hist["events"].append((start, end))
+
+
+def _hist_dump():
+    if _hist["rank"] is None or not _hist["calls"]:
+        return
+    pending = []
+    for start, end in _hist["events"]:
+        if end.query():
+            _hist["gemm_us"] += start.elapsed_time(end) * 1000.0
+            _hist["timed"] += 1
+        else:
+            pending.append((start, end))
+    _hist["events"] = pending
+    path = f"{_HIST_PREFIX}.rank{_hist['rank']}.json"
+    payload = {
+        "rank": _hist["rank"],
+        "calls": _hist["calls"],
+        "tokens": _hist["tokens"],
+        "gemm_us": _hist["gemm_us"],
+        "timed": _hist["timed"],
+        "layers": {
+            name: _hist["counts"][name].cpu().tolist() for name in _hist["order"]
+        },
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f)
+    os.replace(tmp, path)
+
+
+if _HIST_PREFIX:
+    atexit.register(_hist_dump)
 
 
 def _prepare_wave(layer, bits, prefix="", layout=1):
@@ -466,7 +577,10 @@ class HY4Linear(LinearMethodBase):
 class HY4Experts(FusedMoEMethodBase):
     def __init__(self, moe):
         super().__init__(moe)
-        options = _gemm_options()
+        from vllm.config.vllm import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        options = config.additional_config if config is not None else {}
         self.pack_wave = bool(options.get("hy4_wave_gemm", True))
         self.wave = False
         self.waves = int(options.get("hy4_expert_waves", 4 if self.pack_wave else 2))
@@ -476,8 +590,31 @@ class HY4Experts(FusedMoEMethodBase):
         self.pair_threshold = int(options.get("hy4_pair_threshold", 768))
         if self.layout not in (1, 2):
             raise ValueError("HY4 expert layout must be 1 or 2")
-        if moe.moe_parallel_config.ep_size != 1:
-            raise ValueError("HY4 expert checkpoint uses tensor parallelism")
+        # The loader takes one intermediate-width slice at the MoE-TP rank;
+        # mixed TP x EP would need several slices per expert. Pure EP (the
+        # whole tensor-parallel group as the expert-parallel group) sets
+        # tp_size=1/tp_rank=0, so that slice spans the full intermediate width
+        # and the kernels see N = full expert width instead of a TP shard.
+        self.ep_range = None
+        if moe.moe_parallel_config.use_ep:
+            if moe.moe_parallel_config.tp_size != 1:
+                raise ValueError(
+                    "HY4 experts support expert parallelism only "
+                    "with the whole tensor-parallel group as the "
+                    "expert-parallel group"
+                )
+            # Fused checkpoints arrive with global expert ids; this rank
+            # keeps the contiguous range the linear placement gives it.
+            self.ep_range = expert_range(
+                moe.moe_parallel_config.ep_size,
+                moe.moe_parallel_config.ep_rank,
+                moe.num_experts,
+                (
+                    getattr(config, "parallel_config", None).expert_rank_counts
+                    if config is not None
+                    else None
+                ),
+            )
 
     def maybe_roundup_sizes(
         self,
@@ -523,6 +660,12 @@ class HY4Experts(FusedMoEMethodBase):
         expert_id,
         return_success=False,
     ):
+        if self.ep_range is not None:
+            # Fused checkpoints arrive as all experts with global ids; keep
+            # this rank's range and drop the rest.
+            expert_id -= self.ep_range[0]
+            if not 0 <= expert_id < self.ep_range[1]:
+                return False if return_success else None
         local = param[expert_id]
         rank = self.moe.tp_rank
         if shard_id == "w2":
@@ -541,11 +684,28 @@ class HY4Experts(FusedMoEMethodBase):
         local.copy_(value)
         return True if return_success else None
 
+    def _check_ep_range(self, layer):
+        # The combine masks routes by the rank's contiguous global expert
+        # range; the layer's expert map must describe the same range.
+        owned = (layer.expert_map >= 0).nonzero().flatten()
+        start, count = self.ep_range
+        if (
+            owned.numel() != count
+            or int(owned[0]) != start
+            or int(owned[-1]) != start + count - 1
+        ):
+            raise ValueError(
+                "HY4 expert range from the parallel config differs from the "
+                "layer's expert map"
+            )
+
     def process_weights_after_loading(self, layer):
         self.wave = self.layout if self.pack_wave else 0
         if self.wave:
             for prefix in ("w13_", "w2_"):
                 _prepare_wave(layer, 4, prefix, self.wave)
+        if self.ep_range is not None:
+            self._check_ep_range(layer)
 
     def get_fused_moe_quant_config(self, layer):
         return None
@@ -566,6 +726,9 @@ class HY4Experts(FusedMoEMethodBase):
             raise ValueError("HY4 applies route weights to expert outputs")
         experts = layer.w13_weight.shape[0]
         tokens = topk_ids.shape[0]
+        use_ep = self.moe.moe_parallel_config.use_ep
+        if _HIST_PREFIX:
+            _hist_record(layer, topk_ids)
         tiles = None
         tile_m = 16
         if self.packet and self.wave:
@@ -573,11 +736,25 @@ class HY4Experts(FusedMoEMethodBase):
             # amortize one G128 weight packet across the prefill rows.
             tile_m = 64 if tokens >= 2048 else 32 if tokens >= 768 else 16
             tiles = (tile_m, 64 if tokens <= 16 else 128, 4)
-        ids, exp, count = moe_align_block_size(
-            topk_ids, tile_m, experts, pad_sorted_ids=True
-        )
+        if use_ep:
+            # Non-local routes leave the plan here and are masked out of the
+            # combine, so this rank computes only its own experts; the
+            # runner all-reduces the partial outputs across the EP group.
+            ids, exp, count = moe_align_block_size(
+                topk_ids,
+                tile_m,
+                layer.global_num_experts,
+                layer.expert_map,
+                pad_sorted_ids=True,
+                ignore_invalid_experts=True,
+            )
+        else:
+            ids, exp, count = moe_align_block_size(
+                topk_ids, tile_m, experts, pad_sorted_ids=True
+            )
         plan = (ids, exp, count)
         topk = topk_ids.shape[-1]
+        timer = _hist_start() if _HIST_PREFIX else None
         q, s, sums = _activation(x, 4)
         fused_activation = self.fused and self.moe.activation.value == "silu"
         paired = (
@@ -638,6 +815,17 @@ class HY4Experts(FusedMoEMethodBase):
             triton_tiles=tiles,
             packet_load=True,
         )
+        _hist_stop(timer)
+        if self.ep_range is not None:
+            start, count = self.ep_range
+            return combine_experts(
+                down,
+                topk_weights,
+                torch.float16,
+                ids=topk_ids.contiguous(),
+                start=start,
+                stop=start + count,
+            )
         return combine_experts(down, topk_weights, torch.float16)
 
 

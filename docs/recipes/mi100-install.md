@@ -107,8 +107,20 @@ Which recipes can use it depends on how the model places experts:
 | Flint | 256 | Only with `--enable-expert-parallel`. In the published TP layout the expert group has one rank and vLLM rejects the counts at startup. |
 | Nemotron Bolt, HY4-Flash | 512 | Not verified on these recipes. |
 | Qwen3.8-27B | none (dense) | Not applicable. |
+| Qwen4-35B-A3B | 256 | Honored with `QWEN4_EP=1` or `MI100_EP=1` (expert parallelism over the TP group; attention, GDN and the shared expert stay tensor-parallel). |
 
 Measure on the target hardware before keeping a split. On the reference host, where rank 2 was throttled to 105 W, `36 36 20 36` raised prefill throughput from 3209 to 3451 tokens/s with decode unchanged, and `40 40 8 40` added nothing further ([ledger](surface_experiments_ledger.jsonl), `INKLING2MINI_C12_UNEVEN_EXPERTS_REMEASURED_20261124`). The gain is bounded by the slow rank's remaining share, and a routing distribution that favors the experts left on that rank can erase it.
+
+#### Automatic split: `MI100_EP=auto`
+
+Recipes that opt in (set `MI100_EP="${MI100_EP:-auto}"` next to their other defaults) balance the split themselves on `start`. The launcher reads the cached split for the model from `~/.cache/vllm/expert_balance/` and boots with it. When there is no cache it first runs a calibration: boot with an even split, drive the cards to their hot state, send the calibration prompts, read each card's expert time from the engine, fit the per-card speeds, plan the counts and repeat until the slowest card's expert time is within 3% of the fastest (at most two boots). The result is cached and the server restarts with it. Pass the traffic you expect with `MI100_EXPERT_PROMPTS=<prompts.json>` (a JSON list of prompts); without it a filler prompt is used and the split is not representative.
+
+```bash
+export MI100_RECIPE=qwen4 MI100_CARDS=4 MI100_XGMI=on
+MI100_EP=auto MI100_EXPERT_PROMPTS=/path/to/prompts.json scripts/mi100-serve.sh start
+```
+
+The split depends on the cards, not the workload: the hot-state clocks under the power cap set the per-card speed, and the routing distribution sets each expert's share. Re-calibrate after a hardware change by deleting the cache directory. For Qwen4-35B-A3B on the reference host the balanced split gave 472 s against 484 s for tensor parallelism on 16 concurrent 40k-token prompts (W6, [ledger](surface_experiments_ledger.jsonl), `QWEN4_35B_EP4_BALANCED_W6_W7_20261206`). `scripts/mi100_expert_balance.py show --model <dir>` prints the cached split.
 
 ## Native
 
