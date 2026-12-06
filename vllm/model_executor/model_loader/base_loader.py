@@ -87,9 +87,14 @@ class BaseModelLoader(ABC):
             logger.debug("Loading weights on %s ...", load_device)
             started = time.perf_counter()
             self.load_weights(model, model_config)
-            logger.info(
-                "Weight loading took %.2fs", time.perf_counter() - started
+            logger.info("Weight loading took %.2fs", time.perf_counter() - started)
+            # Per-layer section timing when VLLM_QWEN4_SECT names an output
+            # prefix; the first model loaded (the target) is the one hooked.
+            from vllm.model_executor.section_timers import (
+                maybe_install_section_timers,
             )
+
+            maybe_install_section_timers(model)
 
             # Release transient tensors held by PyTorch's caching allocator
             # before weight post-processing and raw CUDA driver allocations.
