@@ -87,7 +87,14 @@ The default TP4/C16 recipe uses the INT8 PTQR DFlash2 drafter with seven specula
 DRAFTER=mtp MI100_RECIPE=qwen4 MI100_CARDS=4 MI100_XGMI=on scripts/mi100-serve.sh restart
 ```
 
-The launcher uses `int8_block_g128` KV, FP32 recurrent state, and automatic context sizing up to the model's 1,048,576-token limit. Its default GPU memory utilization is 0.92. It reserves 8 GiB of host RAM and budgets the pinned n-gram table and the runtime before assigning the remaining memory to CPU KV. The startup log reports the shared GPU KV pool separately from the limit on one request. On the four-card XGMI deployment the pool holds 3,016,351 logical tokens across all requests. Each request can use up to 1,048,576. [MI100 installation and API access](mi100-install.md)
+The launcher uses `int8_block_g128` KV, FP32 recurrent state, and automatic context sizing up to the model's 1,048,576-token limit. Its default GPU memory utilization is 0.92. It reserves 8 GiB of host RAM and budgets the pinned n-gram table and the runtime before assigning the remaining memory to CPU KV. The startup log reports the shared GPU KV pool separately from the limit on one request. On the four-card XGMI deployment the pool holds about 3.0 million logical tokens across all requests (3,035,131 with the host-embedding default below; 3,016,351 when it is disabled). Each request can use up to 1,048,576. [MI100 installation and API access](mi100-install.md)
+
+Two startup defaults come from the 2026-12-06 pass ([ledger](surface_experiments_ledger.jsonl), `QWEN4_35B_C16_HOST_EMBEDDING_PAITON_PASS_20261206` and `QWEN4_35B_C16_STARTUP_WARMUP_PAITON_PASS_20261206`):
+
+- `MI100_WARMUP=1`: after the server reports healthy, the launcher sends it one prompt longer than a prefill chunk before printing `warm-up running, log at .../warmup.log`. The first such prompt otherwise pays about 5.7 s of sparse-prefill kernel compilation. `MI100_WARMUP=0` skips it.
+- `VLLM_GFX908_HOST_EMBED=1`: the INT8 input-embedding table (121 MiB per rank) is served from pinned host memory through a zero-copy view, returning its HBM footprint to the KV pool. Outputs are bit-identical (greedy 16/16, identical acceptance); at matched clock state W1 request time was 1.8% lower and the KV pool 0.6% larger. `VLLM_GFX908_HOST_EMBED=0` keeps it in HBM.
+
+Boot time is dominated by the weight load, which is bound by this host's HDD-backed storage rather than the loader; see [the boot-time report](../mi100_decode_opt/qwen4_boot_time.md).
 
 With separate prefixes, the four-card recipe served sixteen 155,744-token inputs with 1,024 output tokens each and zero preemptions. The same recipe also served sixteen requests sharing a native-length prefix. [Kernel profile and serving measurements](../mi100_decode_opt/qwen4_decode_fusion.md)
 

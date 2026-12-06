@@ -175,6 +175,9 @@ if TYPE_CHECKING:
     # (diagnostic only; not a production configuration).
     VLLM_GFX908_MOE_A8W8: bool = True
     VLLM_GFX908_TINY_BA: bool = False
+    # Serve the INT8 input-embedding gather from pinned host memory through a
+    # zero-copy view, returning its HBM footprint to the KV pool.
+    VLLM_GFX908_HOST_EMBED: bool = False
     VLLM_MLP_CAR_INT8_GS32: bool = False
     VLLM_GFX908_GATE_I8_PREFILL: bool = False
     VLLM_GFX908_RESIDUAL_INT8: bool = False
@@ -1462,6 +1465,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # This switch changes the traced GDN graph. Include it in compile/AOT
     # cache factors so a rollback cannot silently reuse the optimized graph.
     "VLLM_GFX908_TINY_BA": lambda: os.getenv("VLLM_GFX908_TINY_BA") == "1",
+    "VLLM_GFX908_HOST_EMBED": lambda: os.getenv("VLLM_GFX908_HOST_EMBED") == "1",
     # MLP-only experimental transport changes the graph; hash it for AOT safety.
     "VLLM_MLP_CAR_INT8_GS32": lambda: os.getenv("VLLM_MLP_CAR_INT8_GS32") == "1",
     # Prefill-only router gate GEMM on int8, reusing the fused-op activation

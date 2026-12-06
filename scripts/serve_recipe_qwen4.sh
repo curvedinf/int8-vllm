@@ -6,6 +6,15 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 launcher="$root/scripts/serve_recipe_qwen4.sh"
 served_name=qwen4-35b-a3b
 recipe_label=Qwen4-35B-A3B
+# One chunked-prefill request after health: the first >8192-token prompt otherwise
+# pays ~5.7 s of sparse-prefill JIT compiles (warmup arm, 2026-12-06). The
+# lifecycle's start path reads this before launching the server.
+export MI100_WARMUP="${MI100_WARMUP:-1}"
+# The INT8 input-embedding table (121 MiB per rank) is served from pinned host
+# memory through a zero-copy view: bit-identical outputs, ~0.6% more KV tokens,
+# 1.8% lower W1 request time at matched clock state (2026-12-06). Set
+# VLLM_GFX908_HOST_EMBED=0 to keep the table in HBM.
+export VLLM_GFX908_HOST_EMBED="${VLLM_GFX908_HOST_EMBED:-1}"
 python="${VLLM_PYTHON:-$root/.venv/bin/python}"
 model="${MODEL_DIR:-${MODELS_DIR:-$HOME/models}/Qwen4-35B-A3B-PTQR-W4A8-G128-r2}"
 logs="${LOG_DIR:-$root/logs/serve_recipe_qwen4}"
@@ -153,6 +162,12 @@ sizes = sorted({n for n in (1, 2, 4, 8, 12, 16, c) if n <= c})
 print(json.dumps(dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY",
                       cudagraph_capture_sizes=[n*(ns+1) for n in sizes])))' "${C:-16}" "$ns")"
     args+=(--compilation-config "${COMPILATION_CONFIG:-$graph}")
+  fi
+  if [[ -n "${QWEN4_EXTRA_ARGS:-}" ]]; then
+    # Extra vLLM CLI arguments (space-separated) for harness boots, e.g. a
+    # profiler config; mi100-serve.sh itself does not forward arguments.
+    read -r -a extra_args <<<"$QWEN4_EXTRA_ARGS"
+    args+=("${extra_args[@]}")
   fi
   exec "$python" "${args[@]}" "$@"
 }

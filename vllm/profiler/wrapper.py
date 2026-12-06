@@ -427,9 +427,13 @@ class TorchProfilerWrapper(WorkerProfiler):
             trace_dir = profiler_config.torch_profiler_dir
             if trace_dir and not _is_uri_path(trace_dir):
                 _os.makedirs(trace_dir, exist_ok=True)
-                self.profiler.export_profiler_trace(
-                    _os.path.join(trace_dir, f"worker{rank}.trace.json.gz")
-                )
+                out = _os.path.join(trace_dir, f"worker{rank}.trace.json.gz")
+                # export_profiler_trace exists only on newer torch; the serving
+                # venv's 2.13 torch exposes export_chrome_trace (also .gz).
+                export = getattr(self.profiler, "export_profiler_trace", None)
+                if export is None:
+                    export = self.profiler.export_chrome_trace
+                export(out)
         except Exception:
             logger.warning("worker chrome trace export failed", exc_info=True)
         if self.dump_device_time_total:

@@ -38,6 +38,9 @@ from vllm.model_executor.layers.utils import (
 )
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 from vllm.platforms import current_platform
 
 DEFAULT_VOCAB_PADDING_SIZE = 64
@@ -126,6 +129,44 @@ def _apply_w8a8_head(
     return out.reshape(*x.shape[:-1], -1)
 
 
+def _offload_embedding_to_host_(layer: torch.nn.Module) -> None:
+    """Serve the INT8 embedding gather from pinned host memory (zero-copy view).
+
+    A decode step reads only its tokens' rows over PCIe and the table never
+    moves again, so its HBM footprint goes to the KV pool. The lookup stays a
+    plain ``F.embedding`` read of a device tensor, so captured graphs keep
+    working; this must run before graph capture because the weight address is
+    baked into them.
+    """
+    weight = layer.weight.data
+    if weight.device.type != "cuda" or not weight.is_contiguous():
+        return
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    host = torch.empty_like(weight, device="cpu", pin_memory=True)
+    host.copy_(weight)
+    torch.cuda.synchronize()
+    view = get_accelerator_view_from_cpu_tensor(host)
+    if view.device.type != "cuda" or not torch.equal(view, weight):
+        raise RuntimeError("host embedding: the zero-copy view differs from the GPU table")
+    nbytes = weight.numel() * weight.element_size()
+    # replace_parameter would copy the view into the old GPU storage (same
+    # type, dtype and bytes), so swap the parameter and carry its loader
+    # attributes directly.
+    param = torch.nn.Parameter(view, requires_grad=False)
+    for key, value in vars(layer.weight).items():
+        setattr(param, key, value)
+    layer.weight = param
+    layer._int8_embedding_host = (host, view)
+    del weight
+    logger.info(
+        "gfx908 host embedding: %s rows x %s %s (%.1f MiB) served from pinned host memory",
+        *view.shape,
+        view.dtype,
+        nbytes / (1 << 20),
+    )
+
+
 class UnquantizedEmbeddingMethod(QuantizeMethodBase):
     """Unquantized method for embeddings."""
 
@@ -172,6 +213,8 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
                 # head-side flag set below.
                 if not getattr(layer, "_gfx908_skip_int8", False):
                     _quantize_embedding_int8_(layer)
+                    if envs.VLLM_GFX908_HOST_EMBED:
+                        _offload_embedding_to_host_(layer)
                     return
             if on_gfx908():
                 # Untied head, still floating: per-channel INT8 + per-token

@@ -29,6 +29,12 @@ case "${1:-serve}" in
     for ((attempt=0; attempt<200; attempt++)); do
       if is_running; then
         echo "$recipe_label starting, log at $logs/server.log"
+        if [[ "${MI100_WARMUP:-0}" == 1 ]]; then
+          # Exercise every request count and a chunked prefill in the background
+          # so the first real request at each count does not prepare kernels.
+          setsid "$launcher" warmup </dev/null >>"$logs/warmup.log" 2>&1 9>&- &
+          echo "$recipe_label warm-up running, log at $logs/warmup.log"
+        fi
         exit 0
       fi
       kill -0 "$pid" 2>/dev/null || { rm -f -- "$pid_file"; wait "$pid"; exit 1; }
@@ -56,6 +62,16 @@ case "${1:-serve}" in
     rm -f -- "$pid_file"
     ;;
   restart) shift; "$launcher" stop; exec "$launcher" start "$@" ;;
+  warmup)
+    shift
+    root="${root:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
+    key_args=()
+    if [[ -n "${VLLM_API_KEY:-}" ]]; then key_args=(--api-key-env VLLM_API_KEY)
+    elif [[ -r "${API_KEY_FILE:-}" ]]; then key_args=(--api-key-file "$API_KEY_FILE"); fi
+    exec "${VLLM_PYTHON:-$root/.venv/bin/python}" "$root/scripts/mi100_warmup.py" \
+      --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}" --model "$served_name" \
+      --max-concurrency "${C:-16}" --prefill-chunk "${MNBT:-8192}" "${key_args[@]}" "$@"
+    ;;
   status) if is_running; then echo "$recipe_label is running"; else echo "$recipe_label is stopped"; exit 1; fi ;;
-  *) echo "Usage: $0 {serve|start|stop|restart|status} [vLLM options]" >&2; exit 2 ;;
+  *) echo "Usage: $0 {serve|start|stop|restart|status|warmup} [vLLM options]" >&2; exit 2 ;;
 esac
