@@ -303,6 +303,7 @@ flow, and the A/B-ledger doctrine stands unchanged.
 | delegate, parallelize, handoff | [coordinate-work](agents/skills/activated/coordinate-work/SKILL.md) |
 | review, audit, PR findings | [audit-and-resolve](agents/skills/activated/audit-and-resolve/SKILL.md) |
 | deploy, migrate, resume job | [operate-workflow](agents/skills/activated/operate-workflow/SKILL.md) |
+| FlyDSL, flyc.kernel, flydsl.expr, port a HIP/Triton kernel to FlyDSL, scf/MLIR kernel, shared-memory race | [write-flydsl-kernel](agents/skills/activated/write-flydsl-kernel/SKILL.md) |
 
 ### Scratch space
 
