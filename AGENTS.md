@@ -180,7 +180,8 @@ models it must dispatch AITER CK W8A8 for all M.
 `TritonW8A16LinearKernel` is blocklisted by the launcher.
 
 systemd: per-recipe unit templates — `scripts/vllm-qwen4.service` (unit name
-`vllm-qwen4`, the Qwen4 recipe), `scripts/vllm-inkling2mini.service` (unit
+`vllm-qwen4`, the Qwen4 recipe), `scripts/vllm-hy4.service` (unit name
+`vllm-hy4`, the HY4-Flash recipe), `scripts/vllm-inkling2mini.service` (unit
 name `vllm-inkling2mini`, the Inkling 2 Mini recipe), `scripts/vllm-flint.service` (unit name
 `vllm-flint`, the Flint recipe), `scripts/vllm-qwen38.service` /
 `scripts/vllm.service` (unit names `vllm-qwen38` and `vllm`, the Qwen3.8

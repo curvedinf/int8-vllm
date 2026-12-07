@@ -1,0 +1,39 @@
+[Unit]
+Description=HY4-Flash NeUQI W4A8 + DFly2 PTQR INT8 API (TP4 C8)
+Wants=network-online.target
+After=network-online.target
+# All recipes share port 8020 and the same four MI100s, so only one may
+# run at a time.
+Conflicts=vllm.service vllm-bolt.service vllm-flint.service vllm-qwen38.service vllm-qwen4.service vllm-inkling2mini.service llama-api-4x64k.service vllm-openai-gfx908.service
+
+[Service]
+Type=simple
+User=curved
+Group=curved
+SupplementaryGroups=video render
+WorkingDirectory=/home/curved/int8-vllm
+Environment=PYTHONUNBUFFERED=1
+# One CPU list per GPU. Adjust these four L3 domains for the serving host.
+Environment="MI100_CPU_MAP=4-7,52-55 8-11,56-59 12-15,60-63 16-19,64-67"
+EnvironmentFile=/etc/llama/llama-api.env
+# Clear a server left by a manual `serve_recipe_hy4.sh start`.
+ExecStartPre=/home/curved/int8-vllm/scripts/serve_recipe_hy4.sh stop
+# supervise primes the n-gram table's page cache, then runs the server in
+# the foreground; systemd owns the restarts.
+ExecStart=/home/curved/int8-vllm/scripts/serve_recipe_hy4.sh supervise
+ExecStop=/home/curved/int8-vllm/scripts/serve_recipe_hy4.sh stop
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+KillMode=control-group
+# The stop path waits for the server to exit and its process group to go;
+# ExecStartPre runs the same stop, so the start timeout must cover it too.
+TimeoutStartSec=300
+TimeoutStopSec=120
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+TasksMax=infinity
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

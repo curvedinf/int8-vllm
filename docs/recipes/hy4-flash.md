@@ -38,6 +38,8 @@ scripts/mi100-serve.sh start
 
 Use the [native API key](mi100-install.md#api-access) for the chat request above. From the same shell, run `scripts/mi100-serve.sh status` to see the service state or `scripts/mi100-serve.sh stop` to shut it down.
 
+To start the recipe at boot, install [`scripts/vllm-hy4.service`](../../scripts/vllm-hy4.service) with the [systemd instructions](services.md); the unit runs the launcher's `supervise` mode, so the n-gram page-cache priming precedes the server and systemd owns the restarts.
+
 ## Memory and context
 
 The launcher allows eight concurrent requests and up to 262,144 input and output tokens combined per request. Active requests share a GPU-only KV cache. `HY4_HOST_RAM_RESERVE_GIB` defaults to `8` and tells the launcher how much system RAM to keep free when loading the n-gram tables.
