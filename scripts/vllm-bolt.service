@@ -2,7 +2,7 @@
 Description=Nemotron Bolt + LiLiCorr packed INT8 GS128 API (TP4 C8)
 Wants=network-online.target
 After=network-online.target vllm.service
-Conflicts=vllm.service vllm-qwen38.service llama-api-4x64k.service vllm-openai-gfx908.service
+Conflicts=vllm.service vllm-flint.service vllm-qwen38.service vllm-qwen4.service llama-api-4x64k.service vllm-openai-gfx908.service
 
 [Service]
 Type=simple

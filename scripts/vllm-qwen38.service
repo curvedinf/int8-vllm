@@ -3,7 +3,7 @@ Description=Qwen3.8 + DFlash2 INT8 GS128 API (TP4)
 Wants=network-online.target
 After=network-online.target vllm.service
 Before=vllm-bolt.service
-Conflicts=vllm.service vllm-bolt.service llama-api-4x64k.service vllm-openai-gfx908.service
+Conflicts=vllm.service vllm-bolt.service vllm-flint.service vllm-qwen4.service llama-api-4x64k.service vllm-openai-gfx908.service
 
 [Service]
 Type=simple

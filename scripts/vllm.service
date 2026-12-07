@@ -2,7 +2,7 @@
 Description=Recipe Qwen3.8+DFlash2 AITER W8A8 API, INT8-G128 KV (TP4 C6, all-int8 PTQR target+draft)
 Wants=network-online.target
 After=network-online.target
-Conflicts=llama-api-4x64k.service vllm-openai-gfx908.service
+Conflicts=vllm-bolt.service vllm-flint.service vllm-qwen38.service vllm-qwen4.service llama-api-4x64k.service vllm-openai-gfx908.service
 
 [Service]
 Type=simple

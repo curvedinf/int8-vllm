@@ -179,10 +179,12 @@ requires the acceptance gate: TP4/C8 greedy bench, acceptance within
 models it must dispatch AITER CK W8A8 for all M.
 `TritonW8A16LinearKernel` is blocklisted by the launcher.
 
-systemd: per-recipe unit templates — `scripts/vllm-flint.service` (unit name
-`vllm-flint`, the Flint recipe) and `scripts/vllm.service` (unit name
-`vllm`, the Qwen3.8 recipe); Bolt's unit (`vllm-bolt.service`) is installed
-from outside this template set. Hardcoded `/home/curved` paths — `%h`
+systemd: per-recipe unit templates — `scripts/vllm-qwen4.service` (unit name
+`vllm-qwen4`, the Qwen4 recipe), `scripts/vllm-flint.service` (unit name
+`vllm-flint`, the Flint recipe) and `scripts/vllm-qwen38.service` /
+`scripts/vllm.service` (unit names `vllm-qwen38` and `vllm`, the Qwen3.8
+recipe); the installed Bolt (`vllm-bolt.service`) and Inkling 2 Mini units
+come from outside this template set. Hardcoded `/home/curved` paths — `%h`
 resolves to `/root` in system units, do not reintroduce it. Install: copy to
 `/etc/systemd/system/`, `daemon-reload`, `enable --now`. Every recipe owns
 the same four MI100s, so the units declare `Conflicts=` against each other

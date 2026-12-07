@@ -81,6 +81,8 @@ MI100_RECIPE=qwen4 MI100_CARDS=4 MI100_XGMI=on scripts/mi100-serve.sh start
 MI100_RECIPE=qwen4 scripts/mi100-serve.sh status
 ```
 
+To start the recipe at boot, install [`scripts/vllm-qwen4.service`](../../scripts/vllm-qwen4.service) with the [systemd instructions](services.md). The unit runs the launcher's `supervise` mode in the foreground and lets systemd own the restarts; it conflicts with the other recipe units, which share the same cards and port.
+
 The default TP4/C16 recipe uses the INT8 PTQR DFlash2 drafter with seven speculative tokens and a limit of 8,192 scheduled tokens per batch. Set `DRAFTER=mtp` to use the released native MTP head. The native MTP loads the original BF16 weights in the target’s FP16 compute dtype. DFlash2 uses BF16 hidden states and its own INT8 block-G128 KV cache. The standalone target is available with `DRAFTER=none`. Apply the setting when starting or restarting the recipe.
 
 ```bash

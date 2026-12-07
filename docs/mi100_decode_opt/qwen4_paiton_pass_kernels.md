@@ -68,8 +68,23 @@ re-measured after the indexer and expert-block changes.
   expert's full weight (~292 MB per layer per rank), which dominates the idle
   microbench for every variant. Not wired; kept as the reference
   implementation.
-- **FlyDSL route combine**: bit-exact, parity with Triton (both ~380 GB/s on
-  an idle card). Not wired.
+- **FlyDSL route combine**: bit-exact; with the fp16 route values the
+  production path now reads, Triton runs at 411 GB/s and the FlyDSL kernel at
+  439 GB/s (1.07x). Not wired; a restructured combine with more loads in
+  flight is a ~2% prefill candidate, both run at about a third of HBM rate.
+- **FlyDSL fused small-M expert block** (int8-aiter `gfx908_moe_smallm`, one
+  block per token/route: gather, dot4 gate|up, SwiGLU + G128 quant, down):
+  bit-identical to the Triton GEMM pair from 16 to 1024 tokens, but
+  weight-traffic-bound (every pair streams its expert's full 384 KB), so
+  under a CUDA graph it is slower than the pair it replaces (16 tokens: 181
+  vs 127 us; 128 tokens: 1163 vs 322 us). Reference only, unwired.
+- **Two 64-row tiles per wavefront in the grouped GEMM**: not attempted; 64
+  accumulators per lane need ~146 VGPRs (one wavefront per SIMD, the
+  configuration that measured 0.83x), and the halved weight re-read (~0.4 ms
+  per layer at serving clocks) is smaller than that occupancy loss.
+- **Shared-expert add folded into the combine**: not attempted; overlapping
+  the shared expert on the aux stream measured no better than sequential
+  (5.185 vs 5.121 ms at 8192 tokens) and the add is ~0.1 ms per layer.
 - **HC FlyDSL kernels**: skipped; combine_norm and silu already run at 730-830
   GB/s.
 
@@ -96,6 +111,35 @@ QSA sparse attention 474 ms (21%), expert block 566 ms (25%), GDN attention
 the 495 MHz card: 131 ms on the fast ranks vs 290-350 ms on the slow ones),
 layer overhead 220 ms (10%), QSA indexer 114 ms (5%, down from 157).
 
+## Decode step, measured on the graphed path (2026-12-07, after the pass)
+
+A decode step at C16 is sixteen requests times eight rows (seven drafts plus
+one), replayed from a CUDA graph. Timed with the step-phase timers
+(`VLLM_STEPPHASE=1 VLLM_STEPWALL=1 VLLM_GRAPH_SYNC=1`) on a c16 x 40k run, the
+pure decode windows show, on every rank: target graph GPU time 118 ms per step
+(`g_wall`), step period 122-124 ms, and about 7 ms of CPU work in total
+(input preparation 0.7, state preparation 2.6, sampling 2.5, drafter proposal
+1.1); the drafter and sampler GPU work fit in the remaining ~4 ms. The step is
+96% GPU time inside the target graph and bound by the slowest card: all four
+ranks report the same wall time because the others wait in the all-reduces.
+The memory traffic of such a step is roughly 5-6 GB (about 5 ms at HBM rate),
+so the time is structural (small latency-bound kernels across forty layers
+and about eighty all-reduces), not bandwidth.
+
+Two earlier readings were corrected on the way. The expert block at decode is
+about 0.3 ms per layer under the graph (~6% of the step); a figure of 41 ms per
+step had come from the section timers' small-batch bucket, which only records
+eager steps (those cost 826 ms each, the GPU idling between CPU launches).
+In a cold c16 x 40k run exactly one step falls back to eager (the last
+prompt's prefill tail batched with the decode rows; 0.4% of the run), so eager
+fallbacks are not a lever either (`VLLM_CGDISPATCH_TRACE=1` prints each one
+with its per-request row counts).
+
+A per-kernel trace of a graphed step is still missing: `torch.profiler`
+records graph replays in one process once `VLLM_KINETO_ROCM_TRACE=1` drops the
+inherited `ROCPROFILER_REGISTER_LIBRARY`, but its start hangs the four TP
+workers, and `rocprofv3` aborts at init on this runtime.
+
 ## Open
 
 - EP together with the union sparse-attention kernel faults in the drafter's
@@ -104,6 +148,10 @@ layer overhead 220 ms (10%), QSA indexer 114 ms (5%, down from 157).
   against the rank skew.
 - The GDN attention heads are split evenly across the four cards; the slow
   card (495 MHz) bounds every all-reduce.
+- The graphed decode step (118 ms, 96% target-graph GPU time) has no
+  per-kernel attribution yet: the profiler tooling above does not run on the
+  four-worker engine. Per-component ablation arms read with the step-phase
+  timers are the fallback.
 - FlyDSL attention/planner kernels are bit-exact and 1.18x the HIP attention
   in the microbench but not yet measured in serving.
 - Host: the bcache set backing the model storage is degraded (dirty, 97%
