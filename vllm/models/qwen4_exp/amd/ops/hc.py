@@ -186,6 +186,94 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
 
 
 @triton.jit
+def _hc_up_gate_mix_kernel(
+    low_ptr,
+    w_ptr,
+    x_ptr,
+    y_ptr,
+    stride_low,
+    stride_wr,
+    stride_wc,
+    stride_x,
+    stride_y,
+    R: tl.constexpr,
+    D: tl.constexpr,
+    HC: tl.constexpr,
+    ROUND_GATE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    """Gate projection low @ W_up fused with hc_gate_mix.
+
+    One program owns a [BLOCK_M, BLOCK_D] tile of the mixed output for all HC
+    streams: for each stream it forms gate[s][d] = low[m, :] @ W[:, s*D + d]
+    (fp32 accumulation), applies the sigmoid and accumulates the gated mean of
+    xn, so the [M, HC*D] gate tensor is never written or read back.
+    """
+    pid_m = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    offs_r = tl.arange(0, R)
+    low = tl.load(low_ptr + offs_m[:, None] * stride_low + offs_r[None, :])
+    acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+    for stream in tl.static_range(HC):
+        w = tl.load(
+            w_ptr
+            + offs_r[:, None] * stride_wr
+            + (stream * D + offs_d)[None, :] * stride_wc
+        )
+        g = tl.dot(low, w)
+        if ROUND_GATE:
+            # Match the unfused path's fp16 gate boundary.
+            g = g.to(tl.float16).to(tl.float32)
+        x = tl.load(x_ptr + offs_m[:, None] * stride_x + (stream * D + offs_d)[None, :])
+        acc += tl.sigmoid(g) * x.to(tl.float32)
+    acc /= HC
+    tl.store(
+        y_ptr + offs_m[:, None] * stride_y + offs_d[None, :],
+        acc.to(y_ptr.dtype.element_ty),
+    )
+
+
+def hc_up_gate_mix(
+    lowrank: torch.Tensor, weight: torch.Tensor, x: torch.Tensor, hc_count: int
+) -> torch.Tensor:
+    """Gate projection fused with hc_gate_mix in one kernel.
+
+    weight is the ReplicatedLinear weight [hc_count * hidden, lowrank].
+    """
+    assert lowrank.dtype == weight.dtype == x.dtype == torch.float16
+    assert lowrank.stride(1) == 1 and x.stride(1) == 1
+    M, R = lowrank.shape
+    DIM = weight.shape[0]
+    D = DIM // hc_count
+    assert weight.shape[1] == R and x.shape == (M, DIM) and R % 16 == 0
+    out = x.new_empty(M, D)
+    BLOCK_M, BLOCK_D = 64, 128
+    _hc_up_gate_mix_kernel[(triton.cdiv(M, BLOCK_M), triton.cdiv(D, BLOCK_D))](
+        lowrank,
+        weight,
+        x,
+        out,
+        lowrank.stride(0),
+        weight.stride(1),
+        weight.stride(0),
+        x.stride(0),
+        out.stride(0),
+        R=R,
+        D=D,
+        HC=hc_count,
+        ROUND_GATE=True,
+        BLOCK_M=BLOCK_M,
+        BLOCK_D=BLOCK_D,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out
+
+
+@triton.jit
 def _hc_combine_kernel(
     block_ptr,
     res_ptr,

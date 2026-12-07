@@ -22,6 +22,8 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
+import os
+
 import torch
 from torch import nn
 
@@ -43,6 +45,7 @@ from .ops.hc import (
     hc_combine_norm,
     hc_gate_mix,
     hc_silu,
+    hc_up_gate_mix,
 )
 from .ops.hc_decode import hc_decode_projection
 
@@ -50,6 +53,29 @@ from .ops.hc_decode import hc_decode_projection
 # ---------------------------------------------------------------------------
 # Gated-residual variant
 # ---------------------------------------------------------------------------
+def _hc_fused_up_mix(
+    hc_count: int, hidden_size: int, lowrank: int, xn: torch.Tensor, low: torch.Tensor
+) -> bool:
+    """Whether the up projection and gate mix run as one kernel.
+
+    The fused kernel handles the TP4 prefill shapes (four streams, 256-wide
+    low-rank) at fp16 with at least 4096 rows; smaller batches keep the GEMM +
+    gate-mix pair (the decode path has its own fused projection).
+    """
+    if os.environ.get("VLLM_HC_FUSED_UP_MIX", "1") == "0":
+        return False
+    return (
+        hc_count == 4
+        and hidden_size == 2048
+        and lowrank == 256
+        and xn.shape[0] >= 4096
+        and xn.dtype == torch.float16
+        and xn.shape[1] == hc_count * hidden_size
+        and xn.stride(1) == 1
+        and low.stride(1) == 1
+    )
+
+
 class GatedResidual(nn.Module):
     """Gated HyperConnection with learnable low-rank mixing and injection.
 
@@ -143,6 +169,19 @@ class GatedResidual(nn.Module):
             return_bias=False,
         )
 
+    def _gate_mix(
+        self, xn: torch.Tensor, lowrank: torch.Tensor
+    ) -> torch.Tensor:
+        """Block input = gated mean of the streams over up(lowrank)."""
+        if _hc_fused_up_mix(
+            self.hc_count, self.hidden_size, self.hc_lowrank, xn, lowrank
+        ):
+            return hc_up_gate_mix(
+                lowrank, self.input_mix_weight_up.weight, xn, self.hc_count
+            )
+        gate = self.input_mix_weight_up(lowrank)  # [M, D]
+        return hc_gate_mix(xn, gate, self.hc_count)
+
     def _project(self, xn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.decode_projection and 8 <= xn.shape[0] <= 128:
             weight = self.input_mix_weight_down_block_inject.weight
@@ -173,8 +212,7 @@ class GatedResidual(nn.Module):
         )
 
         lowrank, injection = self._project(xn)
-        gate = self.input_mix_weight_up(lowrank)  # [M, D]
-        block_input = hc_gate_mix(xn, gate, self.hc_count)
+        block_input = self._gate_mix(xn, lowrank)
 
         return hidden_states, block_input, injection
 
@@ -200,8 +238,7 @@ class GatedResidual(nn.Module):
         )
 
         lowrank, injection = self._project(xn)
-        gate = self.input_mix_weight_up(lowrank)  # [M, D]
-        block_input = hc_gate_mix(xn, gate, self.hc_count)
+        block_input = self._gate_mix(xn, lowrank)
 
         return hidden_states, block_input, injection
 
