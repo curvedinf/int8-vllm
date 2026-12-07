@@ -67,6 +67,10 @@ Mixing Python ints with dynamic values (`cc + (sdims >> 5)`) raises `__index__` 
 
 **Register budget decides whether pipelining pays.** Holding the next tile's raw and dequantized words across the score/softmax/P·V work raised this kernel from 190 to 255 VGPRs (the ceiling; 98 vs 72 AGPRs) and every phase removal then dropped it to a third of its time — a dependency-chain regime, not a throughput one. Read `.vgpr_count`, `.agpr_count` and `.private_segment_fixed_size` (spills) from the kernel metadata at the end of `22_final_isa.s` before and after a structural change, and prefer one overlap at a time (a single early-load placement cost 4% here). The compiler emits `s_waitcnt vmcnt(0)` before `fx.gpu.barrier()`, draining in-flight MFMAs; an inline-asm `s_waitcnt lgkmcnt(0); s_barrier` is sufficient when only LDS reads order the hazard, but it did not change this kernel's time.
 
+**Barriers inside `scf.ForOp` bodies: use the inline-asm form.** As a `fx.gpu.barrier` inside a single-tile loop, the compiler folded the prologue barrier into the loop header and made the loop barriers reachable only through `s_cbranch_execz` edges; the kernel deadlocked at 100% GPU use with no error. Emit `s_waitcnt lgkmcnt(0); s_barrier` as opaque inline asm there (and kill a hung test by PID — `TaskStop` leaves the python child running).
+
+**Utilization needs the real clock.** Under a power cap the shader clock during sustained MFMA load was ~570 MHz while `SQ_CYCLES / 8` suggested ~970 MHz; the first reading made every unit look idle (VALU 31%, MFMA 18%) and pointed at occupancy, the second showed the VALU at 53% and binding — and the occupancy experiment built on the first reading gained nothing. Measure the pipe rate with a known-cycle kernel (`mfma_latency_bench.py`) in the same thermal state before converting counters to percentages.
+
 ## 4. Verify in this order
 
 1. **Compile, then determinism**: run the same input eight times and compare output bits. A nondeterministic kernel with a barrier in it has colliding writes or a missing branch — fix that before reading any values.
