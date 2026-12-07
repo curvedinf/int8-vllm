@@ -1,0 +1,39 @@
+[Unit]
+Description=Inkling 2 Mini W4A8 with DSpark INT8 on four MI100s
+Wants=network-online.target
+After=network-online.target
+# All recipes share port 8020 and the same four MI100s, so only one may
+# run at a time.
+Conflicts=vllm.service vllm-bolt.service vllm-flint.service vllm-qwen38.service vllm-qwen4.service llama-api-4x64k.service vllm-openai-gfx908.service
+
+[Service]
+Type=exec
+User=curved
+Group=curved
+SupplementaryGroups=video render
+WorkingDirectory=/home/curved/int8-vllm
+Environment=PYTHONUNBUFFERED=1
+# One CPU list per GPU. Adjust these four L3 domains for the serving host.
+Environment="MI100_CPU_MAP=4-7,52-55 8-11,56-59 12-15,60-63 16-19,64-67"
+# Three decode-only rounds between mixed prompt chunks: the measured
+# mitigation for the 2026-11-25 mixed-prefill throughput incident (ledger
+# INKLING2MINI_MIXED_PREFILL_RECOVERY_20261126).
+Environment=VLLM_GFX908_MIXED_PREFILL_INTERVAL=4
+LoadCredential=llama-api.key:/etc/llama/llama-api.key
+Environment=API_KEY_FILE=%d/llama-api.key
+# Clear a server left by a manual `serve_recipe_inkling2mini.sh start`.
+ExecStartPre=/home/curved/int8-vllm/scripts/serve_recipe_inkling2mini.sh stop
+ExecStart=/home/curved/int8-vllm/scripts/serve_recipe_inkling2mini.sh serve
+# A fatal worker error can shut down the API server with exit status zero,
+# which Restart=on-failure would not restart.
+Restart=always
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=180
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+TasksMax=infinity
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

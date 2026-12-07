@@ -180,11 +180,13 @@ models it must dispatch AITER CK W8A8 for all M.
 `TritonW8A16LinearKernel` is blocklisted by the launcher.
 
 systemd: per-recipe unit templates — `scripts/vllm-qwen4.service` (unit name
-`vllm-qwen4`, the Qwen4 recipe), `scripts/vllm-flint.service` (unit name
-`vllm-flint`, the Flint recipe) and `scripts/vllm-qwen38.service` /
+`vllm-qwen4`, the Qwen4 recipe), `scripts/vllm-inkling2mini.service` (unit
+name `vllm-inkling2mini`, the Inkling 2 Mini recipe), `scripts/vllm-flint.service` (unit name
+`vllm-flint`, the Flint recipe), `scripts/vllm-qwen38.service` /
 `scripts/vllm.service` (unit names `vllm-qwen38` and `vllm`, the Qwen3.8
-recipe); the installed Bolt (`vllm-bolt.service`) and Inkling 2 Mini units
-come from outside this template set. Hardcoded `/home/curved` paths — `%h`
+recipe) and `scripts/vllm-bolt.service` (unit name `vllm-bolt`); the copies
+installed under `/etc/systemd/system` can lag the templates, and host-only
+settings live in their drop-ins. Hardcoded `/home/curved` paths — `%h`
 resolves to `/root` in system units, do not reintroduce it. Install: copy to
 `/etc/systemd/system/`, `daemon-reload`, `enable --now`. Every recipe owns
 the same four MI100s, so the units declare `Conflicts=` against each other
