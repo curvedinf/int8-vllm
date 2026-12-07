@@ -1,6 +1,6 @@
 ---
 name: write-flydsl-kernel
-description: Write or port a FlyDSL kernel (flyc.kernel, flydsl.expr, MLIR/scf) for gfx908 — port a HIP or Triton kernel to FlyDSL, debug a FlyDSL compile error, nondeterministic LDS kernel, or scf loop-carried state. Triton kernels go to triton-kernel-writing instead.
+description: Write or port a FlyDSL kernel (flyc.kernel, flydsl.expr, MLIR/scf) for gfx908 — port a HIP or Triton kernel to FlyDSL, debug a FlyDSL compile error, nondeterministic LDS kernel, register-pressure slowdown, or time FlyDSL variants fairly. Triton kernels go to triton-kernel-writing instead.
 metadata:
   category: activated
 ---
@@ -37,7 +37,7 @@ Module-level IR types at import fail with "An MLIR function requires a Context".
 Nearly every wrong answer this session came from porting the math and not the control structure:
 
 - **Branches are data routing.** HIP `if (!is_v) { stage K } else { stage V }` written as two unconditional loops makes every thread write both buffers; colliding stores give a kernel that is correct on one run in three. Port the branch (`scf.IfOp(_raw(is_v), has_else=True)`), not just its body.
-- **Keep the reference's helper signatures and units.** A `fetch(t)` that computes `idx = t * ENTRIES_PER_TILE + group` was called with `ENTRIES_PER_TILE` instead of the tile index `1`: one wrong tile per group, 3% of rows wrong, bit-exact everywhere else.
+- **Keep the reference's helper signatures and units.** A `fetch(t)` that computes `idx = t * ENTRIES_PER_TILE + group` was called with `ENTRIES_PER_TILE` instead of the tile index `1`: one wrong tile per group, 3% of rows wrong, bit-exact everywhere else. When a helper's parameter meaning changes (tile index → entry index), grep every call site: the prologue kept the old convention while the loop used the new one, and a one-entry group cannot catch it because clamping makes every entry the same block. Exercise the entry → key mapping with at least four distinct entries.
 - **Clamped is not zeroed.** The reference returned mask word 0 for entries beyond `count`; clamping to the last valid entry re-counted that entry's keys for partial trailing tiles.
 - **Trip counts:** `for (t = 0; t + 1 < tiles; t += 2)` is `tiles // 2` iterations, not `(tiles + 1) // 2`; the ceil version runs the trailing tile twice.
 - **Operand dtypes must match the declared result types:** zero-filling an `f16x4` `scf.if` result with a `Float32` vector fails verification ("should match successor input type").
@@ -57,18 +57,24 @@ Nearly every wrong answer this session came from porting the math and not the co
 | Conditional results | `scf.IfOp(cond, results_=[T.i32, T.f32], has_else=True)` with a `scf.YieldOp` in both blocks |
 | Wave-level LDS wait | `fx.rocdl.s_waitcnt` rejects gfx908: `llvm.inline_asm(res=None, operands_=[], asm_string="s_waitcnt lgkmcnt(0)", constraints="", has_side_effects=True)` |
 | Block barrier | `fx.gpu.barrier()` (uniform across the block, like HIP `__syncthreads`) |
-| Dynamic register pick | select tree over a Python list (`_pick8(values, index)` in the reference), never `values[index]` |
+| Dynamic register pick | select tree over a Python list (`_pick8(values, index)` in the reference), never `values[index]`; better, remove the need (see layout note below) |
 | Launch | pointers via `flyc.from_c_void_p(fx.Float16, t.data_ptr(), assumed_align=8)`; `_run_compiled(_kernel(consts), *ptrs, fx.Stream(torch.cuda.current_stream(dev)))` from `tensor_shim`; compilation is cached on disk per IR |
+| gfx908 instructions | no `v_exp2_f32`: `fx.math.exp2` lowers to `v_exp_f32` on the special-function units (1/16 rate), so count exponentials as ~16 VALU cycles each; `v_cvt_f32_ubyte0..3` via inline asm (`"v_cvt_f32_ubyte{b} $0, $1", "=v,v"`) replaces shift/mask + `v_cvt_f32_u32` (two ops per value fewer, bit-identical); f32 fma + f16 trunc fuses to `v_fma_mixlo_f16` |
 
 Mixing Python ints with dynamic values (`cc + (sdims >> 5)`) raises `__index__` errors: wrap intermediate results in `fx.Int32` and keep every operand dynamic.
+
+**Shared-memory bank separation by layout, not by a dynamic permutation.** A uniform row stride can never separate groups indexed in 32-row blocks (`stride * 32` is always a multiple of 32 dwords), so a reference kernel may permute the store order at run time (a select tree per word). Pad each group instead: 96 bytes per 32-row chunk shifts the four chunk groups of a wavefront by 8 banks each, which makes a fixed word order conflict-free for both the 16-bit stores and the 8-byte reads. The read side becomes `row * stride + (row >> 5) * pad`.
+
+**Register budget decides whether pipelining pays.** Holding the next tile's raw and dequantized words across the score/softmax/P·V work raised this kernel from 190 to 255 VGPRs (the ceiling; 98 vs 72 AGPRs) and every phase removal then dropped it to a third of its time — a dependency-chain regime, not a throughput one. Read `.vgpr_count`, `.agpr_count` and `.private_segment_fixed_size` (spills) from the kernel metadata at the end of `22_final_isa.s` before and after a structural change, and prefer one overlap at a time (a single early-load placement cost 4% here). The compiler emits `s_waitcnt vmcnt(0)` before `fx.gpu.barrier()`, draining in-flight MFMAs; an inline-asm `s_waitcnt lgkmcnt(0); s_barrier` is sufficient when only LDS reads order the hazard, but it did not change this kernel's time.
 
 ## 4. Verify in this order
 
 1. **Compile, then determinism**: run the same input eight times and compare output bits. A nondeterministic kernel with a barrier in it has colliding writes or a missing branch — fix that before reading any values.
 2. **Dump the staged shared memory** (debug mode writing `lds.w[...]` straight to the output buffer after the barrier) and compare element by element against a torch dequantization with unit scales. This separates "staging is wrong" from "the math is wrong"; leftover padding words may differ between runs and are not a signal.
-3. **Port the reference's ablation switches** (HIP `bench_mode`-style bits: skip the score product, skip P·V, skip staging, skip the butterfly, skip the P round trip) as compile-time `mode` values and bisect: the mode that turns nondeterministic localizes the race.
-4. **Exactness across every path**: one tile; odd tile count; partial trailing tile (`count % 4 != 0`); a `count == 0` group; a partial last group; several requests; the production page size; unit and random scales; then the real captured inputs. Wrong rows map to a tile or wave — print which.
+3. **Port the reference's ablation switches** (HIP `bench_mode`-style bits: skip the score product, skip P·V, skip staging, skip the butterfly, skip the P round trip) as compile-time `mode` values and bisect: the mode that turns nondeterministic localizes the race. For timing, remember the compiler dead-code-eliminates whatever the output no longer depends on (skipping P·V also removes the scores and softmax, so that mode reads as 2% of the kernel); "cost of X" is only meaningful when the output still consumes the other phases, and a kernel where removing *any* phase gives a similar large saving is latency-chained, not throughput-bound.
+4. **Exactness across every path**: one tile; odd tile count; partial trailing tile (`count % 4 != 0`); a `count == 0` group; a partial last group; several requests; at least four distinct entries per group; the production page size; unit and random scales; then the real captured inputs. Wrong rows map to a tile or wave — print which. A bit difference of 32768 in the `int16` view with `|diff| == 0` is only the sign of zero.
 5. **Read the ISA** when the structure is in doubt: `FLYDSL_DUMP_IR=1 FLYDSL_DUMP_DIR=<dir>` writes every stage plus `22_final_isa.s` (`AMDGCN_ENABLE_DUMP` does not see FlyDSL loads). `ds_read2_b64` offsets are in units of the access size (8 bytes), not dwords.
-6. **Time** both implementations on the production shape on an idle card; identical semantics do not imply identical speed (the attention port was 1.12x faster, the planner port 1.5x slower), so choose per kernel.
+6. **Time under a sustained clock, interleaved**: the card idles at 300 MHz and boosts under load, so variants timed back-to-back in one process see different clocks (a late variant read 4.2 ms where a cold process reads 6.1 ms for identical code). Warm up for at least two seconds, then alternate the variants round-robin for several rounds and compare medians within one process; never compare timings across processes or against numbers logged earlier.
+7. **Record what changed**: identical semantics do not imply identical speed (the attention port was 1.12x faster, the planner port 1.5x slower), so choose per kernel, and note in the skill any new idiom, instruction fact or measurement trap the kernel taught you.
 
 A minimal standalone kernel (stage, barrier, read back) is cheap to write and was exact in every variant — reach for it before suspecting the framework.
