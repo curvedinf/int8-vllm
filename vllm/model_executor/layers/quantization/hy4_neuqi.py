@@ -284,11 +284,15 @@ def _activation(x, bits):
         )
         return q, s.float().contiguous(), sums
     x = x.reshape(-1, x.shape[-1]).contiguous()
-    if bits == 4:
-        if _flydsl_actquant_enabled(x):
-            from aiter.ops.flydsl.kernels.gfx908_act_quant import act_quant
+    if _flydsl_actquant_enabled(x):
+        from aiter.ops.flydsl.kernels.gfx908_act_quant import act_quant
 
+        if bits == 4:
             return act_quant(x)
+        # Fixed-zero symmetric weights: scales only, no activation sums.
+        q, s = act_quant(x, with_sums=False)
+        return q, s, None
+    if bits == 4:
         return quantize(x, with_sums=True)
     q, s = quantize(x)
     return q, s, None
@@ -297,13 +301,16 @@ def _activation(x, bits):
 def _flydsl_actquant_enabled(x: torch.Tensor) -> bool:
     """FlyDSL G128 activation quantizer (int8-aiter gfx908_act_quant): bit-identical
     codes, scales and sums to the Triton `_quant`, one block per row instead of
-    one program per 128-group (3.4x at the 8192 x 2048 MoE input)."""
+    one program per 128-group (3.4x at the 8192 x 2048 MoE input). Any width
+    that is a multiple of 128 (the kernel tiles 2048 columns with a masked
+    tail, so the 2304-wide Inkling 2 Mini activations take the same path);
+    the sum is computed only for the asymmetric (bits == 4) weights."""
     global _GFX908_MOE
     if _GFX908_MOE is None:
         _GFX908_MOE = _gfx908_moe_device()
     if not _GFX908_MOE or x.dtype != torch.float16 or x.ndim != 2:
         return False
-    if x.shape[1] % 2048 or x.shape[0] < 256:
+    if x.shape[1] % 128 or x.shape[0] < 256:
         return False
     options = _gemm_options()
     return bool(options.get("hy4_flydsl_actquant", True)) and os.environ.get(

@@ -222,6 +222,19 @@ print(json.dumps(config))
       args+=(--disable-custom-all-reduce) ;;
     *) echo "MI100_XGMI must be on or off" >&2; return 2 ;;
   esac
+  # A cold-storage boot (the weight load falling to the disks) can exceed
+  # vLLM's 10-minute engine-ready wait; the wait costs nothing when unused.
+  export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-1800}"
+  if [[ "${INKLING_MODEL_PREWARM:-1}" == 1 && -d "$model" ]]; then
+    # Cold-cache insurance for the weight load (the Qwen4 launcher's lesson,
+    # 2026-12-07): when the bcache set behind the model storage has been
+    # emptied, the loader's windowed reads come from the spinning disks at a
+    # few MB/s per rank. Sequential readers pull the safetensors into the page
+    # cache faster than the loader consumes them, so the load runs from RAM.
+    ( { find "$model" -maxdepth 1 -name '*.safetensors' -print0
+        if [[ -n "${draft:-}" && -d "$draft" ]]; then find "$draft" -maxdepth 1 -name '*.safetensors' -print0; fi
+      } 2>/dev/null | xargs -0 -r -P 4 -I{} dd if={} of=/dev/null bs=32M status=none ) &
+  fi
   exec "$python" "${args[@]}" "$@"
 }
 
