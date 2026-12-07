@@ -5,6 +5,7 @@
 import atexit
 import json
 import os
+from functools import lru_cache
 from typing import NamedTuple
 
 import torch
@@ -83,6 +84,19 @@ class HY4NeUQIConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return HY4Linear(bits) if bits else UnquantizedLinearMethod()
         return None
+
+
+@lru_cache(maxsize=1)
+def _gfx908_moe_device() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx908")
+    except (AttributeError, RuntimeError):
+        return False
+
+
+_GFX908_MOE = None
 
 
 def _gemm_options():
@@ -271,9 +285,30 @@ def _activation(x, bits):
         return q, s.float().contiguous(), sums
     x = x.reshape(-1, x.shape[-1]).contiguous()
     if bits == 4:
+        if _flydsl_actquant_enabled(x):
+            from aiter.ops.flydsl.kernels.gfx908_act_quant import act_quant
+
+            return act_quant(x)
         return quantize(x, with_sums=True)
     q, s = quantize(x)
     return q, s, None
+
+
+def _flydsl_actquant_enabled(x: torch.Tensor) -> bool:
+    """FlyDSL G128 activation quantizer (int8-aiter gfx908_act_quant): bit-identical
+    codes, scales and sums to the Triton `_quant`, one block per row instead of
+    one program per 128-group (3.4x at the 8192 x 2048 MoE input)."""
+    global _GFX908_MOE
+    if _GFX908_MOE is None:
+        _GFX908_MOE = _gfx908_moe_device()
+    if not _GFX908_MOE or x.dtype != torch.float16 or x.ndim != 2:
+        return False
+    if x.shape[1] % 2048 or x.shape[0] < 256:
+        return False
+    options = _gemm_options()
+    return bool(options.get("hy4_flydsl_actquant", True)) and os.environ.get(
+        "VLLM_HY4_FLYDSL_ACTQUANT", "1"
+    ) == "1"
 
 
 def _weight_parts(bits):
@@ -588,6 +623,11 @@ class HY4Experts(FusedMoEMethodBase):
         self.packet = bool(options.get("hy4_packet_gemm", True))
         self.fused = bool(options.get("hy4_fused_moe", True))
         self.pair_threshold = int(options.get("hy4_pair_threshold", 768))
+        # The down GEMM feeds the route combine, which reads every expert
+        # output once: a direct fp16 down output halves that traffic (512 MB
+        # -> 256 MB per 8192-token layer at TP4) and the combine's reads; the
+        # expert outputs take one fp16 rounding before the weighted sum.
+        self.down_fp16 = bool(options.get("hy4_down_fp16", True))
         if self.layout not in (1, 2):
             raise ValueError("HY4 expert layout must be 1 or 2")
         # The loader takes one intermediate-width slice at the MoE-TP rank;
@@ -814,6 +854,7 @@ class HY4Experts(FusedMoEMethodBase):
             waves=self.waves,
             triton_tiles=tiles,
             packet_load=True,
+            output_dtype=torch.float16 if self.down_fp16 else torch.float32,
         )
         _hist_stop(timer)
         if self.ep_range is not None:

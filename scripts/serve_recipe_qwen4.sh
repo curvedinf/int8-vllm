@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B W4A8 PTQR on MI100.
+#
+# gfx908 kernel defaults (2026-12-07 pass; docs/recipes/qwen4-35b.md and
+# docs/mi100_decode_opt/qwen4_paiton_pass_kernels.md): QSA union sparse
+# attention (VLLM_QSA_UNION=1; _IMPL/_PLAN = hip|flydsl), the exact radix
+# top-k (VLLM_QSA_RADIX_TOPK=1) and the FlyDSL MFMA scorer
+# (VLLM_QSA_FLYDSL_SCORE=1) in the QSA indexer, the hyper-connection fused
+# up-projection (VLLM_HC_FUSED_UP_MIX=1), fp16 route values from the expert
+# down GEMM and the FlyDSL G128 activation quantizer (ADDITIONAL_CONFIG
+# hy4_down_fp16 / hy4_flydsl_actquant). Each switch restores the previous
+# kernel; the 2026-12-07 stack is the validated default.
 set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
