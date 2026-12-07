@@ -146,10 +146,13 @@ def _qsa_mqa_paged_kernel(
             output = tl.where(valid, key, -1)
         else:
             output = tl.where(valid, score, -float("inf"))
+        # Only the visible columns are ever read (the selector scans
+        # columns < visible); leaving the rest unwritten saves three quarters
+        # of the 2.7 GB the full-width store would move per call.
         tl.store(
             logits_ptr + row * stride_logits_row + columns,
             output,
-            mask=(row < num_rows) & (columns < num_columns),
+            mask=(row < num_rows) & (columns < visible),
         )
 
 
@@ -307,10 +310,11 @@ def _qsa_mqa_paged_tiled_kernel(
             output = tl.where(valid, key, -1)
         else:
             output = tl.where(valid, score, -float("inf"))
+        # Only the visible columns are ever read (see the per-row kernel).
         tl.store(
             logits_ptr + rows[:, None] * stride_logits_row + columns[None, :],
             output,
-            mask=row_ok[:, None] & col_ok[None, :],
+            mask=row_ok[:, None] & (columns[None, :] < visible[:, None]),
         )
 
 
@@ -389,8 +393,98 @@ def _qsa_merge_topk(partial, blocks, PARTS: tl.constexpr, K: tl.constexpr):
     )
 
 
+@triton.jit
+def _qsa_radix_reg_topk_kernel(
+    keys_ptr,
+    lengths_ptr,
+    blocks_ptr,
+    stride_keys_row,
+    stride_blocks_row,
+    columns,
+    k_sel,
+    K: tl.constexpr,
+    TILE: tl.constexpr,
+) -> None:
+    """Exact top-k over each row's visible prefix without sorting.
+
+    The visible keys are held in registers and the k-th largest key is found
+    digit by digit (8-bit digits, most significant first). Keys are
+    (score bits << 32) | (0x7FFFFFFF - column) and all distinct, so the keys
+    >= the k-th largest are exactly the selection. Each digit's threshold is
+    a binary search over the 256 digit values with one reduction per step,
+    which costs far less than histogram atomics; once a digit's bucket holds
+    no more keys than are still needed the remaining digits cannot change the
+    selection. Output: columns ascending with -1 padding, like the bitonic
+    partition/merge selector.
+    """
+    row = tl.program_id(0)
+    visible = tl.maximum(0, tl.minimum(tl.load(lengths_ptr + row), columns))
+    slots = tl.arange(0, K)
+    if visible <= k_sel:
+        tl.store(blocks_ptr + row * stride_blocks_row + slots, slots, mask=slots < visible)
+        tl.store(blocks_ptr + row * stride_blocks_row + slots, -1, mask=(slots >= visible) & (slots < k_sel))
+        return
+    lane = tl.arange(0, TILE)
+    key = tl.load(keys_ptr + row * stride_keys_row + lane, mask=lane < visible, other=-1)
+    need = k_sel
+    prefix = tl.zeros((), dtype=tl.int64)
+    done = k_sel <= 0
+    rem = 64  # bits below the fixed prefix; the threshold is prefix << rem
+    for level in range(0, 8):
+        shift = 56 - 8 * level
+        # Level 0 has no fixed prefix: shifting by 63 leaves the (zero) sign bit.
+        in_group = (key >= 0) & ((key >> tl.minimum(shift + 8, 63)) == prefix) & (done == 0)
+        digit = tl.where(in_group, (key >> shift) & 0xFF, -1).to(tl.int32)
+        lo = tl.zeros((), dtype=tl.int32)
+        hi = tl.full((), 256, dtype=tl.int32)
+        for step in range(0, 8):
+            mid = (lo + hi) // 2
+            count = tl.sum((digit >= mid).to(tl.int32), 0)
+            take_mid = count >= need
+            lo = tl.where(take_mid, mid, lo)
+            hi = tl.where(take_mid, hi, mid)
+        gt_star = tl.sum((digit >= lo + 1).to(tl.int32), 0)
+        bucket = tl.sum((digit >= lo).to(tl.int32), 0) - gt_star
+        finished = done | (bucket <= need - gt_star)
+        d_star = tl.where(done, 0, lo)
+        need = tl.where(done, need, need - gt_star)
+        prefix = tl.where(done, prefix, (prefix << 8) | d_star.to(tl.int64))
+        rem = tl.where(done, rem, shift)
+        done = finished
+    take = (key >= 0) & (key >= (prefix << rem))
+    # Columns ascend with the lane, so a prefix sum of the selection gives
+    # each taken column its output rank; no sort is needed.
+    col = 0x7FFFFFFF - (key & 0xFFFFFFFF).to(tl.int32)
+    rank = tl.cumsum(take.to(tl.int32), 0) - 1
+    tl.store(blocks_ptr + row * stride_blocks_row + rank, col, mask=take)
+    tl.store(blocks_ptr + row * stride_blocks_row + slots, -1, mask=slots >= k_sel)
+
+
+def _select_visible_qsa_blocks_radix(keys, lengths, blocks) -> bool:
+    """Radix selector; False when a row's visible count exceeds the register tile."""
+    rows, width = keys.shape
+    k = blocks.shape[1]
+    if rows == 0:
+        return True
+    if keys.stride(1) != 1 or lengths.dtype != torch.int32:
+        return False
+    # Only the visible prefix of each row is read, so the tile has to cover
+    # the largest visible count; this is the one host sync on this path.
+    max_visible = int(lengths.max())
+    if max_visible > 16384:
+        return False
+    tile = max(triton.next_power_of_2(max(max_visible, 1)), triton.next_power_of_2(k))
+    _qsa_radix_reg_topk_kernel[(rows,)](
+        keys, lengths, blocks, keys.stride(0), blocks.stride(0), width, min(k, width),
+        K=triton.next_power_of_2(k), TILE=tile, num_warps=8, num_stages=1,
+    )
+    return True
+
+
 def _select_visible_qsa_blocks(keys, lengths, blocks):
     """Keep the global top-k from disjoint visible ranges, then order by position."""
+    if os.environ.get("VLLM_QSA_RADIX_TOPK", "1") != "0" and _select_visible_qsa_blocks_radix(keys, lengths, blocks):
+        return
     rows, width = keys.shape
     k = blocks.shape[1]
     parts = min(16, triton.next_power_of_2(triton.cdiv(width, 2 * k)))
