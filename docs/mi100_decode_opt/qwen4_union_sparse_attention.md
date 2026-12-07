@@ -90,40 +90,51 @@ their own MFMA engine, 64 KiB VGPR and 64 KiB AGPR per SIMD, 64 KiB LDS and
 | L2 | 16.4 M requests = 1.05 GB at 64 B, 96.1% hit rate | 187 GB/s | ample; the whole 40k-token K/V of a layer is 22 MB, so the 48x re-read of it through L2 is the design's main memory trait |
 | L1 (16 KiB) | every K/V byte is consumed once per read | streaming | no reuse to capture |
 | LDS (64 KiB) | 40 KiB per block; ~38 KB moved per wave-tile (K and V read once per wavefront, 4x amplification); 56 instructions per wave-tile; bank conflicts 9 and unaligned stalls 0 per launch | 21% at 128 B/cycle (41% at 64) | layout is clean; the 4x read amplification and the 40 KiB footprint are the levers |
-| VGPR / AGPR | 184 VGPR (HIP 240), 40 KiB LDS | one wave per SIMD, nine of ten wave slots empty | the occupancy limiter |
-| VALU | 447 wave-instructions per wave-tile (16-lane SIMD: four cycles each) | 31% (HIP 25%) | not saturated |
-| MFMA | 32 instructions per wave-tile, 512 MACs/cycle/CU | 18% (HIP 14%) | not saturated |
+| VGPR / AGPR | 184 VGPR (HIP 240), 40 KiB LDS | one wave per SIMD, nine of ten wave slots empty | not the limiter (see below) |
+| VALU | 447 wave-instructions per wave-tile (16-lane SIMD: four cycles each) | ~1.7 M cycles = 53% (HIP ~45%) | the binding resource |
+| MFMA | 32 instructions per wave-tile; pipe measured at 290 GMAC/s/CU under the cap (14 ns per wavefront-MFMA per CU) | ~1.7 M cycles = 30% (HIP 26%) | second |
+| LDS | ~1.3 M cycles at 128 B/cycle | ~20-40% | clean layout, conflicts 9 per launch |
 
-No unit is near its bandwidth or issue limit: the kernel is bound by the
-per-wavefront dependency chain (scores -> softmax -> P through LDS -> P.V ->
-staging -> barrier), with roughly 45% of each wavefront's cycles idle. Two
-consequences for alignment work: the 544-byte cache row (16 B aligned, not
-64 B) costs nothing because K and V of a row share L2 sectors and L2 absorbs
-the re-reads; and faster staging arithmetic alone cannot help much (the
-staging already overlaps nothing, see below). What can help, in order:
+The clock matters here: under the 105 W cap the shader clock during sustained
+MFMA load is ~570 MHz (`mfma_latency_bench.py`, 14 ns per wavefront-MFMA per
+CU against 13.2 in the cool burst), so the 5.63 ms launch is ~3.2 M cycles per
+CU, not the 5.4 M a 965 MHz reading of `SQ_CYCLES / 8` suggests. Against that
+budget the VALU is the binding resource and nothing is bandwidth-limited.
+Two consequences for alignment work: the 544-byte cache row (16 B aligned,
+not 64 B) costs nothing because K and V of a row share L2 sectors and L2
+absorbs the re-reads; and faster staging arithmetic is worth exactly its VALU
+share. What can help, in order:
 
-1. **Occupancy.** Two blocks per CU need at most 128 VGPRs and 32 KiB LDS per
-   block. The pair double-buffering costs 40 KiB; a single-buffered tile
-   loop needs 21 KiB (one K and one V tile plus the P stage), and the live
-   state shrinks with it (one raw tile, one dequantized tile). That trades
-   per-block overlap for thread-level parallelism, which the idle wave slots
-   can turn into latency hiding. This is the next kernel iteration.
-2. **LDS read amplification.** With two wavefronts per group holding 32 Q
-   rows each, the 32x32x8 MFMA reads each K and V tile twice instead of four
-   times (4x fewer bytes per key) and halves the MFMA issue count; the
-   softmax then covers 16 rows per lane (4x the exponentials and lane
-   exchanges per wavefront, 2x per group). Worth trying after occupancy, as
-   it also needs one wave per SIMD (Q alone is 64 VGPRs).
-3. **Softmax VALU.** gfx908 has no `v_exp2_f32`, so each exponential is a
-   1/16-rate `v_exp_f32`; twelve per lane per pair. Updates over 64 keys
-   would cut the rescales and exchanges by half but need four K/V tiles in
-   LDS (78 KiB), which does not fit with the current footprint.
+1. **Cut VALU work per tile.** The int8 dequant is ~22% of the VALU work.
+   gfx908 has no vector u8->f16 convert, but `0x6400 | x'` is the exact fp16
+   bit pattern of `x' + 1024` (two VALU ops per four values), so the packed
+   words can feed the MFMA directly with a rank-1 correction: scores lose
+   `1024 * sum(q)` per 128-dim half, and P.V loses `1024 * l` per output
+   after the final division (the per-group scales apply per half / output
+   tile, so the correction is a few dozen VALU ops per block instead of
+   ~1600 VALU cycles per tile). Rounding order changes; the fp32 accumulator
+   keeps ~17 bits after the cancellation, comparable to the existing fp16
+   rounding of K and V. Next kernel iteration.
+2. **Overlap what remains.** With the dequant gone the VALU is ~1.3 M cycles
+   and the MFMA ~1.7 M; the dependent chain (scores -> softmax -> P through
+   LDS -> P.V -> staging -> barrier) is what keeps both under 60%. The
+   single-buffered loop below did not help because it adds VALU work.
+3. **LDS read amplification** (four reads of each K and V tile, one per
+   wavefront) is ~20% of the cycles; the 32x32x8 two-wavefront design cuts it
+   4x but needs one wave per SIMD and 4x the softmax VALU per wavefront.
 
-Measured negative results on this kernel: a software-pipelined loop (next
-pair's K/V dequantized under the score MFMAs, stores split after the score
-and P.V barriers, early raw loads, LDS-only barriers) stayed bit-exact but
-needed 255 VGPRs against 184 and ran at 6.05-6.12 ms; on the committed
-structure, issuing the next pair's raw loads before the score work costs
-4% (5.96 ms) because of the longer live ranges. The indexer (28-33 ms per
-layer) remains the larger half of the QSA attention time; a radix selector
-for its top-k is drafted.
+Measured negative results on this kernel: a single-buffered tile loop (21 KiB
+LDS, 115 VGPRs, two blocks per CU, within one fp16 ulp) ran at 6.29 / 12.74 ms
+against the pair loop's 6.14 / 12.84 in the same process, because the second
+block's VALU work cannot fit; a software-pipelined loop (next pair's K/V
+dequantized under the score MFMAs, stores split after the score and P.V
+barriers, early raw loads, LDS-only barriers) stayed bit-exact but needed 255
+VGPRs against 184 and ran at 6.05-6.12 ms; on the committed structure, issuing
+the next pair's raw loads before the score work costs 4% (5.96 ms) because of
+the longer live ranges. As a `gpu.barrier`, a barrier inside the single-tile
+loop was folded into the loop header and made reachable only through
+exec-zero branches by the compiler, which deadlocked; opaque inline asm
+(`s_waitcnt lgkmcnt(0); s_barrier`) is the safe form inside loops. The indexer
+(28-33 ms per layer) remains the larger half of the QSA attention time; a
+radix selector for its top-k is drafted, and the same magic-number MFMA
+operand applies to its int8 keys.
