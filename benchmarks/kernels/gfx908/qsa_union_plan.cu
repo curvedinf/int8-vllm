@@ -39,6 +39,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) qsa_union_plan(
     const int32_t* __restrict__ block_table,
     int table_width,
     int page_tokens,
+    int num_pages,
     int rows,
     int width) {
     __shared__ int32_t smem[3 * kCap + kThreads + 1];
@@ -74,9 +75,14 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) qsa_union_plan(
         if (token < 0) continue;
         const int request = token_to_req[row];
         if (request < 0) continue;
+        // Out-of-range selections (page beyond the table, unallocated page)
+        // are dropped like the Triton kernel's validity masks; their mask bits
+        // stay zero, so the attention ignores them.
         const int tok_base = token & ~3;
         const int page_idx = tok_base / page_tokens;
+        if (page_idx >= table_width) continue;
         const int phys = block_table[static_cast<int64_t>(request) * table_width + page_idx];
+        if (phys < 0 || phys >= num_pages) continue;
         const int page = phys * page_tokens + (tok_base - page_idx * page_tokens);
         const int bit = query * 4 + (token & 3);
         const int word_base = (query < 8) ? base_lo : base_hi;

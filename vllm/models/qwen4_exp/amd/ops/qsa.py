@@ -1499,6 +1499,32 @@ def qsa_sparse_paged_attention(
     return out
 
 
+_UNION_WORKSPACE: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _qsa_union_workspace(groups: int, device: torch.device):
+    """Persistent planner output buffers, grown to the largest batch seen.
+
+    Per-call torch.empty of the 72 MB planner outputs let the caching
+    allocator recycle that memory while kernels on other streams (the EP
+    all-to-all) still used it; a persistent buffer keeps it out of the pool.
+    """
+    key = str(device)
+    cached = _UNION_WORKSPACE.get(key)
+    if cached is not None and cached[0].shape[0] >= groups:
+        return cached
+    from aiter.ops.qsa_union import QSA_UNION_CAP
+
+    cap = QSA_UNION_CAP
+    ws = (
+        torch.empty((groups, cap), dtype=torch.int32, device=device),
+        torch.empty((groups, 2, cap), dtype=torch.int32, device=device),
+        torch.empty((groups,), dtype=torch.int32, device=device),
+    )
+    _UNION_WORKSPACE[key] = ws
+    return ws
+
+
 def qsa_union_paged_attention(
     q: torch.Tensor,
     cache: torch.Tensor,
@@ -1517,13 +1543,11 @@ def qsa_union_paged_attention(
     accumulation); the softmax tile order differs. Falls back (returns False)
     if any group's union overflows the planner table.
     """
-    from aiter.ops.qsa_union import QSA_UNION_CAP, qsa_union_attn, qsa_union_plan
+    from aiter.ops.qsa_union import qsa_union_attn, qsa_union_plan
 
     rows = q.shape[0]
     groups = (rows + 15) // 16
-    pages = torch.empty((groups, QSA_UNION_CAP), dtype=torch.int32, device=q.device)
-    masks = torch.empty((groups, 2, QSA_UNION_CAP), dtype=torch.int32, device=q.device)
-    counts = torch.empty((groups,), dtype=torch.int32, device=q.device)
+    pages, masks, counts = _qsa_union_workspace(groups, q.device)
     # The planner resolves each block to its cache slot (physical page and
     # token offset), so the attention kernel's fetch is one dependent load.
     qsa_union_plan(
@@ -1534,12 +1558,16 @@ def qsa_union_paged_attention(
         token_to_req,
         block_table,
         cache.shape[2],
+        cache.shape[0],
     )
-    if int(counts.min()) < 0:
+    # Overflow (a group's union exceeding the table) falls back to the Triton
+    # kernel; the check is a host sync. Diagnostic switch to skip it.
+    if os.environ.get("VLLM_QSA_UNION_NO_SYNC", "0") != "1" and int(counts.min()) < 0:
         return False
     qsa_union_attn(q, cache, pages, masks, counts, out, scale * 1.4426950408889634)
     logger.info_once(
-        "QSA union sparse attention engaged (gfx908, %d union blocks)",
+        "QSA union sparse attention engaged (gfx908, cache %s, %d union blocks)",
+        tuple(cache.shape),
         int(counts.max()),
     )
     return True
@@ -1561,6 +1589,9 @@ def _qsa_union_path(
     min_rows = int(os.environ.get("VLLM_QSA_UNION_MIN_ROWS", "256"))
     # Prefill chunks only: the union needs many consecutive rows of one
     # request, and the kernel is specialized for the TP4 QSA shapes.
+    only_pages = os.environ.get("VLLM_QSA_UNION_ONLY_PAGES")
+    if only_pages and cache.shape[0] != int(only_pages):
+        return False
     ok = (
         num_tokens >= min_rows
         and max_query_len >= 16

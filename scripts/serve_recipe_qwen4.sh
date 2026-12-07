@@ -121,6 +121,13 @@ print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOS
   # MI100_EP=auto calibrates and caches that split before serving. The
   # drafter is dense and unaffected. See docs/recipes/mi100-install.md.
   if [[ "${MI100_EP:-0}" == 1 || "${QWEN4_EP:-0}" == 1 || -n "${EXPERT_RANK_COUNTS:-}" ]]; then
+    if [[ "${VLLM_QSA_UNION:-1}" != 0 ]]; then
+      # Expert parallelism together with the union sparse-attention kernel
+      # faults in the drafter's indexer scorer on the W1 shared-prefix shape
+      # (2026-12-07 bisect: each alone is fine). Refuse until fixed.
+      echo "Qwen4 EP needs VLLM_QSA_UNION=0 (EP + union sparse attention is a known fault)." >&2
+      return 1
+    fi
     args+=(--enable-expert-parallel)
     if [[ -n "${EXPERT_RANK_COUNTS:-}" ]]; then
       local -a expert_counts
