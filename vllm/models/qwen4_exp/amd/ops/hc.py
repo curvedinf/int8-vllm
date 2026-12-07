@@ -196,6 +196,7 @@ def _hc_up_gate_mix_kernel(
     stride_wc,
     stride_x,
     stride_y,
+    M,
     R: tl.constexpr,
     D: tl.constexpr,
     HC: tl.constexpr,
@@ -215,7 +216,12 @@ def _hc_up_gate_mix_kernel(
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     offs_r = tl.arange(0, R)
-    low = tl.load(low_ptr + offs_m[:, None] * stride_low + offs_r[None, :])
+    m_ok = offs_m < M
+    low = tl.load(
+        low_ptr + offs_m[:, None] * stride_low + offs_r[None, :],
+        mask=m_ok[:, None],
+        other=0.0,
+    )
     acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
     for stream in tl.static_range(HC):
         w = tl.load(
@@ -227,12 +233,17 @@ def _hc_up_gate_mix_kernel(
         if ROUND_GATE:
             # Match the unfused path's fp16 gate boundary.
             g = g.to(tl.float16).to(tl.float32)
-        x = tl.load(x_ptr + offs_m[:, None] * stride_x + (stream * D + offs_d)[None, :])
+        x = tl.load(
+            x_ptr + offs_m[:, None] * stride_x + (stream * D + offs_d)[None, :],
+            mask=m_ok[:, None],
+            other=0.0,
+        )
         acc += tl.sigmoid(g) * x.to(tl.float32)
     acc /= HC
     tl.store(
         y_ptr + offs_m[:, None] * stride_y + offs_d[None, :],
         acc.to(y_ptr.dtype.element_ty),
+        mask=m_ok[:, None],
     )
 
 
@@ -261,6 +272,7 @@ def hc_up_gate_mix(
         weight.stride(0),
         x.stride(0),
         out.stride(0),
+        M,
         R=R,
         D=D,
         HC=hc_count,
