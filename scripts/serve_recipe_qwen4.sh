@@ -194,6 +194,9 @@ print(json.dumps(dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY",
     read -r -a extra_args <<<"$QWEN4_EXTRA_ARGS"
     args+=("${extra_args[@]}")
   fi
+  # A cold-storage boot (the weight load falling to the disks) can exceed
+  # vLLM's 10-minute engine-ready wait; the wait costs nothing when unused.
+  export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-1800}"
   if [[ "${QWEN4_MODEL_PREWARM:-1}" == 1 && -d "$model" ]]; then
     # Cold-cache insurance for the weight load. The AIS loader reads in
     # windows; when the bcache NVMe set has been emptied those reads come
