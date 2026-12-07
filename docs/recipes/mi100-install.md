@@ -113,6 +113,8 @@ Measure on the target hardware before keeping a split. On the reference host, wh
 
 #### Automatic split: `MI100_EP=auto`
 
+New model recipes default to expert parallelism with the automatic split: a recipe with routed experts sets `MI100_EP="${MI100_EP:-auto}"` next to its other defaults unless a measured A/B on the target hardware shows its tensor-parallel layout is faster (user directive of 2026-12-06; it does not change recipes that predate it — Qwen3.8, Flint, Bolt, HY4, Inkling and Qwen4 keep their layouts until each wins its own experiment). Qwen4-35B-A3B is the documented exception: its EP layout is faster than plain TP (472 vs 484 s, `QWEN4_35B_EP4_BALANCED_W6_W7_20261206`) but conflicts with the union sparse-attention kernel, which is worth several times more, so it stays tensor-parallel.
+
 Recipes that opt in (set `MI100_EP="${MI100_EP:-auto}"` next to their other defaults) balance the split themselves on `start`. The launcher reads the cached split for the model from `~/.cache/vllm/expert_balance/` and boots with it. When there is no cache it first runs a calibration: boot with an even split, drive the cards to their hot state, send the calibration prompts, read each card's expert time from the engine, fit the per-card speeds, plan the counts and repeat until the slowest card's expert time is within 3% of the fastest (at most two boots). The result is cached and the server restarts with it. Pass the traffic you expect with `MI100_EXPERT_PROMPTS=<prompts.json>` (a JSON list of prompts); without it a filler prompt is used and the split is not representative.
 
 ```bash
