@@ -1000,11 +1000,14 @@ def _flydsl_score_enabled(
 ) -> bool:
     """FlyDSL MFMA scorer (int8-aiter gfx908_qsa_indexer_score); gfx908 default.
 
-    VLLM_QSA_FLYDSL_SCORE=0 disables it. One block per sixteen query rows
-    holds the sixty-four Q rows in MFMA A-operand registers and stages each
-    sixty-four-key tile once into LDS; exact against the Triton tiled scorer
-    at the production shape, 2.7x its speed. Blocks spanning requests score
-    one wavefront per token.
+    VLLM_QSA_FLYDSL_SCORE=0 disables it (and gives the Triton reference for
+    tests: without it this function routes to the FlyDSL kernel itself). One
+    block per sixteen query rows holds the sixty-four Q rows in MFMA A-operand
+    registers and stages each sixty-four-key tile once into LDS; 2.7x the
+    Triton tiled scorer. Bit-identical to it on uniform row blocks, within one
+    fp32 ulp where Triton takes its one-row path (both within 1.5e-6 of an
+    fp64 reference). Blocks spanning requests score one wavefront per token.
+    The wrapper narrows int64 metadata (logical_positions is int64) to int32.
     """
     if os.environ.get("VLLM_QSA_FLYDSL_SCORE", "1" if _GFX908 else "0") != "1":
         return False
