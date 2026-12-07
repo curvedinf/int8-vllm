@@ -1538,37 +1538,74 @@ def qsa_union_paged_attention(
 
     Sixteen consecutive query rows share the union of their selected blocks:
     one planner pass builds the union with per-(query, token) masks, then one
-    HIP kernel dequantizes each K/V tile once and runs full 16x16x16 MFMA
+    kernel dequantizes each K/V tile once and runs full 16x16x16 MFMA
     tiles. Per-element numerics equal the Triton path (fp16 products, fp32
     accumulation); the softmax tile order differs. Falls back (returns False)
-    if any group's union overflows the planner table.
+    if any group's union overflows the planner table. ``VLLM_QSA_UNION_IMPL``
+    and ``VLLM_QSA_UNION_PLAN`` select the attention and planner kernels:
+    ``hip`` (default, int8-aiter module_qsa_union) or ``flydsl`` (the
+    bit-exact FlyDSL ports).
     """
-    from aiter.ops.qsa_union import qsa_union_attn, qsa_union_plan
-
+    attn_impl = os.environ.get("VLLM_QSA_UNION_IMPL", "hip")
+    plan_impl = os.environ.get("VLLM_QSA_UNION_PLAN", "hip")
     rows = q.shape[0]
     groups = (rows + 15) // 16
     pages, masks, counts = _qsa_union_workspace(groups, q.device)
     # The planner resolves each block to its cache slot (physical page and
     # token offset), so the attention kernel's fetch is one dependent load.
-    qsa_union_plan(
-        logical_indices,
-        pages,
-        masks,
-        counts,
-        token_to_req,
-        block_table,
-        cache.shape[2],
-        cache.shape[0],
-    )
+    if plan_impl == "flydsl":
+        from aiter.ops.flydsl.kernels.gfx908_qsa_union_plan import qsa_union_plan as fly_plan
+
+        fly_plan(
+            logical_indices,
+            token_to_req,
+            block_table,
+            cache.shape[2],
+            cache.shape[0],
+            pages=pages,
+            masks=masks,
+            counts=counts,
+        )
+    else:
+        from aiter.ops.qsa_union import qsa_union_plan
+
+        qsa_union_plan(
+            logical_indices,
+            pages,
+            masks,
+            counts,
+            token_to_req,
+            block_table,
+            cache.shape[2],
+            cache.shape[0],
+        )
     # Overflow (a group's union exceeding the table) falls back to the Triton
     # kernel; the check is a host sync. Diagnostic switch to skip it.
     if os.environ.get("VLLM_QSA_UNION_NO_SYNC", "0") != "1" and int(counts.min()) < 0:
         return False
-    qsa_union_attn(q, cache, pages, masks, counts, out, scale * 1.4426950408889634)
+    if attn_impl == "flydsl":
+        from aiter.ops.flydsl.kernels.gfx908_qsa_union_attn import qsa_union_attn as fly_attn
+
+        fly_attn(
+            q,
+            cache,
+            cache.shape[3] // 2,
+            pages,
+            masks,
+            counts,
+            out,
+            scale * 1.4426950408889634,
+        )
+    else:
+        from aiter.ops.qsa_union import qsa_union_attn
+
+        qsa_union_attn(q, cache, pages, masks, counts, out, scale * 1.4426950408889634)
     logger.info_once(
-        "QSA union sparse attention engaged (gfx908, cache %s, %d union blocks)",
+        "QSA union sparse attention engaged (gfx908, cache %s, %d union blocks, attn %s, plan %s)",
         tuple(cache.shape),
         int(counts.max()),
+        attn_impl,
+        plan_impl,
     )
     return True
 
