@@ -194,6 +194,17 @@ print(json.dumps(dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY",
     read -r -a extra_args <<<"$QWEN4_EXTRA_ARGS"
     args+=("${extra_args[@]}")
   fi
+  if [[ "${QWEN4_MODEL_PREWARM:-1}" == 1 && -d "$model" ]]; then
+    # Cold-cache insurance for the weight load. The AIS loader reads in
+    # windows; when the bcache NVMe set has been emptied those reads come
+    # from the spinning disks at ~5 MB/s per rank (observed 2026-12-07: a
+    # load that normally takes 160 s was heading for an hour). Sequential
+    # readers pull the safetensors into the page cache far faster than the
+    # loader consumes them, so the load then runs from RAM within a minute.
+    ( { find "$model" -maxdepth 1 -name '*.safetensors' -print0
+        if [[ -n "${draft:-}" && -d "$draft" ]]; then find "$draft" -maxdepth 1 -name '*.safetensors' -print0; fi
+      } 2>/dev/null | xargs -0 -r -P 4 -I{} dd if={} of=/dev/null bs=32M status=none ) &
+  fi
   exec "$python" "${args[@]}" "$@"
 }
 

@@ -73,6 +73,23 @@ resident in the NVMe tier is a host change, not a loader change:
 Expected boot after that change: ~40 s load, so roughly 3 minutes with the
 launcher check and engine init, or ~2.5 minutes for text-only harness boots.
 
+## Cold bcache: an hour-long load, and the prewarm that bounds it
+
+On 2026-12-07 the bcache set came up 97% free and dirty (the NVMe copy of the
+weights was gone), and the next boot's weight load fell to the spinning
+disks: four workers in uninterruptible IO wait at ~5 MB/s per rank, VRAM
+frozen at 9.7 GB per card for ten minutes, a load heading for an hour instead
+of 160 s (the windowed reads of four ranks thrash the disks: ~17 MB/s with
+570 ms request latencies in `iostat -x`). Reading the model directory
+sequentially into the page cache while the loader ran (`find <model> -name
+'*.safetensors' | xargs -P 4 -I{} dd if={} of=/dev/null bs=32M`) pulled 40 GB
+in under a minute and the load completed immediately from RAM; that boot was
+ready 15 minutes after launch instead of 6. The serve script now starts the
+same sequential read in the background before launching vLLM
+(`QWEN4_MODEL_PREWARM=0` disables it), so a cold cache costs the disk's
+sequential rate instead of its random-read rate. It does not bring the NVMe
+copy back; the host change above still does.
+
 ## Reproduction
 
 - `logs/qwen4-paiton-pass/ais-window-bench.py <device> <shard>`: per-IO latency by
