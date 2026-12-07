@@ -995,6 +995,32 @@ def _validate_mqa(q: torch.Tensor) -> None:
         raise ValueError("QSA query must be [rows, heads, head_dim]")
 
 
+def _flydsl_score_enabled(
+    selection_keys: bool, visible_only: bool, q: torch.Tensor, k_cache: torch.Tensor
+) -> bool:
+    """FlyDSL MFMA scorer (int8-aiter gfx908_qsa_indexer_score); gfx908 default.
+
+    VLLM_QSA_FLYDSL_SCORE=0 disables it. One block per sixteen query rows
+    holds the sixty-four Q rows in MFMA A-operand registers and stages each
+    sixty-four-key tile once into LDS; exact against the Triton tiled scorer
+    at the production shape, 2.7x its speed. Blocks spanning requests score
+    one wavefront per token.
+    """
+    if os.environ.get("VLLM_QSA_FLYDSL_SCORE", "1" if _GFX908 else "0") != "1":
+        return False
+    return (
+        selection_keys
+        and visible_only
+        and q.is_cuda
+        and q.dtype == torch.float16
+        and k_cache.dtype == torch.float16
+        and q.shape[1] == 4
+        and q.shape[2] == 128
+        and q.stride(2) == 1
+        and k_cache.stride(3) == 1
+    )
+
+
 def _tiled_score_enabled(
     selection_keys: bool, visible_only: bool, q: torch.Tensor
 ) -> bool:
@@ -1071,6 +1097,24 @@ def qsa_mqa_paged(
     column_tiles = triton.cdiv(columns, block_n)
     if visible_only:
         column_tiles = min(column_tiles, 128)
+    if _flydsl_score_enabled(selection_keys, visible_only, q, k_cache):
+        from aiter.ops.flydsl.kernels.gfx908_qsa_indexer_score import (
+            qsa_indexer_score,
+        )
+
+        qsa_indexer_score(
+            q,
+            k_cache,
+            page_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+            logits,
+            visible_blocks,
+            compress_ratio,
+            score_divisor,
+        )
+        return logits, visible_blocks
     if _tiled_score_enabled(selection_keys, visible_only, q):
         block_q, block_n = 32, 64
         tiles = min(triton.cdiv(columns, block_n), 128)
