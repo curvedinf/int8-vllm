@@ -80,4 +80,32 @@ def _patch_dynamo_metrics_config_logging() -> None:
     )
 
 
+def _drop_rocprofiler_register_for_kineto() -> None:
+    """Drop the inherited ROCPROFILER_REGISTER_LIBRARY on profiling boots.
+
+    The ROCm SDK's HIP bootstrap exports ROCPROFILER_REGISTER_LIBRARY (and
+    HSA_TOOLS_ROCPROFILER_V1_TOOLS=0) with setenv() when a device is
+    initialised. The engine core and worker processes are exec'd from the API
+    server, so they start with the variable already set, and in that state
+    kineto records no GPU activity: every per-rank trace comes out empty
+    (~1.3 KB). Setting it after process start, which HIP does again here on
+    its own initialisation, does not interfere. Opt in per boot with
+    VLLM_KINETO_ROCM_TRACE=1 on the launcher.
+
+    Known limit (2026-12-07): this makes torch.profiler record kernels,
+    including inside HIP-graph replays, in a single process; on the TP4
+    serving engine the profiler start then hung all four workers (16
+    requests stuck, GPUs spinning in the all-reduce). Use it for
+    single-process kernel timing, not for serving traces until that is
+    understood.
+    """
+    import os
+
+    if os.environ.get("VLLM_KINETO_ROCM_TRACE") != "1":
+        return
+    os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+
+
 _patch_dynamo_metrics_config_logging()
+
+_drop_rocprofiler_register_for_kineto()

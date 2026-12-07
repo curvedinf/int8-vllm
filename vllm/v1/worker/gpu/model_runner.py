@@ -2189,6 +2189,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     batch_desc.cg_mode.name,
                 )
             )
+            if batch_desc.cg_mode == CUDAGraphMode.NONE and num_toks < 1024:
+                from collections import Counter as _C
+
+                # A small batch that fell back to eager: the per-request query
+                # lengths show which request broke the (uniform) graph shape.
+                print(
+                    f"[cgdispatch] eager small batch: reqs={num_reqs} "
+                    f"toks={num_toks} max_query_len={max_query_len} "
+                    f"uniform={uniform_tok_count} "
+                    f"query_lens={dict(_C(scheduler_output.num_scheduled_tokens.values()))}",
+                    flush=True,
+                )
             if _d["n"] % 100 == 0:
                 from collections import Counter as _C
                 print(
