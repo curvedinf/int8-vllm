@@ -10,8 +10,11 @@ import os
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+
+logger = init_logger(__name__)
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
@@ -313,7 +316,8 @@ def _qsa_mqa_paged_tiled_kernel(
 
 @triton.jit
 def _qsa_all_visible_blocks(
-    table, request_ids, positions, lengths, blocks, table_stride, page_stride, num_requests,
+    table, request_ids, positions, lengths, blocks, table_stride, page_stride,
+    num_requests,
     num_pages, TABLE_WIDTH: tl.constexpr, PAGE_SIZE: tl.constexpr,
     RATIO: tl.constexpr, K: tl.constexpr,
 ):
@@ -325,8 +329,12 @@ def _qsa_all_visible_blocks(
     length = tl.load(lengths + req, mask=active, other=0)
     ids = tl.arange(0, K)
     page = ids // PAGE_SIZE
-    valid = (ids < tl.minimum((pos + 1) // RATIO, length // RATIO)) & (page < TABLE_WIDTH)
-    physical = tl.load(table + req * table_stride + page * page_stride, mask=valid, other=-1)
+    valid = (ids < tl.minimum((pos + 1) // RATIO, length // RATIO)) & (
+        page < TABLE_WIDTH
+    )
+    physical = tl.load(
+        table + req * table_stride + page * page_stride, mask=valid, other=-1
+    )
     valid &= (physical >= 0) & (physical < num_pages)
     # Compact real groups in chronological order, including a partially
     # populated block table. Every lane writes a unique output column.
@@ -896,7 +904,9 @@ def _validate_mqa(q: torch.Tensor) -> None:
 def _tiled_score_enabled(
     selection_keys: bool, visible_only: bool, q: torch.Tensor
 ) -> bool:
-    """Query-tiled scoring for selection runs; gfx908 default, VLLM_QSA_TILED_SCORE=0 disables.
+    """Query-tiled scoring for selection runs; gfx908 default.
+
+    VLLM_QSA_TILED_SCORE=0 disables it.
 
     Rows of one request share the compressed-key pages; a row block that
     spans requests takes the kernel's one-row-at-a-time path.
@@ -1138,7 +1148,10 @@ def qsa_select_paged_tokens(
         blocks = torch.empty((rows, block_topk), device=q.device, dtype=torch.int32)
         _qsa_all_visible_blocks[(rows,)](
             page_table, token_to_req, query_positions, sequence_lengths, blocks,
-            page_table.stride(0), page_table.stride(1), page_table.shape[0], k_cache.shape[0],
+            page_table.stride(0),
+            page_table.stride(1),
+            page_table.shape[0],
+            k_cache.shape[0],
             page_table.shape[1], k_cache.shape[1], compress_ratio, block_topk,
         )
         return expand_qsa_block_indices_cuda(
@@ -1278,8 +1291,10 @@ def _copy_qsa_prefill_pages(
     tl.store(dest_v + off, vval * vscale)
 
 
-def qsa_aiter_prefill(q, k, v, ks, vs, table, offsets, lengths, max_q, max_k, out, scale):
-    """Read the active G128 prefix into the layout accepted by AITER unified attention."""
+def qsa_aiter_prefill(
+    q, k, v, ks, vs, table, offsets, lengths, max_q, max_k, out, scale
+):
+    """Read the active G128 prefix into AITER unified attention's layout."""
     from aiter.ops.triton.unified_attention import unified_attention
 
     # AITER expects one scale per KV head. The target has two independent
@@ -1482,6 +1497,92 @@ def qsa_sparse_paged_attention(
         num_stages=1,
     )
     return out
+
+
+def qsa_union_paged_attention(
+    q: torch.Tensor,
+    cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    out: torch.Tensor,
+    scale: float,
+) -> bool:
+    """gfx908 union sparse attention over int8 G128 paged K/V; False = not used.
+
+    Sixteen consecutive query rows share the union of their selected blocks:
+    one planner pass builds the union with per-(query, token) masks, then one
+    HIP kernel dequantizes each K/V tile once and runs full 16x16x16 MFMA
+    tiles. Per-element numerics equal the Triton path (fp16 products, fp32
+    accumulation); the softmax tile order differs. Falls back (returns False)
+    if any group's union overflows the planner table.
+    """
+    from aiter.ops.qsa_union import QSA_UNION_CAP, qsa_union_attn, qsa_union_plan
+
+    rows = q.shape[0]
+    groups = (rows + 15) // 16
+    pages = torch.empty((groups, QSA_UNION_CAP), dtype=torch.int32, device=q.device)
+    masks = torch.empty((groups, 2, QSA_UNION_CAP), dtype=torch.int32, device=q.device)
+    counts = torch.empty((groups,), dtype=torch.int32, device=q.device)
+    # The planner resolves each block to its cache slot (physical page and
+    # token offset), so the attention kernel's fetch is one dependent load.
+    qsa_union_plan(
+        logical_indices,
+        pages,
+        masks,
+        counts,
+        token_to_req,
+        block_table,
+        cache.shape[2],
+    )
+    if int(counts.min()) < 0:
+        return False
+    qsa_union_attn(q, cache, pages, masks, counts, out, scale * 1.4426950408889634)
+    logger.info_once(
+        "QSA union sparse attention engaged (gfx908, %d union blocks)",
+        int(counts.max()),
+    )
+    return True
+
+
+def _qsa_union_path(
+    q: torch.Tensor,
+    cache: torch.Tensor,
+    num_tokens: int,
+    max_query_len: int,
+) -> bool:
+    if os.environ.get("VLLM_QSA_UNION", "1") == "0":
+        return False
+    # The ROCm platform reports gfx908 as capability (9, 0), the same as
+    # gfx90a, so key off the GCN arch name.
+    arch = getattr(torch.cuda.get_device_properties(q.device), "gcnArchName", "")
+    if not arch.startswith("gfx908"):
+        return False
+    min_rows = int(os.environ.get("VLLM_QSA_UNION_MIN_ROWS", "256"))
+    # Prefill chunks only: the union needs many consecutive rows of one
+    # request, and the kernel is specialized for the TP4 QSA shapes.
+    ok = (
+        num_tokens >= min_rows
+        and max_query_len >= 16
+        and q.shape[1] == 4
+        and q.shape[2] == 256
+        and cache.dtype == torch.int8
+        and cache.dim() == 4
+        and cache.shape[1] == 1
+        and cache.shape[2] % 4 == 0
+    )
+    if not ok:
+        logger.info_once(
+            "QSA union sparse attention skipped: rows %d max_query_len %d q %s "
+            "cache %s %s min_rows %d",
+            num_tokens,
+            max_query_len,
+            tuple(q.shape),
+            tuple(cache.shape),
+            cache.dtype,
+            min_rows,
+        )
+    return ok
 
 
 def qsa_store_cache_rows(

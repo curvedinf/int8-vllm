@@ -7,10 +7,13 @@ every decoder layer, its attention and MoE submodules, and the attention
 block's own child modules time these spans per layer call with HIP events:
 the attention block (attention), its input projections (attn_in: in_proj_*,
 qkv_proj), the GDN convolution (attn_conv), the sparse-attention indexer
-(attn_indexer), its output projection including the all-reduce (attn_out),
-the remainder of the block (attn_core: FLA or sparse-attention kernels and
-norms), the MoE block (moe) and the rest of the layer (layer_rest: hyper
-connection mixing), plus the whole model call (model). Each rank rewrites
+(attn_indexer), its output projection including the all-reduce (attn_out), the QSA
+owner's own spans (qsa_project: norms/RoPE/gate projection, qsa_kvwrite:
+the K/V cache write, qsa_sparse: the sparse-attention kernel), the
+remainder of the block (attn_core), the MoE block (moe) and the rest of
+the layer (layer_rest: hyper connection mixing), plus the whole model
+call (model). Code inside the attention block can open a span with
+section_span(name) for a section in _MANUAL_SECTIONS. Each rank rewrites
 <prefix>.rank<r>.json every VLLM_QWEN4_SECT_EVERY layer calls, with buckets
 "<layer_type>/<prefill|small>" (prefill = at least VLLM_QWEN4_SECT_MIN_TOKENS
 tokens). Steps replayed from a CUDA graph never run Python, and events
@@ -19,6 +22,7 @@ are skipped.
 """
 
 import atexit
+import contextlib
 import json
 import os
 
@@ -30,6 +34,9 @@ SECTIONS = (
     "attn_conv",
     "attn_indexer",
     "attn_out",
+    "qsa_project",
+    "qsa_kvwrite",
+    "qsa_sparse",
     "attn_core",
     "moe",
     "layer_rest",
@@ -40,6 +47,8 @@ _PREFIX = os.environ.get("VLLM_QWEN4_SECT", "")
 _EVERY = max(1, int(os.environ.get("VLLM_QWEN4_SECT_EVERY", "400")))
 _MIN_TOKENS = int(os.environ.get("VLLM_QWEN4_SECT_MIN_TOKENS", "1024"))
 _LAYER_EVENTS = 6
+# Spans opened explicitly with section_span() by the attention forward.
+_MANUAL_SECTIONS = ("qsa_project", "qsa_kvwrite", "qsa_sparse")
 # Attention child modules by attribute name -> section.
 _CHILD_SECTIONS = {
     "in_proj_qkvz": "attn_in",
@@ -57,6 +66,7 @@ _state = {
     "acc": {},
     "installed": False,
     "last_kind": "prefill",
+    "current": None,
 }
 
 
@@ -70,6 +80,18 @@ def _mark():
     event = torch.cuda.Event(enable_timing=True)
     event.record()
     return event
+
+
+@contextlib.contextmanager
+def section_span(name):
+    """Time a code span inside the current attention block as its own section."""
+    entry = _state["current"] if _PREFIX else None
+    if entry is None:
+        yield
+        return
+    pre = _mark()
+    yield
+    entry["pairs"].append([name, pre, _mark()])
 
 
 def _tokens_of(args, kwargs):
@@ -105,7 +127,11 @@ def _drain():
         spans = {"attention": attention, "moe": moe, "layer": layer}
         for section, pre, post in entry["pairs"]:
             spans[section] = spans.get(section, 0.0) + pre.elapsed_time(post)
-        timed = sum(v for k, v in spans.items() if k in _CHILD_SECTIONS.values())
+        timed = sum(
+            v
+            for k, v in spans.items()
+            if k in _CHILD_SECTIONS.values() or k in _MANUAL_SECTIONS
+        )
         spans["attn_core"] = attention - timed
         spans["layer_rest"] = layer - attention - moe
         for name, ms in spans.items():
@@ -149,6 +175,7 @@ def _layer_hooks(layer):
     def layer_pre(mod, args, kwargs):
         if torch.cuda.is_current_stream_capturing():
             slot["entry"] = None
+            _state["current"] = None
             return
         kind = "prefill" if _tokens_of(args, kwargs) >= _MIN_TOKENS else "small"
         _state["last_kind"] = kind
@@ -158,6 +185,7 @@ def _layer_hooks(layer):
             "kind": kind,
             "pairs": [],
         }
+        _state["current"] = slot["entry"]
 
     def sub_pre(mod, args, kwargs):
         entry = slot.get("entry")
@@ -172,6 +200,7 @@ def _layer_hooks(layer):
     def layer_post(mod, args, output):
         entry = slot.get("entry")
         slot["entry"] = None
+        _state["current"] = None
         if entry is None:
             return
         entry["events"].append(_mark())

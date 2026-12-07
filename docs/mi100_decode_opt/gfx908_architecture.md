@@ -102,3 +102,45 @@ k values per lane (8-byte loads), and the score of (row, column) lives in
 lane `column` at element `row // 4` of register group `row % 4`. The
 32x32x8 shape uses the same lane rule with 32 rows and columns over the
 lane's 16 accumulators.
+
+## MFMA issue latency and the wavefront count that feeds the pipe (measured)
+
+`mfma_latency_bench.py` (483 blocks x 256 threads, one 16x16x16 fp16 MFMA per
+step, 16 steps per iteration) separates the pipe's throughput from the
+per-instruction latency:
+
+| Configuration | ns per wavefront-MFMA per CU | rate per CU |
+| --- | --- | --- |
+| 4 wavefronts per CU, one dependent chain | ~13.2 | 310 GMAC/s |
+| 4 wavefronts per CU, 4 or 8 independent chains | ~13.2 | 310 GMAC/s |
+| B operand from LDS (hoisted or just-in-time) vs registers | no difference | |
+
+Two facts follow. (1) One MFMA retires only after roughly 200-300 cycles, so a
+wavefront that depends on the previous result issues one MFMA per latency;
+the pipe reaches its throughput only with enough independent work in flight.
+The pipe sweep above reaches 512 MACs/cycle/CU because every iteration issues
+many independent accumulations across 4 wavefronts. (2) In a 4-wavefront
+block the per-wavefront instruction rate, not LDS bandwidth, is what limits a
+dependent chain; feeding B from LDS costs nothing extra.
+
+Inside a full attention kernel the same 16-step MFMA phase ran at ~65 ns per
+wavefront-MFMA per CU even with eight independent chains (QSA union
+attention, `qsa_union_attn.cu`), five times the isolated rate: the LDS reads,
+the barrier structure and the softmax work around each step serialize the
+wavefronts. Isolated instruction rates are an upper bound, not a prediction.
+
+## Shared memory: one array, explicit offsets
+
+hipcc (ROCm 7.1) treats function-local `__shared__` arrays in a kernel as
+having lifetimes it may overlap: four declared 8 KB tile buffers plus a 2 KB
+staging buffer compiled to a 18-26 KB group segment, so the second buffer
+pair aliased the first and odd tiles read corrupted data. The group segment
+size is visible with `clang++ -x hip --offload-device-only -S` as
+`.amdhsa_group_segment_fixed_size`. Declare one `__shared__` array and derive
+pointers with explicit offsets; the planner and attention kernels do this.
+
+Two more codegen faults seen on this toolchain while writing those kernels:
+a `break` out of a loop containing inline-asm `ds_cmpst_rtn_b32` faults with
+an LDS aperture violation, and a loop-exit by rewriting the loop counter hung
+the card at one table size. A `while (r < n && !hit) { ...; ++r; }` form with
+a hit flag is stable. Run every GPU test build under `timeout`.

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import ClassVar, cast
 
 import torch
@@ -23,6 +24,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
+from vllm.model_executor.section_timers import section_span
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.qwen4_moe import Qwen4ExpTextConfig
 from vllm.utils.torch_utils import (
@@ -420,18 +422,55 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             )
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
-        from .ops.qsa import qsa_sparse_paged_attention
-
-        qsa_sparse_paged_attention(
-            query[:num_tokens],
-            key_cache,
-            value_cache,
-            logical_indices,
-            attn_metadata.block_table,
-            token_to_req,
-            output[:num_tokens],
-            scales=scales,
+        from .ops.qsa import (
+            _qsa_union_path,
+            qsa_sparse_paged_attention,
+            qsa_union_paged_attention,
         )
+
+        if _qsa_union_path(
+            query[:num_tokens], kv_cache, num_tokens, attn_metadata.max_query_len
+        ):
+            with section_span("qsa_sparse"):
+                union = qsa_union_paged_attention(
+                    query[:num_tokens],
+                    kv_cache,
+                    logical_indices,
+                    attn_metadata.block_table,
+                    token_to_req[:num_tokens],
+                    output[:num_tokens],
+                    self.scale,
+                )
+            if union:
+                return output
+
+        late = os.environ.get("VLLM_QSA_DUMP_INDICES_LATE")
+        if (
+            late
+            and attn_metadata.max_seq_len >= 30000
+            and num_tokens >= 4096
+            and not os.path.exists(late)
+        ):
+            # Research hook: one prefill selection from a late chunk of a long prompt.
+            torch.save(
+                {
+                    "logical_indices": logical_indices.cpu(),
+                    "token_to_req": token_to_req.cpu(),
+                    "max_seq_len": int(attn_metadata.max_seq_len),
+                },
+                late,
+            )
+        with section_span("qsa_sparse"):
+            qsa_sparse_paged_attention(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                logical_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                output[:num_tokens],
+                scales=scales,
+            )
         return output
 
 
@@ -702,13 +741,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             if impl.octave_fmt is not None:
                 flat = positions[0] if positions.dim() == 2 else positions
                 impl._octave_positions = flat.to(torch.int32)
-            impl.do_kv_cache_update(
-                self,
-                key,
-                value,
-                self.kv_cache,
-                main_metadata.slot_mapping,
-            )
+            with section_span("qsa_kvwrite"):
+                impl.do_kv_cache_update(
+                    self,
+                    key,
+                    value,
+                    self.kv_cache,
+                    main_metadata.slot_mapping,
+                )
         else:
             query, _ = main_outputs
             # The gate is applied to every row outside this op; padded rows
@@ -790,7 +830,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             output, _ = self.o_proj(flat_output)
             return output
 
-        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+        with section_span("qsa_project"):
+            q, k, v, gate = self._project_qkv_gate(qkv, positions)
         query = q.view(num_tokens, self.num_heads, self.head_dim)
         key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
@@ -798,7 +839,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if index_done is not None:
             torch.cuda.current_stream().wait_event(index_done)
             self._run_qsa(
-                hidden_states, positions, query, key, value, attn_output, selected=selected
+                hidden_states,
+                positions,
+                query,
+                key,
+                value,
+                attn_output,
+                selected=selected,
             )
         elif current_platform.opaque_attention_op():
             torch.ops.vllm.qwen4_exp_qsa_with_output(
