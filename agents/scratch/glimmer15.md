@@ -279,17 +279,22 @@ kernel us/call`); in graph mode the drain still finds no boxes.
 Remaining, in order:
 
 1. Optimization toward the targets (none met: W1 C32@44k 218-238 tok/s at
-   NS=3 against 1000; step 0.33-0.37 s). Known pieces at C32@44k: q4
-   verify attention on 13 layers 8.3 ms per layer-call (108 ms a step; no
-   split-KV for verify batches, dequantization-bound inner loop), sliding
-   layers 0.3 ms, GEMMs at M=128 ~78 ms, drafter 20-30 ms, small kernels
-   ~18 ms, collectives ~8 ms. Re-profile the forward at C32@44k now that
-   the window is back (SPEC=0 all-q4 was 288 ms of forward graph).
-   Then: q4 attention split-KV + cheaper dequantization; ~5000 small
-   kernels per step (RMSNorm as ~10 eager ops x4 per layer, quant passes,
-   casts) with fused kernels bit-identical to the eager ops; tile GEMM at
-   M=128-512; prefill 1173-1304 tok/s against a 3.4k GEMM bound (attention
-   now cheap in a chunk: the rest is unattributed).
+   NS=3 against 1000; step 0.33-0.37 s, of which forward graph ~280 ms and
+   drafter 27 ms on the instrumented boot logs/glimmer15-pass/ns3prof2).
+   Pieces at C32@44k: q4 verify attention 7.5 ms x 13 layers (97 ms; bound
+   by per-tile work: splits 16-64 all 7.5 ms, 12.1 unsplit, one sequence
+   0.25 ms; BLOCK_M 32/64 make it 1.3-2x SLOWER, so VLLM_Q4_VERIFY_BLOCKM
+   stays off), windowed layers 12 ms, GEMMs at M=128 ~78 ms (tile kernel),
+   small kernels ~18, collectives ~8, verify logits the rest. Order of
+   value: a new q4 attention kernel (10x -> ~300 tok/s here), then the
+   GEMMs at M=128 (the streaming kernel is weight-bound at ~250 GB/s: 13 ms
+   if it scaled), small-kernel fusion (must stay bit-identical to the eager
+   ops), prefill 1173-1304 tok/s against a 3.4k GEMM bound.
+   Instrumentation that works: VLLM_STEPPHASE/STEPGPU + VLLM_ATTNTRACE in
+   graph mode ([graphtime] = forward replay, [proptime] = drafter GPU time
+   every 200 steps), VLLM_ATTNTRACE in an eager boot for per-layer
+   attention time on every path ([attntrace] <path> calls N | kernel us).
+   Standalone: agents/tmp/glimmer15/attn_splits.py, attn_verify_rows.py.
 2. The all-gather row-amax exchange degraded TP4 outputs and is kept only
    as the A/B switch (VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1); not
    root-caused. Other tensor_model_parallel_all_gather uses on this stack

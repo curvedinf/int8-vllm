@@ -413,13 +413,17 @@ the step, so W1 improves as NS falls and cold short prompts with high acceptance
 NS=7. The procedure's acceptance gate (reject if W1 acceptance drops by 0.10) read literally
 flags any NS below 15; it was written for changes that hurt the drafter, which this is not.
 
-- **Decode at 40k x C32 is 218-238 tok/s at NS=3: a 0.35 s step.** Without the drafter the same
-  batch steps at 0.29 s with all 52 layers on q4 K/V; with the window restored the target's
-  forward there has not been profiled again. Known pieces at these shapes: the verify batch's
-  q4 attention on the 13 global layers is 8.3 ms per layer-call for 32 x 4 rows at 44k (108 ms
-  a step) with no split-KV path for verify batches and a dequantization-bound inner loop; the
-  sliding-window layers are 0.3 ms per layer-call. The GEMMs at M = 128 are about 78 ms, the
-  drafter 20-30 ms, small kernels ~18 ms, collectives ~8 ms.
+- **Decode at 40k x C32 is 218-238 tok/s at NS=3: a 0.35 s step, now accounted for.** With
+  the step profiler on (W1 C32 at 44k, 1,024 output tokens): the target's forward graph
+  replays in ~280 ms and the drafter's proposal takes 27 ms of GPU time; every CPU phase is
+  under 2 ms. The kernels measured at these shapes sum to about the same: the q4 verify
+  attention on the 13 global layers 7.5 ms per layer-call (97 ms), the windowed layers 12 ms,
+  the GEMMs at M = 128 about 78 ms, small kernels ~18 ms, collectives ~8 ms, verify logits
+  the rest. The q4 kernel is bound by per-tile work, not by parallelism: 32 x 4 verify rows
+  at 44k take 7.5 ms per layer-call at 16 to 64 KV splits (12.1 ms unsplit) while one sequence
+  alone takes 0.25 ms, and wider query tiles make it slower (2,048 rows per program: 2x at
+  44k). A faster kernel is new work, not a launch setting; at 10x it would save ~85 ms a step
+  here (about 300 tok/s), and the GEMMs at M = 128 would then be the largest piece.
 - **Decode at short context is bounded by the step, not by acceptance.** Without the drafter a
   step is 37 ms for one stream and 76 ms at C32 (422 tok/s on predictable text), after the
   row-amax exchange. A 1000 tok/s aggregate at C32 needs a 32 ms step at 1 token per stream, or
