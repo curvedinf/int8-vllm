@@ -35,8 +35,8 @@ API id is `muse-glimmer-1.5-30b-int4` on port 8055 (`PORT`).
 Environment levers: `NS` (speculative tokens, 3 by default; `SPEC=0`
 disables the drafter), `C`, `MAXLEN`, `MI100_XGMI=off` for PCIe, `TPS`,
 `MI100_DEVICES`, `EAGER=1`. `NS=7` serves cold short prompts with high
-acceptance best (W2: 357 against 276 tok/s); `NS=15`, the assistant's block
-size, only pays off on text that is fully predictable. A first boot at a new tensor-parallel size writes the per-rank AIS
+acceptance best (W2: 330-354 against 274-300 tok/s); `NS=15`, the
+assistant's block size, only pays off on text that is fully predictable. A first boot at a new tensor-parallel size writes the per-rank AIS
 repack cache (16-25 minutes); later boots load in 2-3.5 minutes and are
 serving about 6 minutes after launch. A boot that fails during its first
 load leaves incomplete rank caches, which the next boot rewrites (slowly).
@@ -78,6 +78,11 @@ and accepts images (4 per prompt).
 - The checkpoint stores the canonical `low_nibble_even_col` layout; the
   linears are permuted at load into the kernel layout of Meta's
   `pack_q4_zpf16_linear` (a nibble permutation: same dtype, size, values).
+- K/V: the checkpoint's q4 group-32 cache on the 13 global layers; its 39
+  sliding-window layers stay BF16 with the 2048 window. The launcher's skip
+  list takes bare attention kinds (`--kv-cache-dtype-skip-layers
+  sliding_window`); `tests/test_glimmer15_launcher.py` pins it, because
+  quoted as a JSON array it silently disables the skip.
 - Drafter: W4A16 on the packed weights (BF16 operands), BF16 sliding-window
   KV cache; its conv projections stay BF16 as published.
 
@@ -93,31 +98,29 @@ are in `docs/recipes/surface_experiments_ledger.jsonl`.
 At TP4 under the recipe's sampling (temperature 1.0, top-p 0.95, top-k 20),
 three repeats per boot, by the drafter's `NS`:
 
-| Workload (procedure W1-W5) | NS=3 (default) | NS=7 | NS=15 |
-|---|---|---|---|
-| W1 agent-steady, C32, shared 44k prefix: decode, step | **102-113 tok/s** (3.3-3.7 per stream), 0.67-0.73 s | 74-85 tok/s, 1.18-1.34 s | 32-35 tok/s, 2.85-3.09 s |
-| W1 agent-steady, C12, shared 22k prefix: decode, step | **115-129 tok/s** (9.7-10.8 per stream), 0.22-0.25 s | 87-96 tok/s, 0.36-0.40 s | 49-52 tok/s, 0.69-0.73 s |
-| W1 request time p50, C32 at 44k / C12 at 22k | 77-85 s / 26-29 s | 111-125 s / 37-41 s | 241-257 s / 65-68 s |
-| W2 agent-cold, C12, 2k prompts: decode | 268-297 tok/s | **342-395 tok/s** | 332-341 tok/s |
-| W5 witness, C1 | | | 32 tok/s, 117 ms/step |
+| Workload (procedure W1-W5) | NS=3 (default) | NS=7 |
+|---|---|---|
+| W1 agent-steady, C32, shared 44k prefix: decode, step, request p50 | **218-238 tok/s** (6.8-7.4 per stream), 0.33-0.37 s, 37-39 s | 141-170 tok/s, 0.55-0.64 s, 51-59 s |
+| W1 agent-steady, C12, shared 22k prefix: decode, step, request p50 | **188-207 tok/s** (about 16 per stream), 0.15-0.17 s, 16-18 s | 159-188 tok/s, 0.23-0.26 s, 19-21 s |
+| W2 agent-cold, C12, 2k prompts: decode | 274-300 tok/s | **330-354 tok/s** |
 
-Tokens per step are 2.3 (NS=3), 2.8 (NS=7) and 2.9 (NS=15) in W1: under
-sampling the per-position acceptance is `[0.66, 0.42, 0.26, 0.18, 0.13,
-0.09, 0.08, …]`, the same at every NS, so the shorter draft gives up almost
-nothing and each dropped position removes verify rows from the step.
-TTFT is 2.4-2.9 s for W1 at C12 and 5.9-7.8 s at C32 on the warmed shared
-prefix.
+Tokens per step are 2.5 (NS=3) and 2.9 (NS=7) in W1: under sampling the
+per-position acceptance is `[0.69, 0.47, 0.30, 0.19, 0.14, 0.11, 0.09, …]`,
+the same at every NS, so each dropped position mostly removes verify rows
+from the step. TTFT is 1.4-1.6 s for W1 at C12 and 2.9-3.3 s at C32 on the
+warmed shared prefix.
 
-Single-stream prefill (raw completions, one request): 1300 tok/s at 10k
-tokens, 1111 at 21.7k, 888 at 40k. Without the drafter a decode step is 37 ms
-for one stream and 76 ms at C32 (422 tok/s on predictable text). The decode
-step is GPU-bound; where it goes, what was fixed (the row-amax exchange, the
-prefill attention launch) and what still bounds it is in the report.
+Single-stream prefill (raw completions, one request): 1231 tok/s at 10k
+tokens, 1304 at 21.7k, 1173 at 40k. Without the drafter a decode step is
+37 ms for one stream and 76 ms at C32 over short contexts (422 tok/s on
+predictable text). The decode step is GPU-bound; where it goes, what was
+fixed (the row-amax exchange, the prefill attention launch, the
+sliding-window K/V flag) and what still bounds it is in the report.
 
 Tests: `tests/quantization/test_fractional_q4.py`,
 `tests/quantization/test_fractional_q4_w4a8.py`,
 `tests/models/test_dflash2_fractional_q4.py`,
-`tests/v1/attention/test_q4_gs32_zpf16.py`.
+`tests/v1/attention/test_q4_gs32_zpf16.py`, `tests/test_glimmer15_launcher.py`.
 
 Test-only switches: `VLLM_GLMIMMER_W4A8=0` (fallback GEMM),
 `VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE=1` (Meta's inference numerics in

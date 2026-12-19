@@ -90,10 +90,19 @@ def _drain_attntrace(model, torch) -> None:
     # layer total (49). Drain + print whenever pairs exist (per step is
     # fine: sync cost is one synchronize per drain, ~10us, and events are
     # already complete post-replay).
-    if not getattr(_drain_attntrace, "_dbg", False) and found:
+    if not getattr(_drain_attntrace, "_dbg", False):
         _drain_attntrace._dbg = True
-        print(f"[attntrace-graph] boxes={found} pairs={paired} "
-              f"counted={count}", flush=True)
+        if found:
+            print(f"[attntrace-graph] boxes={found} pairs={paired} "
+                  f"counted={count}", flush=True)
+        else:
+            # no attention layer exposed a trace box: say what was searched
+            n_mod = sum(1 for _ in model.named_modules()) if found == 0 else -1
+            n_impl = sum(1 for _, m in model.named_modules()
+                         if getattr(m, "impl", None) is not None)
+            print(f"[attntrace-graph] no trace boxes: model "
+                  f"{type(model).__name__}, {n_mod} modules, {n_impl} with "
+                  f".impl", flush=True)
     if count >= 49:
         print(f"[attntrace-graph] {count} calls | kernel "
               f"{total/count*1000:8.1f} us/call", flush=True)

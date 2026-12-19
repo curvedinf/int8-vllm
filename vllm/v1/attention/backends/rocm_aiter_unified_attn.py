@@ -536,6 +536,43 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         vc = value_cache.reshape(nb, nkv, bs // x, hd, x)
         return kc, vc
 
+    def _attntrace_begin(self, path: str = "aiter"):
+        """VLLM_ATTNTRACE=1: an event before this layer's attention call, on
+        the impl's trace box (the same contract as the AITER branch below:
+        eager calls print every 100, captured pairs are drained by the model
+        runner after a replay). None when the trace is off."""
+        if _os.environ.get("VLLM_ATTNTRACE") != "1":
+            return None
+        box = getattr(self, "_attntrace", None)
+        if box is None:
+            box = self._attntrace = {"k": 0.0, "n": 0, "ev_pairs": []}
+        box["path"] = path
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev0.record()
+        return box, ev0
+
+    def _attntrace_end(self, trace):
+        box, ev0 = trace
+        ev1 = torch.cuda.Event(enable_timing=True)
+        ev1.record()
+        if torch.cuda.is_current_stream_capturing():
+            box["ev_pairs"].append((ev0, ev1))
+            if len(box["ev_pairs"]) >= 5200:  # 52 layers x 100 steps
+                box["ev_pairs"] = []
+            return
+        torch.cuda.synchronize()
+        box["k"] += ev0.elapsed_time(ev1)
+        box["n"] += 1
+        if box["n"] % 100 == 0:
+            n = box["n"]
+            print(
+                f"[attntrace] {box.get('path', 'aiter')} calls {n} | kernel "
+                f"{box['k'] / n * 1000:8.1f} us/call | maxq "
+                f"{self._trace_max_q} maxk {self._trace_max_k}",
+                flush=True,
+            )
+            box.update(k=0.0, n=0)
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -711,6 +748,8 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                     softmax_segm_max=self._segm_max,
                     softmax_segm_expsum=self._segm_sum,
                 )
+            _trace = self._attntrace_begin("q4")
+            self._trace_max_q, self._trace_max_k = max_seqlen_q, max_seqlen_k
             unified_attention_q4_gs32(
                 query[:num_actual_tokens],
                 *self._get_q4_views(kv_cache),
@@ -722,6 +761,8 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 block_table=block_table,
                 **_segm_kw,
             )
+            if _trace is not None:
+                self._attntrace_end(_trace)
             return output
 
         if attn_metadata.causal:
@@ -962,6 +1003,8 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 os.environ.setdefault("VLLM_UA_3D_MAXQ", "8")
 
             descale_shape = (cu_seqlens_q.shape[0] - 1, key_cache.shape[2])
+            _trace = self._attntrace_begin("noncausal")
+            self._trace_max_q, self._trace_max_k = max_seqlen_q, max_seqlen_k
             triton_unified_attention(
                 q=query[:num_actual_tokens],
                 k=key_cache,
@@ -1000,6 +1043,8 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 g8_v_scale=getattr(self, "_g8_v", None),
                 **_segm_kw,
             )
+            if _trace is not None:
+                self._attntrace_end(_trace)
 
         return output
 

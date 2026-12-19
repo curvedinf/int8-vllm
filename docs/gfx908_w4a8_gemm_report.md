@@ -365,55 +365,73 @@ time sits: 48 ms per layer-call for 32 verify rows at 40k is still ~600 ms per s
 layers. The BF16 sliding-window layers stay at 225 us per layer at any context because they
 read a window.
 
+**The sliding-window layers were not windowed.** The recipe's first launcher passed
+`--kv-cache-dtype-skip-layers '["sliding_window"]'`; the flag takes bare attention kinds, so the
+server received one literal string that matched no layer and **all 52 target layers got q4 K/V**.
+The q4 kernel has no window, so the 39 sliding-window layers attended over the whole context
+and read blocks the KV manager frees as the window slides; the published checkpoint keeps them
+in BF16. It was found by making the attention timer cover every path (`_attntrace_begin` in the
+AITER backend, `VLLM_ATTNTRACE=1` in an eager boot) and counting: 52 layers on the q4 path,
+none on the BF16 paths. With the bare token:
+
+| NS=3, recipe sampling, 3 repeats | all layers q4, no window | 39 sliding-window layers BF16, windowed |
+|---|---|---|
+| W1 C32 at 44k: decode / step / request p50 | 102-113 tok/s / 0.67-0.73 s / 77-85 s | 218-238 / 0.33-0.37 s / 37-39 s |
+| W1 C12 at 22k: decode / step | 115-129 tok/s / 0.22-0.25 s | 188-207 / 0.15-0.17 s |
+| W2 C12 cold 2k: decode | 268-297 tok/s | 274-300 tok/s |
+| Prefill, one request at 40k | 888 tok/s | 1173 tok/s |
+| Per-position acceptance under sampling | 0.66, 0.42, 0.26 | 0.69, 0.47, 0.30 |
+
+The long-context step was mostly this: 52 full-context layers instead of 13. The acceptance rose
+because the target now matches what the drafter was trained against. `tests/test_glimmer15_launcher.py`
+pins the argument list. Short-context logprobs moved by a mean of 0.035 (max 0.37) against the
+previous four-card server, which is the K/V change on 39 layers. The one-card oracle
+comparison above predates this fix and used the same attention on both servers, so it says what
+it said about the linear kernels.
+
 ## What this means for the targets
 
 The targets were decode above 1000 tok/s aggregate at 40k context and C32, and prefill above
 10k tok/s. Neither is met, and the measurements say why.
 
-Served, TP4, recipe sampling (temperature 1.0, top-p 0.95, top-k 20), three repeats per boot
-(`agents/tmp/glimmer15/measure2.sh fix2`, `ns_w1.sh` with `NSV=7` and `NSV=3`; corpus
-`manifest_c32.json`, sha256 `44da643d…`), by the drafter's NS:
+Served, TP4, recipe sampling (temperature 1.0, top-p 0.95, top-k 20), three repeats per boot,
+with the checkpoint's K/V (13 global layers q4, 39 sliding-window layers BF16 and windowed;
+`agents/tmp/glimmer15/ns_w1.sh` with `NSV=3` and `NSV=7`; corpus `manifest_c32.json`, sha256
+`44da643d…`):
 
-| Workload | NS=3 (now the default) | NS=7 | NS=15 (the assistant's block size) |
-|---|---|---|---|
-| W1 C32, shared 44k prefix: decode / step / tokens per step | 102-113 tok/s / 0.67-0.73 s / 2.3 | 74-85 / 1.18-1.34 s / 2.8 | 32-35 / 2.85-3.09 s / 2.9 |
-| W1 C32 request time p50 / p95 | 77-85 / 80-88 s | 111-125 / 116-131 s | 241-257 / 253-272 s |
-| W1 C12, shared 22k prefix: decode / step | 115-129 tok/s / 0.22-0.25 s | 87-96 / 0.36-0.40 s | 49-52 / 0.69-0.73 s |
-| W1 C12 request time p50 | 26-29 s | 37-41 s | 65-68 s |
-| W2 C12, cold 2k prompts: decode / tokens per step | 268-297 tok/s / 3.4 | 342-395 / 6.0 | 332-341 / 6.3 |
-| W5 C1 witness: decode / step | | | 32 tok/s / 117 ms |
+| Workload | NS=3 (the default) | NS=7 |
+|---|---|---|
+| W1 C32, shared 44k prefix: decode / step / tokens per step | **218-238 tok/s** / 0.33-0.37 s / 2.5 | 141-170 / 0.55-0.64 s / 2.9 |
+| W1 C32 request time p50 / p95, TTFT p50 | 37-39 / 39-42 s, 2.9-3.3 s | 51-59 / 54-63 s, 3.2-3.5 s |
+| W1 C12, shared 22k prefix: decode / step | **188-207 tok/s** / 0.15-0.17 s | 159-188 / 0.23-0.26 s |
+| W1 C12 request time p50, TTFT p50 | 16-18 s, 1.4-1.6 s | 19-21 s, 1.4-1.6 s |
+| W2 C12, cold 2k prompts: decode / tokens per step | 274-300 tok/s / 3.1 | 330-354 / 4.6 |
 
-Under sampling the per-position acceptance is `[0.66, 0.42, 0.26, 0.18, 0.13, 0.09, 0.08, …]`
-at every NS: the drafter is the same, and each dropped position only removes verify rows from
-the step. That is why W1 improves 3.2x from NS=15 to NS=3 while tokens per step fall from 2.9
-to 2.3. The procedure's acceptance gate (reject if W1 acceptance drops by 0.10) read literally
-would flag this; it was written for changes that hurt the drafter, which this is not. Cold
-short prompts with high acceptance (W2) run best at NS=7.
+Under sampling the per-position acceptance is `[0.69, 0.47, 0.30, 0.19, 0.14, 0.11, 0.09, …]`
+at every NS: the drafter is the same, and each dropped position mostly removes verify rows from
+the step, so W1 improves as NS falls and cold short prompts with high acceptance (W2) prefer
+NS=7. The procedure's acceptance gate (reject if W1 acceptance drops by 0.10) read literally
+flags any NS below 15; it was written for changes that hurt the drafter, which this is not.
 
-- **Decode at 40k x C32 is 105 tok/s at NS=3: a 0.7 s step, and most of it is not yet named.**
-  With the step profiler on, a W1 C32 step at 44k is 673 ms of GPU time spent inside the forward
-  and the drafter's proposal; every CPU phase is under 2 ms. The kernels measured at these
-  shapes account for about 270 ms: verify attention 120 ms (q4 global 108 ms for 32 x 4 rows at
-  44k, sliding-window 12 ms), the GEMMs at M = 128 about 78 ms, the drafter 20-30 ms, small
-  kernels ~18 ms, collectives ~8 ms. The other ~380 ms has no attribution yet: no kernel tracer
-  works on this stack. One request alone at 35k steps in 81 ms at NS=3 (forward graph 60.3 ms,
-  the same as at short context), so the cost grows with the batch as well as with the context.
-  At NS=15 (16 verify rows) one request at 40k stepped at 0.54-0.67 s: the q4 verify kernel is
-  9 ms per layer-call there (117 ms a step, no split-KV for q_len > 8), the sliding-window
-  kernel only 212 us; the rest is the same unattributed work.
+- **Decode at 40k x C32 is 218-238 tok/s at NS=3: a 0.35 s step.** Without the drafter the same
+  batch steps at 0.29 s with all 52 layers on q4 K/V; with the window restored the target's
+  forward there has not been profiled again. Known pieces at these shapes: the verify batch's
+  q4 attention on the 13 global layers is 8.3 ms per layer-call for 32 x 4 rows at 44k (108 ms
+  a step) with no split-KV path for verify batches and a dequantization-bound inner loop; the
+  sliding-window layers are 0.3 ms per layer-call. The GEMMs at M = 128 are about 78 ms, the
+  drafter 20-30 ms, small kernels ~18 ms, collectives ~8 ms.
 - **Decode at short context is bounded by the step, not by acceptance.** Without the drafter a
   step is 37 ms for one stream and 76 ms at C32 (422 tok/s on predictable text), after the
-  row-amax exchange; with it at NS=15, 60-65 ms and 2.9-6.5 tokens per step. A 1000 tok/s
-  aggregate at C32 needs a 32 ms step at 1 token per stream, or 62 ms at 2 tokens: the five
-  GEMMs alone are 23 ms at this power cap (the streaming kernel reads 3.2 GB per rank per
-  step at 37-51% of the card's sustained 502 GB/s), and ~5,000 small kernels and four
-  collectives per layer take another ~30 ms.
-- **Prefill is 888-1300 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
+  row-amax exchange. A 1000 tok/s aggregate at C32 needs a 32 ms step at 1 token per stream, or
+  62 ms at 2 tokens: the five GEMMs alone are 23 ms at this power cap (the streaming kernel
+  reads 3.2 GB per rank per step at 37-51% of the card's sustained 502 GB/s), and ~5,000 small
+  kernels and four collectives per layer take another ~30 ms.
+- **Prefill is 1173-1304 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
   GFLOP per token over four cards at the tile kernel's measured 43.6 TOPS each) and a raw
   int8 MFMA ceiling of 7.3k tok/s at the sustained 94 TOPS per card. 10k tok/s is above the
-  raw rate. The gap to 3.4k is not yet attributed: the q4 attention launch fix took 40k
-  prefill from 421 to 888 tok/s, and about 70% of a short prefill chunk is still outside the
-  GEMMs. W1 TTFT is 2.4-2.9 s at C12 on a warmed shared prefix.
+  raw rate. The gap to 3.4k is not yet attributed: after the attention launch fix and the
+  windowed layers, both attention kernels are cheap in a chunk (414 + 43 ms of a 2048-token
+  chunk at 40k), so most of what remains is outside the GEMMs and the attention.
 
 The kernels are the fastest known for their shapes on this card and the numerics are Meta's;
 the remaining work is in the step around them: the dequantization-bound q4 attention and its

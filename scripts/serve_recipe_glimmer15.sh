@@ -69,6 +69,11 @@ serve() {
   export VLLM_USE_V2_MODEL_RUNNER=1
   export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=1
   export VLLM_ROCM_USE_AITER_CUSTOM_AR="${VLLM_ROCM_USE_AITER_CUSTOM_AR:-0}"
+  # The skip list takes bare layer kinds, one token each: the published
+  # checkpoint keeps its 39 sliding-window layers in BF16 with a 2048 window
+  # and quantizes only the 13 global layers. (Quoted as a JSON array the flag
+  # is one literal string that matches no layer, and every layer gets q4 K/V
+  # without a window.)
   # A set-but-empty VLLM_API_KEY serves without authentication; the key
   # file is only read when the variable is unset.
   if [[ ! ${VLLM_API_KEY+x} && -n "${API_KEY_FILE:-}" ]]; then
@@ -86,7 +91,7 @@ serve() {
     --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}"
     --tensor-parallel-size "$tp" --pipeline-parallel-size "$pp"
     --dtype bfloat16 --load-format "$load"
-    --kv-cache-dtype q4_gs32_zpf16 --kv-cache-dtype-skip-layers '["sliding_window"]'
+    --kv-cache-dtype q4_gs32_zpf16 --kv-cache-dtype-skip-layers sliding_window
     --max-model-len "${MAXLEN:-1048576}" --max-num-seqs "${C:-32}"
     --max-num-batched-tokens "${MNBT:-2048}"
     --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.92}"
@@ -102,10 +107,10 @@ serve() {
     # NS=3 by default: under the recipe's sampling the first three drafted
     # positions carry almost all of the accepted tokens, and every further
     # position adds verify rows to the step. W1 at a shared 44k prefix and
-    # C32: 105 tok/s at NS=3, 77 at NS=7, 33 at NS=15 (ledger
-    # GLIMMER15_NS_SWEEP_20261219). Cold short prompts with high acceptance
-    # (W2) run best at NS=7; predictable text under greedy diagnostics at
-    # NS=15.
+    # C32: 218-238 tok/s at NS=3, 141-170 at NS=7 (ledger
+    # GLIMMER15_NS_SWEEP_AFTER_KV_FIX_20261219). Cold short prompts with high
+    # acceptance (W2) run best at NS=7; predictable text under greedy
+    # diagnostics at NS=15.
     spec="$("$python" - "$draft" "${NS:-3}" <<'PY'
 import json, sys
 # The assistant stores a BF16 KV cache on every layer: it never inherits the

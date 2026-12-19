@@ -216,7 +216,10 @@ third commit with the NS=3 default, the NS sweep, the ledger rows and this
 note; int8-aiter a83b9de7b2 (gemm_w4_zpf16 LDS budget + retry). Tests 105
 passed + 14 (6 by-design skips), battery 4/4. Ledger rows
 GLIMMER15_TP4_ROW_AMAX_CUSTOM_AR_20261219, GLIMMER15_Q4_PREFILL_BLOCKM128_20261219,
-GLIMMER15_TP4_SERVED_BASELINE_20261219, GLIMMER15_NS_SWEEP_20261219.
+GLIMMER15_TP4_SERVED_BASELINE_20261219, GLIMMER15_NS_SWEEP_20261219,
+GLIMMER15_SLIDING_WINDOW_LAYERS_BF16_WINDOW_20261219,
+GLIMMER15_SERVED_ROWS_CORRECTION_20261219,
+GLIMMER15_NS_SWEEP_AFTER_KV_FIX_20261219.
 
 Facts worth keeping that the report states with numbers:
 
@@ -231,8 +234,9 @@ Facts worth keeping that the report states with numbers:
 - Served (recipe sampling), 3 repeats: NS=15: W1 C32@44k 32-35 tok/s
   (2.9-3.1 s/step), W1 C12 49-52, W2 C12 332-341. NS=7: W1 C32@44k
   73.8-84.8 (1.18-1.34 s/step), W1 C12 87-96, W2 C12 342-395; tokens per
-  step 2.82 vs 2.93. NS=3 (default): W1 C32@44k 102-113 tok/s (0.67-0.73
-  s/step), W1 C12 115-129, W2 C12 268-297. Per-position acceptance under
+  step 2.82 vs 2.93. NS=3: W1 C32@44k 102-113 tok/s, W1 C12 115-129, W2 C12
+  268-297 - all with every layer on q4 K/V (superseded: see the sliding-
+  window fix below). Per-position acceptance under
   sampling [0.67, 0.41, 0.27, 0.18, 0.13, 0.09, 0.08]: positions 0-2 carry
   most of it, so a smaller NS trades almost nothing.
 - Long-context prefill: q4 attention launch (BLOCK_M 16 -> 128 for prefill
@@ -257,29 +261,40 @@ by C for an engine step), prefill_only.py, longpath.py. Run
 scripts/bench_hy4_workloads.py through the interpreter. Never pkill/pgrep
 -f a pattern that appears in the invoking command line (four commands lost).
 
+Sliding-window K/V fix (2026-12-19 night): the launcher had passed the skip
+list as a JSON array; the flag takes bare kinds, so all 52 target layers had
+q4 K/V and the 39 sliding-window layers lost their window. Found by
+counting attention trace lines in an eager boot (52 on the q4 path, 0 on the
+BF16 paths) after VLLM_STEPPHASE showed the whole long-context cost inside
+the forward. With `--kv-cache-dtype-skip-layers sliding_window`: W1
+C32@44k 218-238 tok/s (0.33-0.37 s/step; was 102-113), W1 C12 188-207 (was
+115-129), prefill 40k 1173 tok/s (was 888); acceptance per position 0.69,
+0.47, 0.30 (was 0.66, 0.42, 0.26). NS=7 re-measured: 141-170 / 159-188 on
+W1, 330-354 on W2: NS=3 stays the default. tests/test_glimmer15_launcher.py
+pins the argument list (mutation-checked on the JSON-quoted form).
+Instrumentation that now works: VLLM_ATTNTRACE=1 in an eager boot prints
+per-layer attention time on every path (`[attntrace] <path> calls N |
+kernel us/call`); in graph mode the drain still finds no boxes.
+
 Remaining, in order:
 
-1. Optimization toward the targets (none met: W1 C32@44k 102-113 tok/s at
-   the NS=3 default against 1000; single stream at 35k: 81 ms/step).
-   (a) The long-context step: at C32@44k/NS=3 a step is 673 ms of GPU time
-   in forward + proposal (CPU phases < 2 ms) of which kernels measured
-   standalone account for ~270 ms (verify attention 120: q4 108 + SW 12;
-   GEMMs at M=128 ~78; drafter 20-30; small kernels ~18; collectives ~8).
-   The other ~380 ms is unattributed; at NS=15 one request at 40k stepped
-   at 0.54-0.67 s (q4 verify kernel 117 ms of it), at NS=3 81 ms. Find it
-   by ablation (SPEC=0 at 44k with C32; VLLM_GLMIMMER_W4A8=0; EAGER=1 with
-   per-op events), since no tracer works here.
-   (b) q4 attention: split-KV for verify batches (none for q_len > 8; the
-   segment pool holds 256 rows) and cheaper dequantization (34-73 ms per
-   layer-call for 32 verify rows of 16 at 40k, 8.3 ms for rows of 4).
-   (c) ~5000 small kernels per step (RMSNorm as ~10 eager ops x4 per
-   layer, quant passes, casts): fused kernels must stay bit-identical to
-   the eager ops to keep the oracle agreement.
-   (d) tile GEMM efficiency at M=128-512; prefill: ~70% of a chunk outside
-   the GEMMs (attention is now 414 + 43 ms of a 2048-token chunk at 40k).
-
+1. Optimization toward the targets (none met: W1 C32@44k 218-238 tok/s at
+   NS=3 against 1000; step 0.33-0.37 s). Known pieces at C32@44k: q4
+   verify attention on 13 layers 8.3 ms per layer-call (108 ms a step; no
+   split-KV for verify batches, dequantization-bound inner loop), sliding
+   layers 0.3 ms, GEMMs at M=128 ~78 ms, drafter 20-30 ms, small kernels
+   ~18 ms, collectives ~8 ms. Re-profile the forward at C32@44k now that
+   the window is back (SPEC=0 all-q4 was 288 ms of forward graph).
+   Then: q4 attention split-KV + cheaper dequantization; ~5000 small
+   kernels per step (RMSNorm as ~10 eager ops x4 per layer, quant passes,
+   casts) with fused kernels bit-identical to the eager ops; tile GEMM at
+   M=128-512; prefill 1173-1304 tok/s against a 3.4k GEMM bound (attention
+   now cheap in a chunk: the rest is unattributed).
 2. The all-gather row-amax exchange degraded TP4 outputs and is kept only
    as the A/B switch (VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1); not
    root-caused. Other tensor_model_parallel_all_gather uses on this stack
    are worth the same A/B.
+3. Harness: bench_hy4_workloads refuses an existing --output directory
+   (move old runs aside first; a rerun into the same directory silently
+   re-reads the old measurement.json).
 
