@@ -59,3 +59,10 @@ author and committer attribution for the commits carrying that work, in
 int8-vllm and in the sibling int8-aiter repository (the user's upstream tuning
 commits integrated onto its main). It does not approve contact details in file
 content, local account paths, or any other disclosure.
+
+On 2026-12-19 the user directed full implementation of the Muse Glimmer 1.5
+INT4 recipe plan (`glimmer15`), whose completion is defined as pushing to main
+in int8-vllm and the sibling int8-aiter repository. This approves the
+configured Git name and email as author and committer attribution for the
+commits carrying that work, in both repositories. It does not approve contact
+details in file content, local account paths, or any other disclosure.
