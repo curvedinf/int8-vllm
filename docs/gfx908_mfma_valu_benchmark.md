@@ -502,7 +502,7 @@ i/cy/CU 1.0 = one wave-instruction per cycle per CU (64 lanes). The int TOPS col
 | down N=6656 K=4992 | 13.9 TOPS / 437 GB/s / splitK=0 | 42.2 TOPS / 176 GB/s / splitK=0 | 59.2 TOPS / 74 GB/s / splitK=0 | 66.0 TOPS / 34 GB/s / splitK=0 | 65.2 TOPS / 22 GB/s / splitK=0 |
 | lm_head N=50512 K=6656 | 10.1 TOPS / 318 GB/s / splitK=0 | 43.1 TOPS / 175 GB/s / splitK=0 | 62.8 TOPS / 71 GB/s / splitK=0 | 66.5 TOPS / 27 GB/s / splitK=0 | 65.4 TOPS / 14 GB/s / splitK=0 |
 
-Every best row is `splitK=0`: the CK kernel set has no split-K kernel that wins on these shapes, so tuning lifts large-M int8 to 65-71 TOPS and mid-M by up to 2.5x but leaves the small-M weight-streaming problem in place. See [gfx908_w4a8_gemm_report.md](gfx908_w4a8_gemm_report.md) for the Muse Glimmer 1.5 W4A8 kernel built on these measurements.
+Every best row is `splitK=0`: the CK kernel set has no split-K kernel that wins on these shapes, so tuning lifts large-M int8 to 65-71 TOPS and mid-M by up to 2.5x but leaves the small-M weight-streaming problem in place. Rebuilt and re-measured under sustained load, the tuned `gemm_a8w8_CK` is 1.01-2.76x faster than untuned (median 1.33x over 25 pairs; table in [gfx908_w4a8_gemm_report.md](gfx908_w4a8_gemm_report.md)), which also covers the Muse Glimmer 1.5 W4A8 kernel built on these measurements.
 
 **What the library numbers say.**
 

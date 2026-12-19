@@ -77,9 +77,24 @@ Tuned results (tuner's own timing, appended to `aiter/configs/a8w8_tuned_gemm.cs
 
 Every best row is `splitK=0`: the CK kernel set has no split-K kernel that wins on these shapes,
 so tuning lifts large-M int8 to 65-71 TOPS and mid-M by up to 2.5x but leaves the small-M
-bandwidth problem (160-440 GB/s) in place. The C++ dispatch table is compiled into the JIT
-module, so the rows take effect after the module rebuilds (`AITER_REBUILD=1`, or a new
-`AITER_JIT_DIR`).
+bandwidth problem (160-440 GB/s) in place.
+
+Verified with the JIT modules rebuilt from the updated table in a scratch `AITER_JIT_DIR`
+(ninja and the ROCm build environment on PATH; 17 minutes for `module_gemm_a8w8`), same
+benchmark as the untuned rows above, GPU 3 against the untuned GPU 1/GPU 2 measurements:
+
+| Shape | M=32 | M=128 | M=512 | M=2048 | M=8192 |
+|---|---|---|---|---|---|
+| qkv | 13.0 TOPS (1.33x) | 31.8 (2.76x) | 50.7 (1.40x) | 63.4 (1.51x) | 65.3 (1.29x) |
+| o_proj | 20.8 (1.32x) | 37.1 (1.16x) | 51.5 (1.22x) | 55.0 (1.21x) | 54.5 (1.23x) |
+| gate_up | 21.2 (1.73x) | 45.2 (1.19x) | 66.0 (1.37x) | 73.7 (1.40x) | 51.3 (1.01x) |
+| down | 19.4 (1.69x) | 39.9 (1.18x) | 62.1 (1.33x) | 70.7 (1.36x) | 65.3 (1.28x) |
+| lm_head | 19.8 (1.72x) | 46.8 (1.27x) | 68.9 (1.47x) | 72.5 (1.38x) | 71.0 (1.70x) |
+
+Median 1.33x over the 25 pairs, minimum 1.01x. The near-flat row is a caveat about the tuner:
+it times each candidate in short bursts, so at gate_up M=8192 it picks a kernel that then runs at
+491 MHz under sustained load at the cap. Candidates for the hot shapes should be re-timed under
+sustained load before the choice is trusted. M=32 stays at 160-280 GB/s everywhere.
 
 No installed library implements packed int4 weights with per-group scales, so the Glimmer GEMM
 has to be written for gfx908 whatever the state of rocBLAS.
