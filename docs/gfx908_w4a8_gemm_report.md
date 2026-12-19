@@ -389,6 +389,36 @@ previous four-card server, which is the K/V change on 39 layers. The one-card or
 comparison above predates this fix and used the same attention on both servers, so it says what
 it said about the linear kernels.
 
+**The q4 attention kernel.** Its compiled main loop: 2,019 instructions per wavefront per
+32-token tile, 40 of them MFMA. The rest is address arithmetic and nibble extraction for six
+gathered loads (~380), masked-load selects and ordered compares (~215), the dequantization
+arithmetic (~250), and layout conversions through LDS; 88k tile visits per call at 32 x 4 rows
+and 44k put that at ~0.8 G wavefront-instructions against an issue capacity near 0.1 G per
+millisecond. Hence 7.5 ms per layer-call whatever the KV splits (16-128 are equal; one sequence
+alone takes 0.25 ms) and only 5-7% from loop pipelining. The tiled kernel keeps the arithmetic
+and changes how a tile is fed: the 64 B of codes of a token are loaded as one row in the
+cache's own order and the dot takes the transpose; the four per-token group values of scale and
+offset are loaded once and broadcast instead of gathered four times; bf16((c + o) * s) is one
+fma (bf16(fma(c, s, o * s)): c * s and o * s are exact in FP32 and both round the same exact
+product once); full tiles load unmasked; and a tile that ends before the block's first query
+position takes no causal mask. Per layer-call:
+
+| shape | first kernel | tiled, 32-token tile (default) | tiled, 64-token tile (opt-in) |
+|---|---|---|---|
+| decode, 32 x 1 rows at 44k | 4.19 ms | 3.17 ms | 2.72 ms |
+| verify, 32 x 4 rows at 44k | 8.50 ms | 6.55 ms | 5.61 ms |
+| prefill chunk of 2048 at 40k | 35.5 ms | 27.8 ms | 24.1 ms |
+
+At the default tile the output is the first kernel's or its BF16 neighbour (one output in
+45,056 on a test case: only the softmax normalizer's summation order changes). At the
+64-token tile the online softmax rescales at other points and attention outputs move by up to
+3e-3 of the largest one, so that tile is `VLLM_Q4_ATTN_TILE=64`, not the default.
+End to end at TP4 the default kernel leaves the top-1 the same at all 369 shared probe
+positions, keeps 7 of 8 continuations and moves shared-prefix token logprobs by a mean of
+0.0027 (max 0.16). For scale, Meta's split-K rounding on the one-card server, kept as the
+reference design, moves them by a mean of 0.023 (max 0.45) and diverges 4 of 8 continuations.
+Served, W1 C32 at 44k went from 218-238 to 252-284 tok/s.
+
 ## What this means for the targets
 
 The targets were decode above 1000 tok/s aggregate at 40k context and C32, and prefill above
@@ -397,15 +427,17 @@ The targets were decode above 1000 tok/s aggregate at 40k context and C32, and p
 Served, TP4, recipe sampling (temperature 1.0, top-p 0.95, top-k 20), three repeats per boot,
 with the checkpoint's K/V (13 global layers q4, 39 sliding-window layers BF16 and windowed;
 `agents/tmp/glimmer15/ns_w1.sh` with `NSV=3` and `NSV=7`; corpus `manifest_c32.json`, sha256
-`44da643d…`):
+`44da643d…`; NS=3 re-measured after the attention kernel change):
 
-| Workload | NS=3 (the default) | NS=7 |
+| Workload | NS=3 (the default), tiled attention kernel | NS=7 (first attention kernel) |
 |---|---|---|
-| W1 C32, shared 44k prefix: decode / step / tokens per step | **218-238 tok/s** / 0.33-0.37 s / 2.5 | 141-170 / 0.55-0.64 s / 2.9 |
-| W1 C32 request time p50 / p95, TTFT p50 | 37-39 / 39-42 s, 2.9-3.3 s | 51-59 / 54-63 s, 3.2-3.5 s |
-| W1 C12, shared 22k prefix: decode / step | **188-207 tok/s** / 0.15-0.17 s | 159-188 / 0.23-0.26 s |
-| W1 C12 request time p50, TTFT p50 | 16-18 s, 1.4-1.6 s | 19-21 s, 1.4-1.6 s |
-| W2 C12, cold 2k prompts: decode / tokens per step | 274-300 tok/s / 3.1 | 330-354 / 4.6 |
+| W1 C32, shared 44k prefix: decode / step / tokens per step | **252-284 tok/s** / 0.29-0.32 s / 2.5 | 141-170 / 0.55-0.64 s / 2.9 |
+| W1 C32 request time p50 / p95, TTFT p50 | 33-35 / 35-37 s, 2.7-2.8 s | 51-59 / 54-63 s, 3.2-3.5 s |
+| W1 C12, shared 22k prefix: decode / step | **205-225 tok/s** / 0.14-0.16 s | 159-188 / 0.23-0.26 s |
+| W1 C12 request time p50, TTFT p50 | 16-19 s, 1.2-1.3 s | 19-21 s, 1.4-1.6 s |
+| W2 C12, cold 2k prompts: decode / tokens per step | 297-328 tok/s / 3.1 | 330-354 / 4.6 |
+
+With the first attention kernel the NS=3 column read 218-238 and 188-207 tok/s and W2 274-300.
 
 Under sampling the per-position acceptance is `[0.69, 0.47, 0.30, 0.19, 0.14, 0.11, 0.09, …]`
 at every NS: the drafter is the same, and each dropped position mostly removes verify rows from
@@ -413,29 +445,29 @@ the step, so W1 improves as NS falls and cold short prompts with high acceptance
 NS=7. The procedure's acceptance gate (reject if W1 acceptance drops by 0.10) read literally
 flags any NS below 15; it was written for changes that hurt the drafter, which this is not.
 
-- **Decode at 40k x C32 is 218-238 tok/s at NS=3: a 0.35 s step, now accounted for.** With
-  the step profiler on (W1 C32 at 44k, 1,024 output tokens): the target's forward graph
-  replays in ~280 ms and the drafter's proposal takes 27 ms of GPU time; every CPU phase is
-  under 2 ms. The kernels measured at these shapes sum to about the same: the q4 verify
-  attention on the 13 global layers 7.5 ms per layer-call (97 ms), the windowed layers 12 ms,
-  the GEMMs at M = 128 about 78 ms, small kernels ~18 ms, collectives ~8 ms, verify logits
-  the rest. The q4 kernel is bound by per-tile work, not by parallelism: 32 x 4 verify rows
-  at 44k take 7.5 ms per layer-call at 16 to 64 KV splits (12.1 ms unsplit) while one sequence
-  alone takes 0.25 ms, and wider query tiles make it slower (2,048 rows per program: 2x at
-  44k). A faster kernel is new work, not a launch setting; at 10x it would save ~85 ms a step
-  here (about 300 tok/s), and the GEMMs at M = 128 would then be the largest piece.
+- **Decode at 40k x C32 is 252-284 tok/s at NS=3: a 0.3 s step.** With the step profiler on
+  before the attention kernel change (W1 C32 at 44k, 1,024 output tokens) the target's forward
+  graph replayed in ~280 ms and the drafter's proposal took 27 ms of GPU time; every CPU phase
+  was under 2 ms, and the kernels measured at those shapes summed to about the same. The q4
+  attention on the 13 global layers was the largest piece: 7.5 ms per layer-call for 32 x 4
+  verify rows at 44k, 97 ms a step. Its compiled loop was issue-bound: 2,019 instructions per
+  wavefront per 32-token tile, 40 of them MFMA, the rest address arithmetic for six gathered
+  loads, masked-load selects and layout conversions; KV splits (16-128, all equal) and loop
+  pipelining (5-7%) could not touch that. The tiled kernel (below) cuts it to 6.5 ms per
+  layer-call at the default tile; the step is now 0.29-0.32 s. Next there: the GEMMs at M = 128
+  (about 78 ms), small kernels (~18 ms) and the same kernel at a wider tile (opt-in).
 - **Decode at short context is bounded by the step, not by acceptance.** Without the drafter a
   step is 37 ms for one stream and 76 ms at C32 (422 tok/s on predictable text), after the
   row-amax exchange. A 1000 tok/s aggregate at C32 needs a 32 ms step at 1 token per stream, or
   62 ms at 2 tokens: the five GEMMs alone are 23 ms at this power cap (the streaming kernel
   reads 3.2 GB per rank per step at 37-51% of the card's sustained 502 GB/s), and ~5,000 small
   kernels and four collectives per layer take another ~30 ms.
-- **Prefill is 1173-1304 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
+- **Prefill is 1253-1435 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
   GFLOP per token over four cards at the tile kernel's measured 43.6 TOPS each) and a raw
   int8 MFMA ceiling of 7.3k tok/s at the sustained 94 TOPS per card. 10k tok/s is above the
-  raw rate. The gap to 3.4k is not yet attributed: after the attention launch fix and the
-  windowed layers, both attention kernels are cheap in a chunk (414 + 43 ms of a 2048-token
-  chunk at 40k), so most of what remains is outside the GEMMs and the attention.
+  raw rate. The gap to 3.4k is not yet attributed: after the attention launch fix, the windowed
+  layers and the tiled kernel, both attention kernels are cheap in a chunk (361 + 43 ms of a
+  2048-token chunk at 40k), so most of what remains is outside the GEMMs and the attention.
 
 The kernels are the fastest known for their shapes on this card and the numerics are Meta's;
 the remaining work is in the step around them: the dequantization-bound q4 attention and its

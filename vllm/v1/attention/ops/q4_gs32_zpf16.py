@@ -248,7 +248,7 @@ def _dequant_stream(codes, scales, offsets):
 
 
 @triton.jit
-def _attn_q4_gs32(
+def _attn_q4_gs32_v1(
     output_ptr,
     segm_output_ptr,
     segm_max_ptr,
@@ -521,6 +521,520 @@ def _attn_q4_gs32(
         tl.store(output_ptr + out_base + offs_s1[None, :], acc_s1, mask=out_mask)
 
 
+# ----------------------------------------------------------------------
+# Read path 2: the same attention with tile-shaped loads. The first kernel
+# executes ~2,000 instructions per wavefront per 32-token tile, 40 of them
+# MFMA: issue-bound in address math, masked loads and layout conversions.
+# This one keeps the arithmetic (bit for bit at TILE 32 up to the order of the
+# softmax normalizer's sum) and changes how the tile is fed:
+#  - the 64 B of codes of a token are loaded as one row ([TILE, PACKED], the
+#    cache's own order); the dot takes the transpose;
+#  - the four per-token group values of scale and offset are loaded as a
+#    [TILE, 4] tile and broadcast, not gathered four times into [TILE, PACKED];
+#  - bf16((c + o) * s) as fma(c, s, o * s): c * s and o * s are exact in FP32
+#    and both forms round the same exact product once;
+#  - a full tile loads unmasked, and a tile that ends before the block's first
+#    query position takes no causal mask (every earlier tile is fully visible).
+# At TILE 32 and 4 warps: 3.2 ms against 4.2 for 32 x 1 rows at 44k, 6.5
+# against 8.5 for 32 x 4 rows, 28 against 36 ms for a 2048-token chunk at 40k;
+# at TILE 64: 2.7, 5.6 and 24 ms.
+# ----------------------------------------------------------------------
+
+
+@triton.jit
+def _dq_bf16(c, s, os_):
+    """``bf16((c + o) * s)`` from ``c``, ``s`` and ``o * s``."""
+    return tl.fma(c.to(tl.float32), s, os_).to(tl.bfloat16)
+
+
+@triton.jit
+def _group_loads(ptr, tok, mask, full: tl.constexpr, grp4):
+    """The four per-token group values as a [TILE, 4] tile."""
+    if full:
+        return tl.load(ptr + tok[:, None] + grp4[None, :])
+    else:
+        return tl.load(
+            ptr + tok[:, None] + grp4[None, :], mask=mask[:, None], other=0.0
+        )
+
+
+@triton.jit
+def _q4_tile(
+    j,
+    full: tl.constexpr,
+    safe: tl.constexpr,
+    acc_s0,
+    acc_s1,
+    M,
+    L,
+    Q_s0,
+    Q_s1,
+    query_pos,
+    query_mask_0,
+    query_mask_1,
+    context_len,
+    seq_idx,
+    seq_len,
+    max_seq_prefix_len,
+    scale,
+    k_codes_ptr,
+    k_scales_ptr,
+    k_offsets_ptr,
+    v_codes_ptr,
+    v_scales_ptr,
+    v_offsets_ptr,
+    block_tables_ptr,
+    block_table_offset,
+    kv_head_idx,
+    stride_kc_blk,
+    stride_kc_slot,
+    stride_kc_head,
+    stride_ks_blk,
+    stride_ks_slot,
+    stride_ks_head,
+    stride_ko_blk,
+    stride_ko_slot,
+    stride_ko_head,
+    stride_vc_blk,
+    stride_vc_slot,
+    stride_vc_head,
+    stride_vs_blk,
+    stride_vs_slot,
+    stride_vs_head,
+    stride_vo_blk,
+    stride_vo_slot,
+    stride_vo_head,
+    TILE_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    GROUP: tl.constexpr,
+    PACKED: tl.constexpr,
+):
+    offs_t = tl.arange(0, TILE_SIZE)
+    offs_p = tl.arange(0, PACKED)
+    grp4 = tl.arange(0, 4)
+    seq_offset = j * TILE_SIZE + offs_t
+    tile_mask = seq_offset < max_seq_prefix_len
+    physical_block_idx = tl.load(
+        block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+    ).to(tl.int64)
+    slot_in_blk = seq_offset % BLOCK_SIZE
+
+    # K: token-major tiles [TILE_SIZE, PACKED]; the dot takes the transpose.
+    k_tok = physical_block_idx * stride_kc_blk + slot_in_blk * stride_kc_slot
+    ks_tok = physical_block_idx * stride_ks_blk + slot_in_blk * stride_ks_slot
+    ko_tok = physical_block_idx * stride_ko_blk + slot_in_blk * stride_ko_slot
+    if full:
+        K_packed = tl.load(
+            k_codes_ptr
+            + kv_head_idx * stride_kc_head
+            + k_tok[:, None]
+            + offs_p[None, :]
+        )
+    else:
+        K_packed = tl.load(
+            k_codes_ptr
+            + kv_head_idx * stride_kc_head
+            + k_tok[:, None]
+            + offs_p[None, :],
+            mask=tile_mask[:, None],
+            other=0,
+        )
+    ks4 = _group_loads(
+        k_scales_ptr + kv_head_idx * stride_ks_head, ks_tok, tile_mask, full, grp4
+    ).to(tl.float32)
+    ko4 = _group_loads(
+        k_offsets_ptr + kv_head_idx * stride_ko_head, ko_tok, tile_mask, full, grp4
+    ).to(tl.float32)
+    k_scales = tl.reshape(
+        tl.broadcast_to(ks4[:, :, None], (TILE_SIZE, 4, GROUP // 2)),
+        (TILE_SIZE, PACKED),
+    )
+    k_os = tl.reshape(
+        tl.broadcast_to((ko4 * ks4)[:, :, None], (TILE_SIZE, 4, GROUP // 2)),
+        (TILE_SIZE, PACKED),
+    )
+    K_s0 = _dq_bf16(K_packed & 0xF, k_scales, k_os)
+    K_s1 = _dq_bf16(K_packed >> 4, k_scales, k_os)
+
+    v_tok = physical_block_idx * stride_vc_blk + slot_in_blk * stride_vc_slot
+    vs_tok = physical_block_idx * stride_vs_blk + slot_in_blk * stride_vs_slot
+    vo_tok = physical_block_idx * stride_vo_blk + slot_in_blk * stride_vo_slot
+    if full:
+        V_packed = tl.load(
+            v_codes_ptr
+            + kv_head_idx * stride_vc_head
+            + v_tok[:, None]
+            + offs_p[None, :]
+        )
+    else:
+        V_packed = tl.load(
+            v_codes_ptr
+            + kv_head_idx * stride_vc_head
+            + v_tok[:, None]
+            + offs_p[None, :],
+            mask=tile_mask[:, None],
+            other=0,
+        )
+    vs4 = _group_loads(
+        v_scales_ptr + kv_head_idx * stride_vs_head, vs_tok, tile_mask, full, grp4
+    ).to(tl.float32)
+    vo4 = _group_loads(
+        v_offsets_ptr + kv_head_idx * stride_vo_head, vo_tok, tile_mask, full, grp4
+    ).to(tl.float32)
+    v_scales = tl.reshape(
+        tl.broadcast_to(vs4[:, :, None], (TILE_SIZE, 4, GROUP // 2)),
+        (TILE_SIZE, PACKED),
+    )
+    v_os = tl.reshape(
+        tl.broadcast_to((vo4 * vs4)[:, :, None], (TILE_SIZE, 4, GROUP // 2)),
+        (TILE_SIZE, PACKED),
+    )
+    V_s0 = _dq_bf16(V_packed & 0xF, v_scales, v_os)
+    V_s1 = _dq_bf16(V_packed >> 4, v_scales, v_os)
+
+    S = scale * (tl.dot(Q_s0, tl.trans(K_s0)) + tl.dot(Q_s1, tl.trans(K_s1)))
+    if not safe:
+        # Only a tile that reaches the block's first query position needs the
+        # causal mask; every earlier tile is fully visible to all its rows.
+        query_abs_pos = context_len + query_pos[:, None]
+        seq_mask = compute_kv_seq_mask(
+            query_abs_pos, seq_offset, seq_idx, seq_len, None, 0, False, 0
+        )
+        S = tl.where(
+            query_mask_1[:, None] & query_mask_0[:, None] & seq_mask, S, float("-inf")
+        )
+    M, L, P, alpha = softmax_step(S, M, L)
+    acc_s0 = acc_s0 * alpha[:, None]
+    acc_s1 = acc_s1 * alpha[:, None]
+    P_bf16 = P.to(tl.bfloat16)
+    acc_s0 += tl.dot(P_bf16, V_s0)
+    acc_s1 += tl.dot(P_bf16, V_s1)
+    return acc_s0, acc_s1, M, L
+
+
+@triton.jit
+def _attn_q4_gs32_tiled(
+    output_ptr,
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    query_ptr,
+    k_codes_ptr,
+    k_scales_ptr,
+    k_offsets_ptr,
+    v_codes_ptr,
+    v_scales_ptr,
+    v_offsets_ptr,
+    block_tables_ptr,
+    seq_lens_ptr,
+    scale,
+    num_query_heads: tl.constexpr,
+    num_queries_per_kv: tl.constexpr,
+    block_table_stride: tl.int64,
+    query_stride_0: tl.int64,
+    query_stride_1: tl.int64,
+    output_stride_0: tl.int64,
+    output_stride_1: tl.int64,
+    BLOCK_SIZE: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
+    GROUP: tl.constexpr,
+    N_GROUPS: tl.constexpr,
+    PACKED: tl.constexpr,
+    stride_kc_blk: tl.int64,
+    stride_kc_slot: tl.int64,
+    stride_kc_head: tl.int64,
+    stride_ks_blk: tl.int64,
+    stride_ks_slot: tl.int64,
+    stride_ks_head: tl.int64,
+    stride_ko_blk: tl.int64,
+    stride_ko_slot: tl.int64,
+    stride_ko_head: tl.int64,
+    stride_vc_blk: tl.int64,
+    stride_vc_slot: tl.int64,
+    stride_vc_head: tl.int64,
+    stride_vs_blk: tl.int64,
+    stride_vs_slot: tl.int64,
+    stride_vs_head: tl.int64,
+    stride_vo_blk: tl.int64,
+    stride_vo_slot: tl.int64,
+    stride_vo_head: tl.int64,
+    query_start_len_ptr,
+    BLOCK_Q: tl.constexpr,
+    num_seqs: tl.int32,
+    BLOCK_M: tl.constexpr,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+    IS_3D: tl.constexpr,
+):
+    q_block_global_idx = tl.program_id(0)
+    kv_head_idx = tl.program_id(1)
+    segm_idx = tl.program_id(2) if IS_3D else 0
+
+    (
+        seq_idx,
+        q_block_local_idx,
+        cur_batch_in_all_start_index,
+        cur_batch_query_len,
+        seq_len,
+    ) = resolve_seq_and_query_len(
+        query_start_len_ptr, seq_lens_ptr, q_block_global_idx, num_seqs, BLOCK_Q
+    )
+    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
+        return
+    if IS_3D:
+        tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
+        if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
+            return
+    else:
+        tiles_per_segment = 0
+
+    offs_m = tl.arange(0, BLOCK_M)
+    query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
+    query_offset_0 = cur_batch_in_all_start_index + query_pos
+    query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
+    query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
+    query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
+    q_mask = query_mask_0[:, None] & query_mask_1[:, None]
+
+    # Split-Q: one stream per nibble. Packed byte j holds columns 2j (low)
+    # and 2j + 1 (high) of one group, j // 16.
+    offs_p = tl.arange(0, PACKED)
+    q_base = (
+        query_offset_0[:, None] * query_stride_0
+        + query_offset_1[:, None] * query_stride_1
+    )
+    Q_s0 = tl.load(query_ptr + q_base + 2 * offs_p[None, :], mask=q_mask, other=0.0)
+    Q_s1 = tl.load(query_ptr + q_base + 2 * offs_p[None, :] + 1, mask=q_mask, other=0.0)
+
+    block_table_offset = seq_idx * block_table_stride
+    M = init_softmax_M(
+        None, query_offset_1, query_mask_1, segm_idx, BLOCK_M, False, IS_3D
+    )
+    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    acc_s0 = tl.zeros([BLOCK_M, PACKED], dtype=tl.float32)
+    acc_s1 = tl.zeros([BLOCK_M, PACKED], dtype=tl.float32)
+    context_len = seq_len - cur_batch_query_len
+
+    loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
+        context_len,
+        seq_len,
+        cur_batch_query_len,
+        q_block_local_idx,
+        segm_idx,
+        tiles_per_segment,
+        TILE_SIZE,
+        BLOCK_M,
+        BLOCK_Q,
+        num_queries_per_kv,
+        0,
+        False,
+        IS_3D,
+    )
+
+    # Full tiles load unmasked: no per-element predicates or selects. Only a
+    # partial last tile of the segment (its end past the bound) keeps the mask.
+    full_hi = loop_hi
+    if (loop_hi - 1) * TILE_SIZE + TILE_SIZE > max_seq_prefix_len:
+        full_hi = loop_hi - 1
+    # Tiles that end before the block's first query position are fully
+    # visible to every row: no causal mask.
+    first_pos = context_len + q_block_local_idx * BLOCK_Q
+    safe_hi = tl.minimum((first_pos + 1) // TILE_SIZE, full_hi)
+    for j in range(loop_lo, safe_hi):
+        acc_s0, acc_s1, M, L = _q4_tile(
+            j,
+            True,
+            True,
+            acc_s0,
+            acc_s1,
+            M,
+            L,
+            Q_s0,
+            Q_s1,
+            query_pos,
+            query_mask_0,
+            query_mask_1,
+            context_len,
+            seq_idx,
+            seq_len,
+            max_seq_prefix_len,
+            scale,
+            k_codes_ptr,
+            k_scales_ptr,
+            k_offsets_ptr,
+            v_codes_ptr,
+            v_scales_ptr,
+            v_offsets_ptr,
+            block_tables_ptr,
+            block_table_offset,
+            kv_head_idx,
+            stride_kc_blk,
+            stride_kc_slot,
+            stride_kc_head,
+            stride_ks_blk,
+            stride_ks_slot,
+            stride_ks_head,
+            stride_ko_blk,
+            stride_ko_slot,
+            stride_ko_head,
+            stride_vc_blk,
+            stride_vc_slot,
+            stride_vc_head,
+            stride_vs_blk,
+            stride_vs_slot,
+            stride_vs_head,
+            stride_vo_blk,
+            stride_vo_slot,
+            stride_vo_head,
+            TILE_SIZE=TILE_SIZE,
+            BLOCK_SIZE=BLOCK_SIZE,
+            GROUP=GROUP,
+            PACKED=PACKED,
+        )
+    for j in range(safe_hi, full_hi):
+        acc_s0, acc_s1, M, L = _q4_tile(
+            j,
+            True,
+            False,
+            acc_s0,
+            acc_s1,
+            M,
+            L,
+            Q_s0,
+            Q_s1,
+            query_pos,
+            query_mask_0,
+            query_mask_1,
+            context_len,
+            seq_idx,
+            seq_len,
+            max_seq_prefix_len,
+            scale,
+            k_codes_ptr,
+            k_scales_ptr,
+            k_offsets_ptr,
+            v_codes_ptr,
+            v_scales_ptr,
+            v_offsets_ptr,
+            block_tables_ptr,
+            block_table_offset,
+            kv_head_idx,
+            stride_kc_blk,
+            stride_kc_slot,
+            stride_kc_head,
+            stride_ks_blk,
+            stride_ks_slot,
+            stride_ks_head,
+            stride_ko_blk,
+            stride_ko_slot,
+            stride_ko_head,
+            stride_vc_blk,
+            stride_vc_slot,
+            stride_vc_head,
+            stride_vs_blk,
+            stride_vs_slot,
+            stride_vs_head,
+            stride_vo_blk,
+            stride_vo_slot,
+            stride_vo_head,
+            TILE_SIZE=TILE_SIZE,
+            BLOCK_SIZE=BLOCK_SIZE,
+            GROUP=GROUP,
+            PACKED=PACKED,
+        )
+    if full_hi != loop_hi:
+        acc_s0, acc_s1, M, L = _q4_tile(
+            loop_hi - 1,
+            False,
+            False,
+            acc_s0,
+            acc_s1,
+            M,
+            L,
+            Q_s0,
+            Q_s1,
+            query_pos,
+            query_mask_0,
+            query_mask_1,
+            context_len,
+            seq_idx,
+            seq_len,
+            max_seq_prefix_len,
+            scale,
+            k_codes_ptr,
+            k_scales_ptr,
+            k_offsets_ptr,
+            v_codes_ptr,
+            v_scales_ptr,
+            v_offsets_ptr,
+            block_tables_ptr,
+            block_table_offset,
+            kv_head_idx,
+            stride_kc_blk,
+            stride_kc_slot,
+            stride_kc_head,
+            stride_ks_blk,
+            stride_ks_slot,
+            stride_ks_head,
+            stride_ko_blk,
+            stride_ko_slot,
+            stride_ko_head,
+            stride_vc_blk,
+            stride_vc_slot,
+            stride_vc_head,
+            stride_vs_blk,
+            stride_vs_slot,
+            stride_vs_head,
+            stride_vo_blk,
+            stride_vo_slot,
+            stride_vo_head,
+            TILE_SIZE=TILE_SIZE,
+            BLOCK_SIZE=BLOCK_SIZE,
+            GROUP=GROUP,
+            PACKED=PACKED,
+        )
+    out_mask = query_mask_0[:, None] & query_mask_1[:, None]
+    if IS_3D:
+        segm_base = (
+            query_offset_0[:, None].to(tl.int64)
+            * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+            + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+            + segm_idx * HEAD_SIZE_PADDED
+        )
+        tl.store(
+            segm_output_ptr + segm_base + 2 * offs_p[None, :], acc_s0, mask=out_mask
+        )
+        tl.store(
+            segm_output_ptr + segm_base + 2 * offs_p[None, :] + 1, acc_s1, mask=out_mask
+        )
+        store_segm_reduce_scalars(
+            segm_max_ptr,
+            segm_expsum_ptr,
+            query_offset_0,
+            query_offset_1,
+            segm_idx,
+            M,
+            L,
+            query_mask_0,
+            query_mask_1,
+            num_query_heads,
+            NUM_SEGMENTS_PER_SEQ,
+        )
+    else:
+        acc_s0 = acc_s0 / L[:, None]
+        acc_s1 = acc_s1 / L[:, None]
+        out_base = (
+            query_offset_0[:, None] * output_stride_0
+            + query_offset_1[:, None] * output_stride_1
+        )
+        tl.store(output_ptr + out_base + 2 * offs_p[None, :], acc_s0, mask=out_mask)
+        tl.store(output_ptr + out_base + 2 * offs_p[None, :] + 1, acc_s1, mask=out_mask)
+
+
+_KERNELS = {"tiled": _attn_q4_gs32_tiled, "v1": _attn_q4_gs32_v1}
+
+
 def unified_attention_q4_gs32(
     q: torch.Tensor,
     k_codes: torch.Tensor,
@@ -582,9 +1096,24 @@ def unified_attention_q4_gs32(
             BLOCK_M = max(16, int(blockm))
             BLOCK_Q = BLOCK_M // num_queries_per_kv
             num_warps = 8 if BLOCK_M > 16 else 4
+    # ``_attn_q4_gs32_tiled`` (the default) runs 4 warps at every shape.
+    # TILE 32 leaves its outputs within one BF16 unit of the first kernel's;
+    # TILE 64 is another 13-15% faster but the online softmax then rescales
+    # at other points, which moves attention outputs by up to 3e-3 of the
+    # largest one (``VLLM_Q4_ATTN_TILE=64`` opts in).
+    # ``VLLM_Q4_ATTN_KERNEL=v1`` keeps the first kernel with the generic tile
+    # (A/B runs).
+    kernel = _KERNELS.get(
+        os.environ.get("VLLM_Q4_ATTN_KERNEL", "tiled"), _KERNELS["tiled"]
+    )
+    if kernel is _attn_q4_gs32_tiled:
+        num_warps = 4
+        tile = int(os.environ.get("VLLM_Q4_ATTN_TILE", "32"))
+        tile_prefill = tile_decode = tile
+    else:
+        tile_prefill = _get_tile_size(head_size, 0, q.element_size(), is_prefill=True)
+        tile_decode = _get_tile_size(head_size, 0, q.element_size(), is_prefill=False)
     total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
-    tile_prefill = _get_tile_size(head_size, 0, q.element_size(), is_prefill=True)
-    tile_decode = _get_tile_size(head_size, 0, q.element_size(), is_prefill=False)
 
     use_3d = not (
         seq_threshold_3D is None
@@ -608,7 +1137,7 @@ def unified_attention_q4_gs32(
         grid = (total_num_q_blocks, num_kv_heads)
         tile_size = tile_prefill
 
-    _attn_q4_gs32[grid](
+    kernel[grid](
         output_ptr=out,
         segm_output_ptr=segm_output_ptr,
         segm_max_ptr=segm_max_ptr,

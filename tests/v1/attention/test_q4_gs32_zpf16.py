@@ -194,11 +194,130 @@ def test_rows_per_program_levers_stay_within_the_reference_bound(monkeypatch, bl
     assert worst < 2**-6, worst
 
 
+@pytest.mark.parametrize("kernel", ["tiled", "v1"])
+@pytest.mark.parametrize("tile", [None, "32", "64", "128"])
+def test_attention_kernel_choice_stays_within_the_reference_bound(
+    monkeypatch, kernel, tile
+):
+    """``VLLM_Q4_ATTN_KERNEL`` selects the implementation: ``tiled`` (the
+    default; tile-shaped loads, one-fma dequantization, no mask on fully
+    visible tiles) or ``v1`` (the first kernel). Both stay within the
+    reference bound at every tile ``VLLM_Q4_ATTN_TILE`` allows."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    monkeypatch.setenv("VLLM_Q4_ATTN_KERNEL", kernel)
+    if tile is None:
+        monkeypatch.delenv("VLLM_Q4_ATTN_TILE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_Q4_ATTN_TILE", tile)
+    worst = _attention_case(
+        "cuda", [1, 17, 200, 33, 1025], [1, 17, 200, 33, 4], 16, 128, True, 5
+    )
+    assert worst < 2**-6, worst
+    worst = _attention_case("cuda", [129, 4096], [129, 1024], 16, 128, False, 6)
+    assert worst < 2**-6, worst
+
+
+def test_tiled_kernel_agrees_with_the_first_kernel_to_one_bf16_unit(monkeypatch):
+    """The two kernels attend over the same bf16 K/V; at the default tile only
+    the order of the softmax normalizer's sum differs, so an output either is
+    the same BF16 value or its neighbour."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    outs = []
+    for kernel in ("v1", "tiled"):
+        monkeypatch.setenv("VLLM_Q4_ATTN_KERNEL", kernel)
+        monkeypatch.delenv("VLLM_Q4_ATTN_TILE", raising=False)
+        outs.append(
+            _capture("cuda", [1, 300, 4096, 77], [1, 4, 1, 16], 16, 128, True, 8)
+        )
+    a, b = outs
+    differing = a != b
+    assert differing.any()  # the sum order does differ; this pins how much
+    assert differing.sum().item() < a.numel() // 1000
+    x, y = a[differing], b[differing]
+    assert (torch.nextafter(x, y) == y).all() and (torch.nextafter(y, x) == x).all()
+
+
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_write_kernel_is_fractional_q4_qdq(block_size):
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     _write_and_compare("cuda", 300, block_size, 0)
+
+
+def _capture(device, seq_lens, q_lens, num_heads, block_size, use_3d, seed):
+    """The attention kernel's output for a case (see ``_attention_case``)."""
+    from vllm.v1.attention.ops.q4_gs32_zpf16 import (
+        cache_views,
+        reshape_and_cache_q4_gs32,
+        unified_attention_q4_gs32,
+    )
+
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    num_kv_heads = 2
+    total_kv, total_q = sum(seq_lens), sum(q_lens)
+    key = (
+        (torch.randn(total_kv, num_kv_heads, HEAD, generator=g) * 2)
+        .bfloat16()
+        .to(device)
+    )
+    value = (
+        (torch.randn(total_kv, num_kv_heads, HEAD, generator=g) * 2)
+        .bfloat16()
+        .to(device)
+    )
+    cache = _make_cache(
+        total_kv // block_size + len(seq_lens) + 2, num_kv_heads, block_size, device
+    )
+    views = cache_views(cache, HEAD)
+    slot_mapping, block_table, starts = [], [], []
+    slot = 0
+    for n in seq_lens:
+        nblocks = (n + block_size - 1) // block_size
+        first = slot // block_size
+        block_table.append(list(range(first, first + nblocks)))
+        starts.append(slot)
+        slot_mapping.extend(range(slot, slot + n))
+        slot += nblocks * block_size
+    slot_mapping = torch.tensor(slot_mapping, dtype=torch.int64, device=device)
+    max_blocks = max(len(b) for b in block_table)
+    block_table = torch.tensor(
+        [b + [0] * (max_blocks - len(b)) for b in block_table],
+        dtype=torch.int32,
+        device=device,
+    )
+    reshape_and_cache_q4_gs32(key, value, *views, slot_mapping)
+    q = torch.randn(total_q, num_heads, HEAD, generator=g).bfloat16().to(device)
+    out = torch.empty_like(q)
+    cu = torch.tensor(
+        [0] + list(torch.tensor(q_lens).cumsum(0)), dtype=torch.int32, device=device
+    )
+    seqused = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    splits = 8
+    unified_attention_q4_gs32(
+        q,
+        *views,
+        out,
+        cu_seqlens_q=cu,
+        max_seqlen_q=max(q_lens),
+        seqused_k=seqused,
+        softmax_scale=HEAD**-0.5,
+        block_table=block_table,
+        seq_threshold_3D=256,
+        num_par_softmax_segments=splits,
+        softmax_segm_output=torch.empty(
+            (total_q, num_heads, splits, HEAD), dtype=torch.float32, device=device
+        ),
+        softmax_segm_max=torch.empty(
+            (total_q, num_heads, splits), dtype=torch.float32, device=device
+        ),
+        softmax_segm_expsum=torch.empty(
+            (total_q, num_heads, splits), dtype=torch.float32, device=device
+        ),
+    )
+    torch.cuda.synchronize()
+    return out.clone()
 
 
 def _attention_case(device, seq_lens, q_lens, num_heads, block_size, use_3d, seed):
