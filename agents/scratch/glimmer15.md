@@ -5,22 +5,31 @@ assistant `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` on 4x MI100 as
 `MI100_RECIPE=glimmer15` (API model id `muse-glimmer-1.5-30b-int4`), with
 4-GPU XGMI, 4-GPU PCIe, 3-GPU (PP3), 2-GPU and 1-GPU profiles, a compose file
 (`docker/mi100/compose.glimmer15.yaml`), a systemd unit and docs, and tuned
-kernels. Updated 2026-12-19.
+kernels. Updated 2026-12-19 (GEMM engine section added).
 
 ## Numeric contract (frozen, no exceptions)
 
 Every dtype stays as the checkpoint ships it; every quantize/dequantize is
-bit-identical to Meta's eager reference (`pytorch/executorch`,
+bit-identical to Meta's reference (`pytorch/executorch`,
 `examples/models/muse-glimmer`: `model/torchao_8da4w_reference.py`,
 `model/model.py::fractional_q4_qdq`, `model/dflash2.py`), ported in
 `vllm/model_executor/layers/quantization/fractional_q4/reference.py` (BSD-3,
-Meta). No dequantize-at-load, no int8-dot reformulation, no FP16, no
-`VLLM_GFX908_*` int8 lever, no int8 KV substitute, no retraining. The only
-permitted difference from the reference is GEMM / all-reduce summation order.
+Meta). No dequantize-at-load, no FP16, no `VLLM_GFX908_*` int8 lever, no int8
+KV substitute, no retraining. The only permitted difference from the
+reference is GEMM / all-reduce summation order.
+
+Target linears and lm_head duplicate Meta's *inference* kernels
+(`backends/cuda/triton/kernels/q4_zpf16_a8_*`), not the eager training
+reference (owner's correction, 2026-12-19): exact INT32 dot per 256-group on
+tensor cores, FP32 group math, BF16 output, accepted within Meta's own bound
+(`tests/test_q4_zpf16_a8_linear.py::check_linear`). The eager
+`_packed_linear` and the test-only `q4_zpf16_a8_fake_quant_linear` (BF16
+matmul) are not the target. The drafter stays W4A16 (BF16 operands), which is
+what GGUF inference does with the same codes.
 
 | Surface | Storage | Math |
 | --- | --- | --- |
-| Target linears (416), lm_head | uint4 + fp16 scale + fp16 offset, gs256 | weights `bf16((q+off)*s)`; activations `scale=fp16(amax*(1/127))` floor 2^-24, `codes=rtne(x/scale)` clamp +-127, `x=bf16(codes*scale)`; bf16 GEMM |
+| Target linears (416), lm_head | uint4 + fp16 scale + fp16 offset, gs256, Meta packed layout consumed as stored | activations `scale=fp16(amax*fp32(1/127))` floor 2^-24, `codes=clamp(rtne(x/scale), +-127)`; `y = a_scale * sum_g scale[n,g] * (dot_g(q,a) + offset[n,g] * asum_g[m])`, dot and asum exact int32, FP32 group math, BF16 out |
 | Drafter linears (36) | same | weights as above, activations bf16 untouched |
 | embed_tokens | same | row gather, `bf16((q+off)*s)` |
 | KV, 13 global NoPE layers | q4 + fp16 scale + fp16 offset, gs32 along head_dim, per token per KV head | `fractional_q4_qdq` on K (after k-norm) and V (after v-proj); attention reads `bf16(qdq)` |
@@ -61,24 +70,51 @@ Verified (unit + one-GPU tests):
 - Checkpoints at `~/models/Muse-Glimmer-1.5-30B-INT4` (15 GiB) and
   `...-assistant` (1.7 GiB), revisions `a40eef96` and `1966a87a`.
 
+Done since, uncommitted in the tree: KV `q4_gs32_zpf16` write kernel (exact
+`fractional_q4_qdq`) and read kernels in `vllm/v1/attention/ops/
+q4_gs32_zpf16.py` with `KVQuantMode`/`CacheDType` and the ROCm unified
+attention wiring (5 tests pass); `scripts/serve_recipe_glimmer15.sh`, the
+`glimmer15` case in `scripts/mi100-serve.sh`, `compose.glimmer15.yaml`,
+`vllm-glimmer15.service`; a single-GPU TP1 boot of the target with real
+weights (coherent greedy output).
+
+## GEMM engine (2026-12-19)
+
+Evidence and design notes: `docs/gfx908_mfma_valu_benchmark.md` (raw rates,
+all four cards, library tables, CK tuning) and `docs/gfx908_w4a8_gemm_report.md`
+(kernel prototype). Sources: `benchmarks/kernels/mi100_mfma_valu/`,
+`benchmarks/kernels/mi100_w4a8_qad/`; raw logs under
+`logs/gfx908_mfma_valu_bench/` (gitignored).
+
+- Hardware, measured: 94-101 raw int8 TOPS per card at the cap (GPU 2 slowest);
+  a wavefront runs one `32x32x8` MFMA per 64 cycles; one quad gives 16 VALU
+  wave-instructions per MFMA slot; per-lane strided global loads saturate
+  L2/HBM with partial lines.
+- Libraries at the Glimmer shapes: tuned CK int8 65-71 TOPS at large M, 160-440
+  GB/s at M<=32; nothing does packed int4 with group scales.
+- CK tuned rows for the 50 Glimmer shapes are appended in `int8-aiter`
+  `aiter/configs/a8w8_tuned_gemm.csv` (best is always `splitK=0`); the JIT
+  module must rebuild to use them.
+- `benchmarks/kernels/mi100_w4a8_qad/w4a8_gs256.hip`: correct against Meta's
+  bound in all ten cases, 39.5 TOPS at 8192x9984x6656 (42% MFMA). VALU-bound:
+  2,024 instructions per wavefront per group against ~760 budgeted
+  (accumulator moves and runtime selects). Compile-time selects (version 7)
+  were correct but slower at 256 VGPRs.
+
 Remaining, in order:
 
-1. KV `q4_gs32_zpf16`: new `KVQuantMode` + `CacheDType` entry, page layout
-   (80 B per token per head: 64 B codes + 4 fp16 scales + 4 fp16 offsets),
-   write kernel with exact `fractional_q4_qdq`, read path in
-   `vllm/v1/attention/ops/triton_unified_attention.py` (the per-token-head and
-   int8-block modes are the models to follow), per-layer selection (global
-   NoPE layers only) in `muse_glimmer.py`. `int4_per_token_head` is NOT the
-   same format (RHT + asymmetric zp, one scale per token-head).
-2. Boot on one GPU with real weights, then TP2 / TP4 XGMI / TP4 PCIe / PP3.
-3. Recipe deliverables: `scripts/serve_recipe_glimmer15.sh`, `glimmer15` case
-   in `scripts/mi100-serve.sh` (open the one-card profile), compose,
-   Dockerfile `AITER_REV`, `scripts/vllm-glimmer15.service`, docs, bench.
-4. Tuning: `GEMM-W4ZPF16` config JSONs for gfx908, kernel microbenchmarks,
-   ledger rows; ladder (battery 4/4, serving regression, E2E).
+1. Kernel: cut accumulator and select traffic without more registers (peel the
+   first k-step of a group; pick the activation half by address). Then the
+   unaligned `down_proj` shard (K=4992 = 19.5 groups; mask activation and
+   weight words outside the shard) and the M<=64 weight-streaming kernel.
+2. Wire into `FractionalQ4W4A8Config` (replace the BF16-operand
+   `gemm_w4_zpf16` for the target only) with an `int8_act_quant` kernel.
+3. Boot TP2 / TP4 XGMI / TP4 PCIe / PP3; docs, bench, ledger rows; ladder
+   (battery 4/4, serving regression, E2E); push both repos.
 
-Known facts for resumption: TP4 `down_proj` shard is 4992 columns (19.5
-groups; the kernel takes `k_offset` and the touched groups); `o_proj` shard is
-1024 (aligned). The target has 2 KV heads (TP4 duplicates the cache on pairs
-of ranks). PP3 has no precedent for multimodal + hybrid KV + DFlash.
-`/tmp/opencode` is root-owned and not writable; use `agents/tmp/`.
+Known facts for resumption: `o_proj` shard is 1024 (4 groups, aligned); the
+target has 2 KV heads (TP4 duplicates the cache on pairs of ranks). PP3 has no
+precedent for multimodal + hybrid KV + DFlash. `alignbit`'s shift is 5 bits (a
+shift of 32 reads as 0). `/tmp/opencode` is root-owned and not writable; use
+`agents/tmp/`. `pkill -f` on a pattern that appears in the invoking shell's
+command line kills that shell.
