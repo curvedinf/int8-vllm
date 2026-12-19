@@ -390,11 +390,17 @@ to 2.3. The procedure's acceptance gate (reject if W1 acceptance drops by 0.10) 
 would flag this; it was written for changes that hurt the drafter, which this is not. Cold
 short prompts with high acceptance (W2) run best at NS=7.
 
-- **Decode at 40k x C32 is 105 tok/s at NS=3: a 0.7 s step.** About 0.1 s is the short-context
-  step; the rest scales with context and is not yet profiled as a whole. Known pieces: the
-  verify batch's q4 attention has no split-KV path and costs 34-73 ms per layer-call for 32
-  verify rows at 40k (0.44-0.95 s over 13 layers at q_len 16; about half that at q_len 4),
-  and one request alone steps at 0.54-0.67 s at 40k of which that kernel is ~0.12 s.
+- **Decode at 40k x C32 is 105 tok/s at NS=3: a 0.7 s step, and most of it is not yet named.**
+  With the step profiler on, a W1 C32 step at 44k is 673 ms of GPU time spent inside the forward
+  and the drafter's proposal; every CPU phase is under 2 ms. The kernels measured at these
+  shapes account for about 270 ms: verify attention 120 ms (q4 global 108 ms for 32 x 4 rows at
+  44k, sliding-window 12 ms), the GEMMs at M = 128 about 78 ms, the drafter 20-30 ms, small
+  kernels ~18 ms, collectives ~8 ms. The other ~380 ms has no attribution yet: no kernel tracer
+  works on this stack. One request alone at 35k steps in 81 ms at NS=3 (forward graph 60.3 ms,
+  the same as at short context), so the cost grows with the batch as well as with the context.
+  At NS=15 (16 verify rows) one request at 40k stepped at 0.54-0.67 s: the q4 verify kernel is
+  9 ms per layer-call there (117 ms a step, no split-KV for q_len > 8), the sliding-window
+  kernel only 212 us; the rest is the same unattributed work.
 - **Decode at short context is bounded by the step, not by acceptance.** Without the drafter a
   step is 37 ms for one stream and 76 ms at C32 (422 tok/s on predictable text), after the
   row-amax exchange; with it at NS=15, 60-65 ms and 2.9-6.5 tokens per step. A 1000 tok/s

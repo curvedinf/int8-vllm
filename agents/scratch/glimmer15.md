@@ -260,16 +260,24 @@ scripts/bench_hy4_workloads.py through the interpreter. Never pkill/pgrep
 Remaining, in order:
 
 1. Optimization toward the targets (none met: W1 C32@44k 102-113 tok/s at
-   the NS=3 default against 1000): (a) the 40k step: one request alone
-   steps at 0.54-0.67 s at 40k of which the q4 verify kernel is ~0.12 s -
-   profile what else grows with context; the q4 attention needs a split-KV
-   path for verify batches (none for q_len > 8; the segment pool holds 256
-   rows) and cheaper dequantization (34-73 ms per layer-call for 32 verify
-   rows at 40k); (b) ~5000 small kernels per step (RMSNorm as ~10 eager
-   ops x4 per layer, quant passes, casts) - fused kernels must stay
-   bit-identical to the eager ops to keep the oracle agreement; (c) tile
-   GEMM efficiency at M=128-512; (d) prefill: ~70% of a chunk outside the
-   GEMMs.
+   the NS=3 default against 1000; single stream at 35k: 81 ms/step).
+   (a) The long-context step: at C32@44k/NS=3 a step is 673 ms of GPU time
+   in forward + proposal (CPU phases < 2 ms) of which kernels measured
+   standalone account for ~270 ms (verify attention 120: q4 108 + SW 12;
+   GEMMs at M=128 ~78; drafter 20-30; small kernels ~18; collectives ~8).
+   The other ~380 ms is unattributed; at NS=15 one request at 40k stepped
+   at 0.54-0.67 s (q4 verify kernel 117 ms of it), at NS=3 81 ms. Find it
+   by ablation (SPEC=0 at 44k with C32; VLLM_GLMIMMER_W4A8=0; EAGER=1 with
+   per-op events), since no tracer works here.
+   (b) q4 attention: split-KV for verify batches (none for q_len > 8; the
+   segment pool holds 256 rows) and cheaper dequantization (34-73 ms per
+   layer-call for 32 verify rows of 16 at 40k, 8.3 ms for rows of 4).
+   (c) ~5000 small kernels per step (RMSNorm as ~10 eager ops x4 per
+   layer, quant passes, casts): fused kernels must stay bit-identical to
+   the eager ops to keep the oracle agreement.
+   (d) tile GEMM efficiency at M=128-512; prefill: ~70% of a chunk outside
+   the GEMMs (attention is now 414 + 43 ms of a 2048-token chunk at 40k).
+
 2. The all-gather row-amax exchange degraded TP4 outputs and is kept only
    as the A/B switch (VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1); not
    root-caused. Other tensor_model_parallel_all_gather uses on this stack
