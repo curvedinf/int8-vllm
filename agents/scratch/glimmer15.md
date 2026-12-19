@@ -101,19 +101,177 @@ all four cards, library tables, CK tuning) and `docs/gfx908_w4a8_gemm_report.md`
   (accumulator moves and runtime selects). Compile-time selects (version 7)
   were correct but slower at 256 VGPRs.
 
+Kernels integrated (2026-12-19, commit d0a3e86ac5 and after): kernel sources in
+`vllm/model_executor/layers/quantization/fractional_q4/kernels/` (stream,
+tile with K slices, int8_act_quant, silu_mul, bindings.cpp), loaded as a JIT
+torch extension by `fractional_q4/w4a8.py` (~20 s once; `gcnArchName` is
+"gfx908:sramecc+:xnack-", guard on the part before ":"); `FractionalQ4LinearMethod`
+routes every quantized fractional layer through them for every M and shard.
+The checkpoint is the CANONICAL `low_nibble_even_col` layout; Meta's
+`pack_q4_zpf16_linear` (a nibble permutation per 256-block) is applied to the
+linears at load (an earlier note here had that layout as the checkpoint's:
+wrong). A row shard's kernel-layout bytes are whole 128-code blocks from
+`shard_blocks(k0, L)` (the edge blocks are shared with the neighbour rank).
+Tests: `tests/quantization/test_fractional_q4_w4a8.py` (27) + the existing
+suite: 60 pass.
+
+Oracle: `VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE=1` runs Meta's inference math in
+float64 torch (`reference.inference_linear`); slow (0.2 tok/s at TP1) but the
+reference for E2E logprob comparisons. `VLLM_FRACTIONAL_Q4_EAGER_CHAIN=1` is
+the eager-QAD oracle. `VLLM_GLMIMMER_W4A8=0` disables the kernels.
+
+Boot facts (TP1 via `scripts/serve_recipe_glimmer15.sh`, SPEC=0, MAXLEN=4096):
+the recipe now boots on the real checkpoint with the kernels (15.79 GiB,
+KV cache 12.1 GiB, coherent greedy output). Fixes needed: the vision-QKV
+loader takes the shard id as a positional argument (merged-linear loader
+under `--mm-encoder-tp-mode data`); `mlp.fc2.weight` (Q8_0) maps to
+`c_proj.weight_packed`; MAXG 128 in the quantizer (TP1 down_proj has 78
+groups). Environment: `LD_LIBRARY_PATH=/opt/rocm/lib` is REQUIRED for the
+AIS loader (libhipfile) and crashes `import vllm` with a double-LLVM error
+unless the int8-aiter checkout is on PYTHONPATH (imported first) - the serve
+script does both; keep them together. Do not add /opt/rocm/lib when testing
+in a bare shell. `LOAD_FORMAT=safetensors` avoids AIS if needed.
+Tools: `agents/tmp/glimmer15/probe.py <port> <out.json>` (8 prompts, greedy,
+logprobs), `bench_decode.py <port> <C> <P> <G>`.
+
+E2E validation (TP1, 2026-12-19): with `VLLM_GLMIMMER_NO_SPLIT_K=1` the kernel
+server and the float64 oracle (`VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE=1`, now
+reproducing the kernels' FP32 rounding; `reference.inference_linear(...,
+split=)`) give identical continuations and logprobs (max |d| 0.000000 over 384
+tokens, 1920 top-5 entries). With split-K on narrow layers (q/k/v, gate_proj,
+k/v at TP1) outputs differ by one BF16 ulp in a few entries - Meta's
+splitk_reduce order, verified identical in 270 (shape, split) cases. vs the
+fallback (eager QAD numerics): median 0.003 nats. Each server is reproducible
+across boots. Tile kernel: ~25% faster after making the epilogue compile-time
+(per-stage issue 730 -> ~320 instructions; it was issue-bound: no-MFMA took
+95% of the time); 43.6 TOPS at 8192x9984x6656 on GPU 2.
+
+TP4 boot (2026-12-19), three fixes in turn (each found only by booting the
+real recipe; TP1/SPEC=0 boots hide all three):
+
+1. `supports_encoder_tp_data = True` on the model class (the recipe's
+   `--mm-encoder-tp-mode data` was silently downgraded to `weights`, and the
+   vision-QKV guard then refused at TP>1).
+2. Drafter: `DFlashGroupedConv.kernel_projection` is plain BF16 in the
+   assistant checkpoint; it must take `quant_config=None` under fractional_q4
+   ("All linear layers should support quant method" otherwise).
+3. KV pages: the assistant's 5 layers are sliding window (`layer_types`) with
+   2 KV heads per rank at TP4 (1024 B/token) against the target skip layers'
+   1 (512 B/token). `Platform._align_heterogeneous_kv_block_size` sized the
+   shared page for the target only (block 64 -> 10240 B), smaller than the
+   draft's smallest kernel page (16 x 1024 B) -> `assert page_size_padded >=
+   unpadded_page_size_bytes` in `resolve_kv_cache_layout`. The alignment now
+   includes a sliding-window drafter's page (TP4: primary block 128, shared
+   page 20480 B; SW layers block 32, draft block 16) and `Attention.
+   get_kv_cache_spec` pads an SW layer only inside its own page. Tests in
+   tests/v1/worker/test_gpu_model_runner.py.
+
+Load time: a failed boot kills ranks mid-write of the AIS repack cache
+(8.49 GB per rank); the next boot rebuilds the missing ranks at ~5 MB/s
+(25 min). A boot with all four rank caches written loads in 2-3.5 min and
+reaches "Application startup complete" ~6 min after launch.
+
+Step anatomy at TP4 (2026-12-19, greedy, short context, kernels on):
+
+- SPEC=0: C1 14.0 tok/s (70.7 ms/step), C8 91.5 tok/s (87 ms/step), C32 316
+  tok/s (101 ms/step). GPU-bound: the target's FULL forward graph replays in
+  82.7 ms at M=1 (`[graphtime]`); all CPU phases together ~6 ms (`[pphase]`).
+- SPEC=1 (NS=15): 1 + sum(per-position acceptance) tokens/step: 16 on
+  predictable text, 8.1 on code, 3.7 on factual prose (greedy). C1 95-125
+  ms/step; C32 synthetic 780 tok/s decode window (~560 ms/step).
+- Measured pieces of the 70-83 ms step (standalone, 4 GPUs or one):
+  - RCCL all-gather of the row amax `[16,1]` fp32: 225 us in-graph; 2 per
+    layer x 52 = 22-23 ms/step. THE dominant non-GEMM cost; it was my W4A8
+    row-shard exchange (`tensor_model_parallel_all_gather`). Fixed 2026-12-19:
+    `methods._full_row_amax` all-reduces a `[rows, tp]` one-hot-column matrix
+    through the fork's custom all-reduce (exact: one contributor per column)
+    and maxes locally: 53 us vs 248 us on a real 4-GPU custom AR
+    (`agents/tmp/glimmer15/amax_tp4_check.py`). Switch
+    `VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1` keeps the old path for A/B.
+  - fork's custom all-reduce `[16,6656]` bf16: 21 us eager (x104 = 2.2 ms).
+  - graph node overhead 1.5 us; the model's eager-op RMSNorm 25 us per call
+    in-graph (~10 kernels; 4 per layer + 2 QK-norms).
+  - attention, in-graph per call: q4 global (13 layers, page 128) 18 us at
+    C1, 51 us at C32 ctx 300, 257 us verify C32x16, 4.29 ms at C32x40k (205
+    MB read -> ~48 GB/s: the long-context target); BF16 SW (39 layers, page
+    32) 26 / 38 / 99 / 225 us.
+- Tracers do not work on this stack: rocprofv3 kernel tracing wedges every
+  worker queue at the first traced dispatch (queue_interposition spin), also
+  when attached (ptrace_scope=1 refuses attach anyway); torch profiler
+  records CPU ops only; in-graph event pairs fail across replays. The
+  serve script's `ROCPROF=1` switch (from the Flint recipe) is in place but
+  unusable here. `VLLM_STEPPHASE=1 VLLM_STEPGPU=1 VLLM_STEPWALL=1
+  VLLM_PPHASE_FILE=<path>` and `VLLM_ATTNTRACE=1` (`[graphtime]`) work.
+- Standalone collective tests: plain `torchrun` + `dist.init_process_group
+  ("cuda:nccl,cpu:gloo")` + `CustomAllreduce(dist.new_group(backend="gloo"),
+  device=rank)` works; vLLM's own group init (mp.spawn or torchrun) hangs in
+  ProcessGroupGloo creation. Scripts: `agents/tmp/glimmer15/rccl_coll.py`,
+  `attn_bench.py`, `node_overhead.py`. Never `pkill -f` a pattern that is in
+  the invoking command line.
+
+State (2026-12-19 evening): committed locally: int8-vllm 06d0ead0d (kernel
+follow-ups, the three TP4 boot fixes, the row-amax exchange, tests),
+ddab0bfb8c (recipe: q4 K/V cache, serve script, unit, docs/report), and a
+third commit with the NS=3 default, the NS sweep, the ledger rows and this
+note; int8-aiter a83b9de7b2 (gemm_w4_zpf16 LDS budget + retry). Tests 105
+passed + 14 (6 by-design skips), battery 4/4. Ledger rows
+GLIMMER15_TP4_ROW_AMAX_CUSTOM_AR_20261219, GLIMMER15_Q4_PREFILL_BLOCKM128_20261219,
+GLIMMER15_TP4_SERVED_BASELINE_20261219, GLIMMER15_NS_SWEEP_20261219.
+
+Facts worth keeping that the report states with numbers:
+
+- The first TP4 wiring (row amax via RCCL all-gather) degraded outputs:
+  against the one-card kernel server, shared-prefix token logprob mean |d|
+  0.120 max 1.09 and 5/8 same top-1; with the custom-all-reduce exchange
+  0.031 / 0.46 and 8/8. "Coherent greedy text" was too weak a check.
+- Step anatomy at short context: five GEMMs 23 ms, ~5000 small kernels
+  ~18 ms, collectives ~8 ms after the fix; attention 1.2 ms. SPEC=0 C1
+  37 ms/step (27 tok/s), C32 76 ms/step (422 tok/s); with the drafter at
+  NS=15 60-65 ms/step at C1.
+- Served (recipe sampling), 3 repeats: NS=15: W1 C32@44k 32-35 tok/s
+  (2.9-3.1 s/step), W1 C12 49-52, W2 C12 332-341. NS=7: W1 C32@44k
+  73.8-84.8 (1.18-1.34 s/step), W1 C12 87-96, W2 C12 342-395; tokens per
+  step 2.82 vs 2.93. NS=3 (default): W1 C32@44k 102-113 tok/s (0.67-0.73
+  s/step), W1 C12 115-129, W2 C12 268-297. Per-position acceptance under
+  sampling [0.67, 0.41, 0.27, 0.18, 0.13, 0.09, 0.08]: positions 0-2 carry
+  most of it, so a smaller NS trades almost nothing.
+- Long-context prefill: q4 attention launch (BLOCK_M 16 -> 128 for prefill
+  chunks): 95 s -> 45 s for a 40k prompt (888 tok/s); still ~70% of a
+  prefill chunk outside the GEMMs (unattributed; GEMM-bound would be 3.4k
+  tok/s). Cold 40k prompts are admitted one at a time (each chunked prefill
+  takes a whole 2048-token budget step), so W1 with a shared prefix is the
+  valid C32-at-44k test.
+- Tracers: rocprofv3 kernel tracing wedges the workers; torch profiler is
+  CPU-only here; in-graph events cannot be queried across replays. Use
+  VLLM_STEPPHASE/STEPGPU/STEPWALL/PPHASE_FILE and standalone torchrun
+  microbenchmarks (agents/tmp/glimmer15/rccl_coll.py, attn_bench.py,
+  attn_blockm.py). vLLM's own group init hangs under torchrun/mp.spawn
+  here; plain torch.distributed + CustomAllreduce works.
+
+Tooling: agents/tmp/glimmer15/measure2.sh <tag> [ENV=val...] (boot,
+prefill-only, quick greedy probes, logprob probe, W5 + 3 x W1/W2);
+controls.sh oldamax spec0 ns7 fallback (its NS W1 rows need
+logs/glimmer15-pass/<tag>/ to exist; use ns_w1.sh with NSV=<n> instead);
+probe.py, acc_probe.py, bench_served.py (ms_per_step is per draft: multiply
+by C for an engine step), prefill_only.py, longpath.py. Run
+scripts/bench_hy4_workloads.py through the interpreter. Never pkill/pgrep
+-f a pattern that appears in the invoking command line (four commands lost).
+
 Remaining, in order:
 
-1. Kernel: cut accumulator and select traffic without more registers (peel the
-   first k-step of a group; pick the activation half by address). Then the
-   unaligned `down_proj` shard (K=4992 = 19.5 groups; mask activation and
-   weight words outside the shard) and the M<=64 weight-streaming kernel.
-2. Wire into `FractionalQ4W4A8Config` (replace the BF16-operand
-   `gemm_w4_zpf16` for the target only) with an `int8_act_quant` kernel.
-3. Boot TP2 / TP4 XGMI / TP4 PCIe / PP3; docs, bench, ledger rows; ladder
-   (battery 4/4, serving regression, E2E); push both repos.
+1. Optimization toward the targets (none met: W1 C32@44k 102-113 tok/s at
+   the NS=3 default against 1000): (a) the 40k step: one request alone
+   steps at 0.54-0.67 s at 40k of which the q4 verify kernel is ~0.12 s -
+   profile what else grows with context; the q4 attention needs a split-KV
+   path for verify batches (none for q_len > 8; the segment pool holds 256
+   rows) and cheaper dequantization (34-73 ms per layer-call for 32 verify
+   rows at 40k); (b) ~5000 small kernels per step (RMSNorm as ~10 eager
+   ops x4 per layer, quant passes, casts) - fused kernels must stay
+   bit-identical to the eager ops to keep the oracle agreement; (c) tile
+   GEMM efficiency at M=128-512; (d) prefill: ~70% of a chunk outside the
+   GEMMs.
+2. The all-gather row-amax exchange degraded TP4 outputs and is kept only
+   as the A/B switch (VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1); not
+   root-caused. Other tensor_model_parallel_all_gather uses on this stack
+   are worth the same A/B.
 
-Known facts for resumption: `o_proj` shard is 1024 (4 groups, aligned); the
-target has 2 KV heads (TP4 duplicates the cache on pairs of ranks). PP3 has no
-precedent for multimodal + hybrid KV + DFlash. `alignbit`'s shift is 5 bits (a
-shift of 32 reads as 0). `/tmp/opencode` is root-owned; use `agents/tmp/`. `pkill -f` on a pattern that appears in the invoking shell's
-command line kills that shell.

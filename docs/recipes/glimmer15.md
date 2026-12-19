@@ -28,13 +28,15 @@ Q8_0 vision encoder.
 scripts/serve_recipe_glimmer15.sh {start|stop|restart|status|supervise|prune}
 ```
 
-Defaults: TP4 over XGMI, the DFlash-2 drafter with 15 speculative tokens,
+Defaults: TP4 over XGMI, the DFlash-2 drafter with 3 speculative tokens,
 `--max-model-len 1048576`, 32 concurrent sequences, AIS weight loading. The
 API id is `muse-glimmer-1.5-30b-int4` on port 8055 (`PORT`).
 
-Environment levers: `NS` (speculative tokens; `SPEC=0` disables the
-drafter), `C`, `MAXLEN`, `MI100_XGMI=off` for PCIe, `TPS`, `MI100_DEVICES`,
-`EAGER=1`. A first boot at a new tensor-parallel size writes the per-rank AIS
+Environment levers: `NS` (speculative tokens, 3 by default; `SPEC=0`
+disables the drafter), `C`, `MAXLEN`, `MI100_XGMI=off` for PCIe, `TPS`,
+`MI100_DEVICES`, `EAGER=1`. `NS=7` serves cold short prompts with high
+acceptance best (W2: 357 against 276 tok/s); `NS=15`, the assistant's block
+size, only pays off on text that is fully predictable. A first boot at a new tensor-parallel size writes the per-rank AIS
 repack cache (16-25 minutes); later boots load in 2-3.5 minutes and are
 serving about 6 minutes after launch. A boot that fails during its first
 load leaves incomplete rank caches, which the next boot rewrites (slowly).
@@ -88,22 +90,29 @@ are in `docs/recipes/surface_experiments_ledger.jsonl`.
 
 ## Performance
 
-At TP4 with the drafter at NS=15, under the recipe's sampling (temperature
-1.0, top-p 0.95, top-k 20), three repeats each:
+At TP4 under the recipe's sampling (temperature 1.0, top-p 0.95, top-k 20),
+three repeats per boot, by the drafter's `NS`:
 
-| Workload (procedure W1-W5) | Decode | Tokens per step | Per step | TTFT p50 |
-|---|---|---|---|---|
-| W1 agent-steady, C32, shared 44k prefix | 32-35 tok/s aggregate (1.0 per stream) | 2.9 | 2.9-3.1 s | 5.9-6.3 s |
-| W1 agent-steady, C12, shared 22k prefix | 49-52 tok/s (about 4 per stream) | 2.9 | 0.69-0.73 s | 2.8-2.9 s |
-| W2 agent-cold, C12, 2k prompts | 332-341 tok/s | 6.3-6.5 | (prefill mixed in) | 14.9-15.9 s |
-| W5 witness, C1 | 32 tok/s | 3.8 | 117 ms | 2.8 s |
+| Workload (procedure W1-W5) | NS=3 (default) | NS=7 | NS=15 |
+|---|---|---|---|
+| W1 agent-steady, C32, shared 44k prefix: decode, step | **102-113 tok/s** (3.3-3.7 per stream), 0.67-0.73 s | 74-85 tok/s, 1.18-1.34 s | 32-35 tok/s, 2.85-3.09 s |
+| W1 agent-steady, C12, shared 22k prefix: decode, step | **115-129 tok/s** (9.7-10.8 per stream), 0.22-0.25 s | 87-96 tok/s, 0.36-0.40 s | 49-52 tok/s, 0.69-0.73 s |
+| W1 request time p50, C32 at 44k / C12 at 22k | 77-85 s / 26-29 s | 111-125 s / 37-41 s | 241-257 s / 65-68 s |
+| W2 agent-cold, C12, 2k prompts: decode | 268-297 tok/s | **342-395 tok/s** | 332-341 tok/s |
+| W5 witness, C1 | | | 32 tok/s, 117 ms/step |
+
+Tokens per step are 2.3 (NS=3), 2.8 (NS=7) and 2.9 (NS=15) in W1: under
+sampling the per-position acceptance is `[0.66, 0.42, 0.26, 0.18, 0.13,
+0.09, 0.08, …]`, the same at every NS, so the shorter draft gives up almost
+nothing and each dropped position removes verify rows from the step.
+TTFT is 2.4-2.9 s for W1 at C12 and 5.9-7.8 s at C32 on the warmed shared
+prefix.
 
 Single-stream prefill (raw completions, one request): 1300 tok/s at 10k
-tokens, 1111 at 21.7k, 888 at 40k. Greedy diagnostics on predictable text reach
-600-780 tok/s at C32 over short contexts. The decode step is GPU-bound and
-about 60 ms at short context for a single stream even without the drafter;
-where it goes, what was fixed (the row-amax exchange, the prefill attention
-launch) and what still bounds it is in the report.
+tokens, 1111 at 21.7k, 888 at 40k. Without the drafter a decode step is 37 ms
+for one stream and 76 ms at C32 (422 tok/s on predictable text). The decode
+step is GPU-bound; where it goes, what was fixed (the row-amax exchange, the
+prefill attention launch) and what still bounds it is in the report.
 
 Tests: `tests/quantization/test_fractional_q4.py`,
 `tests/quantization/test_fractional_q4_w4a8.py`,

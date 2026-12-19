@@ -320,6 +320,22 @@ value the all-gather produced — 53 us against 248 us on a real four-card custo
 exact on every shape tried (`agents/tmp/glimmer15/amax_tp4_check.py`). `VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1`
 keeps the earlier exchange for A/B runs.
 
+That A/B, on the real checkpoint at TP4 (same prompts as the one-card probes, greedy, top-5
+logprobs), turned out to be a correctness result as well. Against the one-card kernel server
+(identical to the float64 oracle there):
+
+| TP4 server | Shared-prefix token logprob, mean / max abs difference | First-token top-5 entries, mean / max | Same top-1 |
+|---|---|---|---|
+| custom all-reduce exchange | 0.031 / 0.46 | 0.23 / 0.85 | 8 of 8 |
+| all-gather exchange | 0.120 / 1.09 | 0.63 / 1.53 | 5 of 8 |
+
+With the all-gather the four-card server drifted from the first generated token ("The quick
+brown fox" continuing with " is" at -1.66 instead of " jumps" at -0.28) while still reading
+as coherent text; the custom all-reduce exchange leaves TP4 as far from the one-card server as
+its own kernels are from the eager numerics (a different split-K per layer and shape). Two
+boots of the same exchange agree to every printed digit, and the prefill launch change below
+leaves all 384 tokens and 1,920 top-5 entries unchanged.
+
 With the drafter the step carries the verification batch (M = 16 at C1, 512 at C32) and the
 draft; greedy acceptance of this 5-layer DFlash-2 draft, per position 0..14, is
 `[0.94, 0.88, 0.75, 0.75, 0.69, 0.56, 0.56, 0.56, 0.50, 0.31, 0.25, 0.19, 0.12, 0.06, 0]` on
@@ -354,43 +370,47 @@ read a window.
 The targets were decode above 1000 tok/s aggregate at 40k context and C32, and prefill above
 10k tok/s. Neither is met, and the measurements say why.
 
-Served, TP4, DFlash-2 at NS=15, recipe sampling (temperature 1.0, top-p 0.95, top-k 20), three
-repeats each on one boot (`agents/tmp/glimmer15/measure2.sh fix2`, corpus
-`manifest_c32.json`, sha256 `44da643d…`):
+Served, TP4, recipe sampling (temperature 1.0, top-p 0.95, top-k 20), three repeats per boot
+(`agents/tmp/glimmer15/measure2.sh fix2`, `ns_w1.sh` with `NSV=7` and `NSV=3`; corpus
+`manifest_c32.json`, sha256 `44da643d…`), by the drafter's NS:
 
-| Workload | Decode | Tokens/step | Step | TTFT p50 / p95 | Request time p50 / p95 |
-|---|---|---|---|---|---|
-| W1 C32, shared 44k prefix | 32-35 tok/s (1.0 per stream) | 2.93 | 2.85-3.09 s | 5.9-6.3 / 8.9-9.6 s | 241-257 / 253-272 s |
-| W1 C12, shared 22k prefix | 49-52 tok/s (4.0 per stream) | 2.89 | 0.69-0.73 s | 2.8-2.9 / 2.8-2.9 s | 65-68 / 68-72 s |
-| W2 C12, cold 2k prompts | 332-341 tok/s | 6.3-6.5 | prefill mixed in | 14.9-15.9 / 22-24 s | 31-33 / 40-43 s |
-| W5 C1 witness | 32 tok/s | 3.8 | 117 ms | 2.8 s | 10.8 s |
+| Workload | NS=3 (now the default) | NS=7 | NS=15 (the assistant's block size) |
+|---|---|---|---|
+| W1 C32, shared 44k prefix: decode / step / tokens per step | 102-113 tok/s / 0.67-0.73 s / 2.3 | 74-85 / 1.18-1.34 s / 2.8 | 32-35 / 2.85-3.09 s / 2.9 |
+| W1 C32 request time p50 / p95 | 77-85 / 80-88 s | 111-125 / 116-131 s | 241-257 / 253-272 s |
+| W1 C12, shared 22k prefix: decode / step | 115-129 tok/s / 0.22-0.25 s | 87-96 / 0.36-0.40 s | 49-52 / 0.69-0.73 s |
+| W1 C12 request time p50 | 26-29 s | 37-41 s | 65-68 s |
+| W2 C12, cold 2k prompts: decode / tokens per step | 268-297 tok/s / 3.4 | 342-395 / 6.0 | 332-341 / 6.3 |
+| W5 C1 witness: decode / step | | | 32 tok/s / 117 ms |
 
-Per-position acceptance under sampling is `[0.65, 0.41, 0.24, 0.16, 0.11, 0.08, 0.06,
-0.05, …]` for W1: 2.9 tokens per step, the same at C12 and C32, so tokens per step are not what
-limits C32. Greedy diagnostics on predictable text (the synthetic probes) reach 600-780 tok/s
-at C32 over short contexts with 14.5 tokens per step.
+Under sampling the per-position acceptance is `[0.66, 0.42, 0.26, 0.18, 0.13, 0.09, 0.08, …]`
+at every NS: the drafter is the same, and each dropped position only removes verify rows from
+the step. That is why W1 improves 3.2x from NS=15 to NS=3 while tokens per step fall from 2.9
+to 2.3. The procedure's acceptance gate (reject if W1 acceptance drops by 0.10) read literally
+would flag this; it was written for changes that hurt the drafter, which this is not. Cold
+short prompts with high acceptance (W2) run best at NS=7.
 
-- **Decode at 40k x C32 is 32-35 tok/s: a 3 s step.** About 0.5 s of it is the short-context
-  step above; the rest scales with context: the verify batch's q4 attention has no split-KV
-  path (48-73 ms per layer-call for 32 verify rows at 40k, 0.6-0.9 s over 13 layers), and
-  the draft's own work at 44k has not been profiled yet. Fixing the attention launch for
-  prefill did not touch this path.
+- **Decode at 40k x C32 is 105 tok/s at NS=3: a 0.7 s step.** About 0.1 s is the short-context
+  step; the rest scales with context and is not yet profiled as a whole. Known pieces: the
+  verify batch's q4 attention has no split-KV path and costs 34-73 ms per layer-call for 32
+  verify rows at 40k (0.44-0.95 s over 13 layers at q_len 16; about half that at q_len 4),
+  and one request alone steps at 0.54-0.67 s at 40k of which that kernel is ~0.12 s.
 - **Decode at short context is bounded by the step, not by acceptance.** Without the drafter a
-  step is about 50-60 ms (14 tok/s for one stream, 316 tok/s at C32 before the row-amax fix,
-  101 ms/step); with it, 62 ms and 2.9-6.5 tokens per step. A 1000 tok/s aggregate at C32
-  needs a 32 ms step at 1 token per stream, or 62 ms at 2 tokens: the five GEMMs alone are
-  23 ms at this power cap (the streaming kernel reads 3.2 GB per rank per step at 37-51% of
-  the card's sustained 502 GB/s), and ~5,000 small kernels and four collectives per layer
-  take another ~30 ms.
+  step is 37 ms for one stream and 76 ms at C32 (422 tok/s on predictable text), after the
+  row-amax exchange; with it at NS=15, 60-65 ms and 2.9-6.5 tokens per step. A 1000 tok/s
+  aggregate at C32 needs a 32 ms step at 1 token per stream, or 62 ms at 2 tokens: the five
+  GEMMs alone are 23 ms at this power cap (the streaming kernel reads 3.2 GB per rank per
+  step at 37-51% of the card's sustained 502 GB/s), and ~5,000 small kernels and four
+  collectives per layer take another ~30 ms.
 - **Prefill is 888-1300 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
   GFLOP per token over four cards at the tile kernel's measured 43.6 TOPS each) and a raw
   int8 MFMA ceiling of 7.3k tok/s at the sustained 94 TOPS per card. 10k tok/s is above the
   raw rate. The gap to 3.4k is not yet attributed: the q4 attention launch fix took 40k
   prefill from 421 to 888 tok/s, and about 70% of a short prefill chunk is still outside the
-  GEMMs.
+  GEMMs. W1 TTFT is 2.4-2.9 s at C12 on a warmed shared prefix.
 
 The kernels are the fastest known for their shapes on this card and the numerics are Meta's;
 the remaining work is in the step around them: the dequantization-bound q4 attention and its
-verify path, the small-kernel count per layer, the tile GEMM's efficiency at M = 512, and the
-NS default (per-position acceptance falls to 0.16 by position 3 under sampling, so 15 drafted
-tokens verify 32 x 16 rows for 2.9 tokens).
+verify path, the small-kernel count per layer, and the tile GEMM's efficiency at M = 128 and
+up. Greedy diagnostics on predictable text (the synthetic probes) reach 600-780 tok/s at C32
+over short contexts and are not a served number.
