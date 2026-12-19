@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Reference arithmetic for Meta's ``fractional_q4`` checkpoints.
+
+Muse Glimmer 1.5 30B INT4 and its DFlash-2 assistant store uint4 codes with
+FP16 group metadata. Every function here is a port of the eager reference in
+``examples/models/muse-glimmer`` of pytorch/executorch (BSD-3-Clause,
+Copyright (c) Meta Platforms, Inc. and affiliates):
+
+* ``model/torchao_8da4w_reference.py``: ``Int4WeightInt8ActTensor._rows``,
+  ``quantize_per_token_int8``, ``_packed_linear`` and ``_packed_embedding``
+* ``model/model.py``: ``fractional_q4_qdq`` (the K/V fake quantization)
+* the checkpoints' ``packed_quant_config.json``: the ``Q4_1`` and ``Q8_0``
+  vision dequantization
+
+They run as plain torch ops. The packed kernels and loaders in this package
+must match them bit for bit on operands: weights, activation codes and scales,
+embedding rows and K/V values. The only permitted difference anywhere is the
+summation order inside a GEMM.
+"""
+
+import torch
+
+FRACTIONAL_GROUP_SIZE = 256
+VISION_GROUP_SIZE = 32
+KV_FQ4_GROUP_SIZE = 32
+
+
+def unpack_uint4(codes: torch.Tensor) -> torch.Tensor:
+    """uint8 ``[N, K // 2]`` to int32 codes ``[N, K]`` in ``[0, 15]``.
+
+    The low nibble of each byte is the even column (``low_nibble_even_col``).
+    """
+    return torch.stack(
+        ((codes & 0x0F).to(torch.int32), (codes >> 4).to(torch.int32)), dim=-1
+    ).flatten(-2)
+
+
+def dequant_rows(
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+    group_size: int = FRACTIONAL_GROUP_SIZE,
+) -> torch.Tensor:
+    """BF16 ``[N, K]``: ``((q + offset) * scale)`` in FP32, rounded once.
+
+    ``codes`` is uint8 ``[N, K // 2]``; ``scale`` and ``offset`` are FP16
+    ``[N, K // group_size]``.
+    """
+    rows = codes.shape[0]
+    q = unpack_uint4(codes).unflatten(-1, (scale.shape[1], group_size))
+    return (
+        ((q.float() + offset.float().unsqueeze(-1)) * scale.float().unsqueeze(-1))
+        .flatten(-2)
+        .bfloat16()
+    )
+
+
+def dequant_affine_rows(
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    minimum: torch.Tensor,
+    group_size: int = VISION_GROUP_SIZE,
+) -> torch.Tensor:
+    """BF16 ``[N, K]`` for the vision ``int4_affine`` (``Q4_1``) layout.
+
+    ``(q * scale + min)`` in FP32: a multiply, then an add.
+    """
+    q = unpack_uint4(codes).unflatten(-1, (scale.shape[1], group_size))
+    return (
+        (q.float() * scale.float().unsqueeze(-1) + minimum.float().unsqueeze(-1))
+        .flatten(-2)
+        .bfloat16()
+    )
+
+
+def dequant_sym_rows(
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    group_size: int = VISION_GROUP_SIZE,
+) -> torch.Tensor:
+    """BF16 ``[N, K]`` for the vision ``int8_symmetric`` (``Q8_0``) layout.
+
+    ``codes`` is int8 ``[N, K]``; ``scale`` is FP16 ``[N, K // group_size]``.
+    """
+    q = codes.float().unflatten(-1, (scale.shape[1], group_size))
+    return (q * scale.float().unsqueeze(-1)).flatten(-2).bfloat16()
+
+
+def quantize_per_token_int8(
+    x: torch.Tensor, amax: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-token INT8 quantization of ``x`` rounded to BF16.
+
+    Returns integer-valued FP32 codes in ``[-127, 127]`` and the FP16-rounded
+    scale as FP32 ``[..., 1]``. The scale multiplies the row amax by
+    ``FP32(1 / 127)``; codes use true division by the scale and round half to
+    even. ``amax`` supplies the full-row amax when ``x`` is a tensor-parallel
+    row shard.
+    """
+    x = x.bfloat16().float()
+    if amax is None:
+        amax = x.abs().amax(-1, keepdim=True)
+    scale = (amax * (1 / 127)).clamp_min(2**-24)
+    scale = scale.half().float()
+    return (x / scale).round().clamp(-127, 127), scale
+
+
+def fake_quant_per_token_int8(
+    x: torch.Tensor, amax: torch.Tensor | None = None
+) -> torch.Tensor:
+    """BF16 ``(codes * scale)``: the activation a QAD linear consumes."""
+    codes, scale = quantize_per_token_int8(x, amax)
+    return (codes * scale).bfloat16()
+
+
+def packed_linear(
+    x: torch.Tensor,
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The eager 8da4w linear: per-token INT8 fake quant, then BF16 GEMM in
+    128-row tiles against the dequantized rows."""
+    x = fake_quant_per_token_int8(x)
+    tiles = []
+    for i in range(0, codes.shape[0], 128):
+        rows = slice(i, i + 128)
+        b = None if bias is None else bias[rows].bfloat16()
+        tiles.append(
+            torch.nn.functional.linear(
+                x, dequant_rows(codes[rows], scale[rows], offset[rows]), b
+            )
+        )
+    return torch.cat(tiles, dim=-1)
+
+
+def packed_embedding(
+    indices: torch.Tensor,
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+) -> torch.Tensor:
+    """BF16 ``[*indices.shape, K]``: the dequantized rows of the gathered ids."""
+    flat = indices.reshape(-1)
+    rows = dequant_rows(codes[flat], scale[flat], offset[flat])
+    return rows.reshape(*indices.shape, rows.shape[-1])
+
+
+def fractional_q4_qdq(
+    x: torch.Tensor, group_size: int = KV_FQ4_GROUP_SIZE
+) -> torch.Tensor:
+    """4-bit fractional quantize-dequantize in groups along the last dim.
+
+    Per group: ``scale = fp16(max(span * fp32(1/15), 2^-24))`` with
+    ``span = max - min`` (``|max|`` for a constant group),
+    ``offset = fp16(min / scale)`` and ``codes = round(x / scale - offset)``
+    clamped to ``[0, 15]``. Returns ``(codes + offset) * scale`` in the input
+    dtype.
+    """
+    rows = x.float().unflatten(-1, (x.shape[-1] // group_size, group_size))
+    low = rows.amin(dim=-1, keepdim=True)
+    high = rows.amax(dim=-1, keepdim=True)
+    span = high - low
+    span = torch.where(span > 0, span, high.abs())
+    scale = (span * (1.0 / 15.0)).clamp_min(2**-24).to(torch.float16).float()
+    offset = (low / scale).to(torch.float16).float()
+    codes = torch.round(rows / scale - offset).clamp(0, 15)
+    return ((codes + offset) * scale).flatten(-2).to(x.dtype)

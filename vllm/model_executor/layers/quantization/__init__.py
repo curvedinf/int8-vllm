@@ -25,6 +25,8 @@ QuantizationMethods = Literal[
     "auto_gptq",
     "hy4_neuqi",
     "inkling2_ptqr",
+    "fractional_q4",
+    "fractional_q4_w4a8",
     "gptq",
     "gptq_marlin",
     "awq_marlin",
@@ -122,6 +124,14 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         from .hy4_neuqi import HY4NeUQIConfig
 
         return HY4NeUQIConfig
+    if quantization == "fractional_q4":
+        from .fractional_q4 import FractionalQ4Config
+
+        return FractionalQ4Config
+    if quantization == "fractional_q4_w4a8":
+        from .fractional_q4 import FractionalQ4W4A8Config
+
+        return FractionalQ4W4A8Config
 
     # lazy import to avoid triggering `torch.compile` too early
     from vllm.config.quantization import _ONLINE_SHORTHANDS

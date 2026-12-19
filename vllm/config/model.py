@@ -1405,6 +1405,10 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
+                # Muse Glimmer 1.5 INT4: the target's QAD also quantizes
+                # activations, so "fractional_q4" resolves to the W4A8 method.
+                "fractional_q4",
+                "fractional_q4_w4a8",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",

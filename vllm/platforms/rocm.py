@@ -731,6 +731,8 @@ class RocmPlatform(Platform):
         "auto_gptq",
         "hy4_neuqi",
         "inkling2_ptqr",
+        "fractional_q4",
+        "fractional_q4_w4a8",
         "fp8",
         "deepseek_v4_fp8",
         "compressed-tensors",
