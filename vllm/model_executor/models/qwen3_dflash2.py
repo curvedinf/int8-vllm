@@ -14,6 +14,9 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.fractional_q4.config import (
+    is_fractional_q4,
+)
 from vllm.model_executor.layers.residual_int8 import (
     decoder_norm as residual_norm,
 )
@@ -95,6 +98,17 @@ def dflash2_grouped_conv_impl(
     group_size: int,
 ) -> torch.Tensor:
     """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399."""
+    return _launch_grouped_conv(x, delta, base, block_size, group_size, True)
+
+
+def _launch_grouped_conv(
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    group_size: int,
+    enable_fp_fusion: bool,
+) -> torch.Tensor:
     num_rows, num_channels = x.shape
     output = torch.empty_like(x)
     if num_rows == 0:
@@ -118,8 +132,25 @@ def dflash2_grouped_conv_impl(
         TAPS=base.shape[0],
         ELEMENT_BLOCK=element_block,
         num_warps=4,
+        enable_fp_fusion=enable_fp_fusion,
     )
     return output
+
+
+def dflash2_grouped_conv_reference_impl(
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    group_size: int,
+) -> torch.Tensor:
+    """The same convolution without FP fusion.
+
+    Meta's DFlash reference computes each tap as a rounded FP32 product and
+    then a rounded FP32 add. A contracted FMA skips the first rounding, so
+    a checkpoint served exactly as published takes this variant.
+    """
+    return _launch_grouped_conv(x, delta, base, block_size, group_size, False)
 
 
 def dflash2_grouped_conv_fake(
@@ -135,6 +166,13 @@ def dflash2_grouped_conv_fake(
 direct_register_custom_op(
     op_name="dflash2_grouped_conv",
     op_func=dflash2_grouped_conv_impl,
+    fake_impl=dflash2_grouped_conv_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+direct_register_custom_op(
+    op_name="dflash2_grouped_conv_reference",
+    op_func=dflash2_grouped_conv_reference_impl,
     fake_impl=dflash2_grouped_conv_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
@@ -158,8 +196,13 @@ def _grouped_conv(
     num_groups: int,
     group_size: int,
     taps: int,
+    reference: bool = False,
 ) -> torch.Tensor:
     if hidden_states.is_cuda:
+        if reference:
+            return torch.ops.vllm.dflash2_grouped_conv_reference(
+                hidden_states, delta, base, block_size, group_size
+            )
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
 
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
@@ -209,6 +252,9 @@ class DFlashGroupedConv(nn.Module):
             prefix=maybe_prefix(prefix, "kernel_projection"),
             return_bias=False,
         )
+        # A fractional_q4 checkpoint keeps this projection and its base
+        # kernel in BF16, exactly as published.
+        self.exact_bf16 = is_fractional_q4(quant_config)
 
     def process_weights_after_loading(self) -> None:
         """W8A8 (gfx908 int8 doctrine) for the projection.
@@ -217,6 +263,8 @@ class DFlashGroupedConv(nn.Module):
         stream; per-channel weight quant at the 1/254 bound perturbs them
         far below the bf16 conv arithmetic's own rounding.
         """
+        if self.exact_bf16:
+            return
         if os.environ.get("VLLM_GFX908_DF2_W8A8", "1") != "1":
             return
 
@@ -357,6 +405,7 @@ class DFlashGroupedConv(nn.Module):
             self.num_groups,
             self.group_size,
             self.taps,
+            reference=self.exact_bf16,
         )
 
     def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -519,6 +568,7 @@ def _score_edges(
     hidden: torch.Tensor,
     anchor_token_ids: torch.Tensor,
     top_k: int,
+    exact: bool = False,
 ) -> torch.Tensor:
     successors = _codebook_lookup(successor_table, candidate_ids)
     predecessor_ids = torch.cat(
@@ -529,9 +579,14 @@ def _score_edges(
         dim=1,
     )
     predecessors = _codebook_lookup(predecessor_table, predecessor_ids)
-    return unary_logits[:, :, None] + torch.einsum(
+    pair_scores = torch.einsum(
         "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
     )
+    if exact:
+        # Meta's DFlash2 reference adds the unary logits to the pair scores
+        # in FP32 (``unary_logits.float()[:, :, None] + pair_scores.float()``).
+        return unary_logits.float()[:, :, None] + pair_scores.float()
+    return unary_logits[:, :, None] + pair_scores
 
 
 @support_torch_compile
@@ -550,6 +605,8 @@ class CandidateSelector(nn.Module):
         # Set by the draft model when the trained selector softcaps its
         # corrected edge scores; None leaves the scores untouched.
         self.post_softcap: float | None = None
+        # Set by the draft model for a checkpoint served exactly as published.
+        self.exact_bf16 = False
         self.predecessor_codebook = nn.Parameter(
             torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
         )
@@ -573,6 +630,8 @@ class CandidateSelector(nn.Module):
         it feeds are candidate-row gathers whose ranking drives acceptance
         and remain bf16 per the audit's explicit exception.
         """
+        if self.exact_bf16:
+            return
         if os.environ.get("VLLM_GFX908_DF2_W8A8", "1") != "1":
             return
         w = self.hidden_projection.weight.data.float()
@@ -665,6 +724,7 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 params_dtype=vllm_config.speculative_config.draft_model_config.dtype,
                 prefix=maybe_prefix(prefix, "candidate_selector"),
             )
+        self.candidate_selector.exact_bf16 = is_fractional_q4(self.quant_config)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return super().embed_input_ids(input_ids) * self.input_embedding_scale
@@ -695,6 +755,8 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 softcap if softcap > 0 and softcap_mode == "before_correction" else None
             ),
         )
+        # A fractional_q4 draft selects candidates as Meta's reference does.
+        self.reference_arith = getattr(self.model.quant_config, "reference_arith", False)
 
     def compute_candidates(
         self, hidden_states: torch.Tensor
@@ -707,8 +769,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         head_dtype = self.candidate_logits_processor.head_dtype
         if head_dtype is not None and hidden_states.dtype != head_dtype:
             hidden_states = hidden_states.to(head_dtype)
+        top_k = self.model.candidate_selector.top_k
+        if self.reference_arith:
+            return self.candidate_logits_processor.get_top_k_tokens_reference_rule(
+                self.lm_head, hidden_states, top_k
+            )
         return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+            self.lm_head, hidden_states, top_k
         )
 
 

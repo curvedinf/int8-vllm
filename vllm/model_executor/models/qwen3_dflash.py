@@ -63,6 +63,10 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
 
+from vllm.model_executor.layers.quantization.fractional_q4.config import (
+    is_fractional_q4,
+)
+
 from .qwen2 import Qwen2MLP as Qwen3MLP
 from .qwen3 import Qwen3ForCausalLM
 from .utils import (
@@ -78,6 +82,19 @@ logger = init_logger(__name__)
 
 
 _SLIDING_ATTENTION = "sliding_attention"
+
+
+class SiluMulTwoRounding(nn.Module):
+    """``silu(gate)`` rounded to BF16, then the product with ``up`` rounded
+    again.
+
+    Meta's DFlash reference MLP is ``F.silu(gate) * up`` in eager BF16: two
+    roundings. The fused ``SiluAndMul`` rounds once.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, up = x.chunk(2, dim=-1)
+        return F.silu(gate) * up
 
 
 def _shift_draft_quant_modules(
@@ -467,6 +484,10 @@ class DFlashQwen3DecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
         )
+        if is_fractional_q4(quant_config):
+            # A checkpoint served exactly as published keeps the reference
+            # SwiGLU rounding.
+            self.mlp.act_fn = SiluMulTwoRounding()
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -1253,8 +1274,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         # The aux-hidden `fc` squeeze is the last bf16 GEMM in the draft:
         # quantize it to int8 W8A8 at load (per-channel weights, per-token
         # int8 activations), matching the other draft surfaces.
-        if getattr(self.model, "use_aux_hidden_state", False) and os.environ.get(
-                "VLLM_GFX908_DF2_W8A8", "1") == "1":
+        # A fractional_q4 draft serves its packed ``fc`` exactly as published.
+        if (
+            getattr(self.model, "use_aux_hidden_state", False)
+            and os.environ.get("VLLM_GFX908_DF2_W8A8", "1") == "1"
+            and not is_fractional_q4(self.model.quant_config)
+        ):
             from vllm.model_executor.layers.quantization.int8_linear import (
                 install_int8_linear,
             )

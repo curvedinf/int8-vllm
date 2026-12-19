@@ -320,6 +320,46 @@ class LogitsProcessor(PluggableLayer):
             values = torch.tanh(values / self.soft_cap) * self.soft_cap
         return ids, values
 
+    def get_top_k_tokens_reference_rule(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Top-k the way Meta's DFlash reference selects candidates.
+
+        The reference ranks ``lm_head(h).float()`` after the draft's output
+        multiplier and soft cap, and keeps the lowest token ids at a tied
+        cutoff. PyTorch CUDA's unsorted return order is implementation-defined
+        and is not reproduced. The values are the selected FP32 logits.
+        """
+        logits = self._apply_head(lm_head, hidden_states, None).float()
+        if self.scale != 1.0:
+            logits = logits * self.scale
+        if self.soft_cap is not None:
+            logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+
+        num_pad = lm_head.shard_indices.num_org_vocab_padding
+        if num_pad > 0:
+            logits[..., -num_pad:] = -float("inf")
+
+        values, ids = torch.topk(logits, k, dim=-1, sorted=True)
+        ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
+        if lm_head.tp_size > 1:
+            values = tensor_model_parallel_all_gather(values, dim=-1)
+            ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            # Stable order: by token id ascending first, then by value
+            # descending, so a tie at the cutoff keeps the lowest ids.
+            by_id = torch.argsort(ids, dim=-1, stable=True)
+            values = values.gather(-1, by_id)
+            ids = ids.gather(-1, by_id)
+            by_value = torch.argsort(values, dim=-1, descending=True, stable=True)[
+                ..., :k
+            ]
+            values = values.gather(-1, by_value)
+            ids = ids.gather(-1, by_value)
+        return ids, values
+
     def extra_repr(self) -> str:
         s = f"vocab_size={self.vocab_size}"
         s += f", org_vocab_size={self.org_vocab_size}"

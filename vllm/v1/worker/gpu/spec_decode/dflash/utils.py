@@ -86,6 +86,23 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             torch.bfloat16: "bfloat16",
             torch.float16: "float16",
         }.get(draft_model_config.dtype, "auto")
+    fractional_q4 = draft_model_config.quantization == "fractional_q4"
+    if fractional_q4:
+        # The assistant's QAD spec stores a BF16 KV cache on every layer; it
+        # never inherits a quantized target cache.
+        if draft_kv_dtype not in ("bfloat16", "float16"):
+            raise ValueError(
+                "The fractional_q4 DFlash-2 assistant needs a BF16 KV cache; "
+                f'its draft KV dtype resolved to "{draft_kv_dtype}". Set '
+                '"kv_cache_dtype": "bfloat16" in the speculative config.'
+            )
+        # Its q/k rows are in HF half-split (rotate_half) order.
+        if is_neox_style is False:
+            raise ValueError(
+                "The fractional_q4 DFlash-2 assistant applies RoPE NEOX-style "
+                "(its q/k rows are in HF half-split order), but this target "
+                "does not."
+            )
     logger.info_once(
         "DFlash draft KV cache dtype: %s (draft compute dtype %s)",
         draft_kv_dtype,
