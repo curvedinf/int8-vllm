@@ -14,8 +14,8 @@ pp=1
 tp=$cards
 case "$cards" in
   1)
-     if [[ "$recipe-$link" != qwen4-off ]]; then
-       echo "The one-card profile requires MI100_RECIPE=qwen4 MI100_XGMI=off." >&2
+     if [[ "$recipe-$link" != qwen4-off && "$recipe-$link" != glimmer15-off ]]; then
+       echo "The one-card profile requires MI100_RECIPE=qwen4 or glimmer15 with MI100_XGMI=off." >&2
        exit 2
      fi
      devices=0 ;;
@@ -29,7 +29,7 @@ case "$cards" in
      fi
      if [[ "$recipe" != hy4 && "$recipe-$link" != qwen4-off ]]; then tp=1; pp=3; fi ;;
   4) devices=0,1,2,3 ;;
-  *) echo "MI100_CARDS must be 2, 3 or 4, or 1 for the Qwen4 no-XGMI profile." >&2; exit 2 ;;
+  *) echo "MI100_CARDS must be 2, 3 or 4, or 1 for the no-XGMI Qwen4 and Glimmer profiles." >&2; exit 2 ;;
 esac
 case "$link" in
   on) ;;
@@ -126,6 +126,23 @@ case "$recipe" in
       export VLLM_BOLT_EXPERT_CACHE_GIB="${VLLM_BOLT_EXPERT_CACHE_GIB:-3}" KVMEM="${KVMEM:-4000000000}"
       export MAX_MODEL_LEN="${MAX_MODEL_LEN:-auto}"
     fi ;;
+  glimmer15)
+    # Muse Glimmer 1.5 30B INT4 (fractional_q4) and its INT4 DFlash-2
+    # assistant, revision-pinned. TP shards the weights on 2 or 4 cards; on 3
+    # cards the layers are piped (the drafter sits on the last stage).
+    target=Muse-Glimmer-1.5-30B-INT4
+    draft=Muse-Glimmer-1.5-30B-INT4-assistant
+    target_repo=meta-models/Muse-Glimmer-1.5-30B-INT4
+    target_rev=a40eef960bfbb0afd41ced4ba1fc168f46d968bf
+    draft_repo=meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
+    draft_rev=1966a87abdb368b106ae19d1382667ecf6d0b928
+    export C="${C:-32}" MAXLEN="${MAXLEN:-1048576}"
+    if [[ "${MI100_CONTAINER:-0}" == 1 ]]; then
+      # Same RCCL staging bound as hy4: the defaults hold about 4 GiB per
+      # worker and fail the 92% startup memory check.
+      export NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-1048576}"
+      export NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-4}"
+    fi ;;
   hy4)
     if [[ "${MI100_CONTAINER:-0}" == 1 ]]; then
       # Bound RCCL staging so the four ROCm 10.2 workers retain room for KV.
@@ -181,9 +198,9 @@ case "$recipe" in
       draft_repo=voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR
       draft_rev=main
     fi ;;
-  *) echo "MI100_RECIPE must be qwen38, qwen4, flint, bolt, hy4 or inkling2mini." >&2; exit 2 ;;
+  *) echo "MI100_RECIPE must be qwen38, qwen4, flint, bolt, hy4, inkling2mini or glimmer15." >&2; exit 2 ;;
 esac
-if [[ "$recipe" == hy4 || "$recipe" == inkling2mini || "$recipe" == qwen4 ]]; then
+if [[ "$recipe" == hy4 || "$recipe" == inkling2mini || "$recipe" == qwen4 || "$recipe" == glimmer15 ]]; then
   # Leave VLLM_API_KEY alone when set (an empty value means no
   # authentication); export LLAMA_API_KEY only when nothing is set, so the
   # recipe script still reads its key file when no credential exists.

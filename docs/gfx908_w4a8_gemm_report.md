@@ -138,10 +138,32 @@ copies from two runtime conditions (zero-or-accumulator as the MFMA's C operand,
 nibble). Resolving those at compile time (version 7) was correct but slower (33.4 ms): the
 compiler then used all 256 VGPRs. The kernel is still below tuned CK W8A8 (65-71 TOPS).
 
-Next for the tile kernel: (1) cut accumulator and select traffic without raising register
-pressure; (2) K shards (a TP4 `down_proj` shard starts and ends inside a block), so that
-prefill on row-parallel layers also runs Meta's inference numerics (today it falls back to the
-Triton GEMM on BF16 operands).
+The tile kernel takes K slices (a stage maps to its half-block, 64-byte half and nibble
+side from the slice's start parity; group boundaries from the absolute k): correct in 28 cases
+including the TP4 `down_proj` shards, normal and extreme scales.
+
+Where its time went (ablations on the 2026-12-19 GPU 2, 8192 x 9984 x 6656): with every MFMA
+removed the kernel still took 95% of its time, with L2-resident loads 92%, both 86% -- it was
+not arithmetic- or memory-bound. The ISA showed why: with the group-end test, the nibble side
+and the zero-or-accumulator operand decided at runtime, the compiler kept the ~360-instruction
+epilogue in every stage as masked-off code that is still fetched and issued, 730 instructions
+per stage per wavefront against a 2,048-cycle MFMA chain: issue-bound. With those decided at
+compile time and the loop restructured (a leading half group if the slice starts inside one,
+unrolled whole groups of four stages and the epilogue, a trailing half group) a stage is ~320
+instructions and the kernel is ~25% faster with 216 registers instead of 256:
+
+| M, N, K (GPU 2) | before | after |
+|---|---|---|
+| 8192, 9984, 6656 | 31.0 ms, 35.1 TOPS | 25.0 ms, 43.6 TOPS (54%) |
+| 512, 9984, 6656 | 2.06 ms | 1.61 ms |
+| 2048, 50512, 6656 | 39.8 ms | 33.4 ms |
+
+Forming each lane's part of the group sum from its own activation words (the two halves meet
+in the epilogue) drops a third of the LDS reads for another 1-2%. The structure is still about
+half the time with MFMAs and real loads removed (13 of 25 ms); the rest is LDS traffic, ~150
+instructions of address and bounds bookkeeping per stage, and the barrier per stage. Next there:
+a bounds-free instantiation for M and N multiples of 128 (the masks are still issued when all
+true), and less redundant B data in LDS.
 
 ## Weight-streaming kernel for M <= 64 and the activation quantizer
 
@@ -226,26 +248,149 @@ within 2x of what the card sustains (below).
   for narrow ones (1280 columns: 20 blocks leave the card idle; SPLIT_K 4 takes q/k/v from 70
   to 35 us).
 
+**In vLLM.** `FractionalQ4LinearMethod` sends every quantized fractional linear through the
+kernels for every M and every shard (the streaming GEMM for M <= 64, the tile GEMM above):
+ 54 tests in `tests/quantization/` cover both kernels on full rows and the TP4 shards, the
+ quantizer and the loader. Two things outside the GEMMs were needed for the reference
+ numerics:
+- `silu_mul.hip`: the MLP activation in Meta's eager order, `silu(gate)` rounded to BF16 before
+  the product with `up` (the default of `q4_zpf16_a8_gated_linear`, "matches its unfused
+  linear followed by F.silu(gate) * up bit for bit"). vLLM's `SiluAndMul` rounds once; the new
+  kernel equals torch's `F.silu(gate) * up` on 163.6M elements and is what `MuseGlimmerMLP`
+  uses when the kernels are built.
+- `reference.inference_linear` (`VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE=1`): Meta's inference
+  numerics computed by torch in float64, the oracle for the kernels. On random weights the
+  kernels are BF16-identical to it on 99.996% of outputs (the rest one BF16 ulp, at rounding
+  boundaries).
+
+End to end on one card (TP1, no drafter, greedy, top-5 logprobs, the real checkpoint):
+
+- **Kernels against the oracle: identical.** With `VLLM_GLMIMMER_NO_SPLIT_K=1` the kernel
+  server and the oracle server produce the same 8 continuations and the same logprobs to every
+  printed digit: max |d| 0.000000 over all 384 tokens and 1,920 top-5 entries. The oracle
+  reproduces the kernels' FP32 arithmetic exactly (integer dot and sum exact in float64, one
+  FP32 rounding per fma, the token scale in FP32), so this covers the load-time layout
+  permutation, the quantizer, both GEMMs on prefill and decode batches, and the scale packing.
+- **Split-K:** Meta's design scales each split's FP32 partial by the token scale before the
+  ordered FP32 sum, so a split result differs from the unsplit one by one BF16 ulp in a few
+  outputs (that was the whole of an earlier kernel-vs-oracle gap: mean 0.023 nats, prompt
+  dependent). Against the oracle told the split, the kernel is identical in 270 (shape, split)
+  cases. The kernels use split 1 from 80 column blocks up and a split only for narrow layers
+  (q/k/v: 70 -> 35 us).
+- **Against the fallback** (the fake-quantized BF16 GEMM, the eager QAD numerics): median 0.003
+  nats per token on identical context (mean 0.039, worst 0.53 over 235 shared-prefix tokens),
+  diverging only where the top two tokens are within that margin; both produce coherent code
+  and arithmetic. The difference is the rounding of weights to BF16 in the eager chain,
+  accumulated over 52 layers, and is the intended change.
+- Each server is reproducible across boots and runs (identical logprobs), and the MLP
+  activation order (below) does not move these logprobs at the printed precision.
+
+## What a decode step is made of (TP4, the production recipe)
+
+The first TP4 boot of the recipe (`TP=4`, DFlash-2 at NS=15, 1M context, 20.77 GiB of KV per
+rank) serves coherent greedy text, and its kernels are the same ones validated above. Its decode
+step, however, was GPU-bound at 70-83 ms even for a single stream, against the 23 ms the five
+GEMMs of a layer need. The step was taken apart with what works on this stack: the fork's
+graph-safe step phases (`[pphase]`, `[graphtime]`) on the live server, and standalone
+microbenchmarks of each piece on the same cards (`agents/tmp/glimmer15/`: `rccl_coll.py`,
+`attn_bench.py`, `node_overhead.py`). The external tracers do not work here: rocprofv3's kernel
+tracing spins every worker queue at the first traced dispatch, the torch profiler records CPU
+ops only, and event pairs captured inside a graph cannot be queried across replays.
+
+Without the drafter (greedy, short prompts), before the row-amax fix below: **C1 14.0 tok/s
+(70.7 ms/step), C8 91.5 tok/s (87 ms/step), C32 316 tok/s (101 ms/step)**. All CPU phases of a
+step together take ~6 ms; the target's forward graph alone replays in 82.7 ms at M = 1. The
+pieces, per step at M = 16:
+
+| Piece | Measured | Per step |
+|---|---|---|
+| 5 GEMMs per layer (the kernels above) | 0.43 ms per layer | ~23 ms |
+| **Row-amax all-gather, 2 per layer** (RCCL, `[16, 1]` fp32) | 225 us in a graph | **22-23 ms** |
+| ~100 small kernels per layer: RMSNorm as ~10 eager ops x 4, QK-norms, casts, quantizer passes, rotary, residual adds | 1.5 us per graph node, 25 us per eager-op norm | ~18 ms |
+| Row-parallel all-reduce, 2 per layer (the fork's custom AR) | 21 us | 2.2 ms |
+| Attention, 52 layers | 18-51 us per call | 1.2 ms |
+
+That sums to the measured step. The largest item after the GEMMs was the exchange my W4A8 row
+shards need: Meta's per-token scale is the amax of the *whole* row, which a rank holding a row
+shard cannot know, and the first wiring moved it with an RCCL all-gather, whose cost on gfx908 is
+~0.2 ms whatever the payload. It now goes through the custom all-reduce: a `[rows, tp]` matrix
+whose `rank` column carries this rank's amax and is zero elsewhere sums to every rank's amax in
+every column (one contributor per column, so the sum is exact), and the local maximum is the
+value the all-gather produced — 53 us against 248 us on a real four-card custom all-reduce,
+exact on every shape tried (`agents/tmp/glimmer15/amax_tp4_check.py`). `VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1`
+keeps the earlier exchange for A/B runs.
+
+With the drafter the step carries the verification batch (M = 16 at C1, 512 at C32) and the
+draft; greedy acceptance of this 5-layer DFlash-2 draft, per position 0..14, is
+`[0.94, 0.88, 0.75, 0.75, 0.69, 0.56, 0.56, 0.56, 0.50, 0.31, 0.25, 0.19, 0.12, 0.06, 0]` on
+code and `[0.89, 0.51, 0.46, 0.46, 0.23, 0.14, 0, ...]` on factual prose: 8.1 and 3.7 tokens per
+step, and the maximum 16 on text that is fully predictable.
+
+Attention is negligible at short context and was the whole long-context cost. Measured per
+layer-call (`agents/tmp/glimmer15/attn_bench.py`, `attn_blockm.py`):
+
+| q4 global-attention kernel (13 layers) | generic launch | 128 rows, 4 warps |
+|---|---|---|
+| prefill chunk of 2048 tokens at 40k | 106 ms | 32 ms |
+| prefill chunk of 2048 tokens at 10k | 23.5 ms | 7.4 ms |
+| prefill chunk of 2048 tokens at 2k | 2.80 ms | 1.01 ms |
+| decode, 32 streams at 40k | 4.4 ms | (decode keeps its launch) |
+| verify, 32 streams x 16 rows at 40k | 34-73 ms | 48 ms (not default) |
+
+The generic launch gives a program 16 rows, which at GQA 8:1 is two query tokens, so every
+K/V tile is fetched and dequantized once per query pair: quadratic in a prefill chunk's
+context. With 128 rows per program (`VLLM_UA_PREFILL_BLOCKM=128`, the lever the BF16 kernel
+already had and the recipe now exports; the q4 launcher got it too) the same kernel is 3.3x
+faster at every context. Before that, a single 40k prompt took 95 s to prefill (421 tok/s),
+21.7k took 35 s and 10k 11.5 s. The kernel itself is compute-bound on dequantization — about
+40 wavefront-instructions per 64 elements, with masked transposed byte loads — and its split-KV
+path is off for verify batches (`q_len > 8`), which is where the rest of the long-context step
+time sits: 48 ms per layer-call for 32 verify rows at 40k is still ~600 ms per step over 13
+layers. The BF16 sliding-window layers stay at 225 us per layer at any context because they
+read a window.
+
 ## What this means for the targets
 
-Muse Glimmer 1.5 is 25.1B parameters; its dense part costs 51.2 GFLOP per token.
+The targets were decode above 1000 tok/s aggregate at 40k context and C32, and prefill above
+10k tok/s. Neither is met, and the measurements say why.
 
-- Prefill: the four cards' raw int8 rate is 393 TOPS, which is 7.8k tok/s with every MFMA cycle
-  busy and nothing else costing time. A real GEMM at 65-70% of that is 3.3k-4.1k tok/s for the
-  GEMMs alone. 10k tok/s is above the hardware's raw rate at this power cap.
-- Decode is bound by the sustained 105 W regime, per rank and per step:
-  - Weights: 25.1B int4 codes plus FP16 group metadata is about 13 GB, 3.3 GB per rank, which
-    is 6.5 ms per step at the sustained 502 GB/s (3.3 ms in a burst). The streaming kernel is at
-    37-51% of that ceiling today.
-  - With the DFlash-2 draft at C32 the target verifies M = 256 rows per step: 3.2 TFLOP per
-    rank, at least 34 ms at the sustained 94 TOPS int8 peak, before attention.
-  - Attention at 40k context: 2 KV heads x 128 in BF16 is 1 KB per token per layer; 13 of 52
-    layers are full attention (39 are 2048 sliding window), so 612 MB per stream per step, 19.6
-    GB per rank (two KV heads cannot be split four ways; every rank reads all of it), 39 ms at
-    the sustained rate. The checkpoint's own q4 group-32 KV format would cut this about 3x.
-- So 1000 tok/s at 40k x C32 is five to ten times above what this hardware configuration can
-  read or multiply per step; at short context the ceiling is roughly 110-140 tok/s with
-  speculation and less without it. An earlier version of this section said decode at 1000 tok/s
-  fits; that assumed burst bandwidth and left out the verification compute. The kernels are
-  still worth their speed (each is the fastest known for its shape on this card), but the
-  target is not a tuning goal: it needs a different power envelope or a smaller model.
+Served, TP4, DFlash-2 at NS=15, recipe sampling (temperature 1.0, top-p 0.95, top-k 20), three
+repeats each on one boot (`agents/tmp/glimmer15/measure2.sh fix2`, corpus
+`manifest_c32.json`, sha256 `44da643d…`):
+
+| Workload | Decode | Tokens/step | Step | TTFT p50 / p95 | Request time p50 / p95 |
+|---|---|---|---|---|---|
+| W1 C32, shared 44k prefix | 32-35 tok/s (1.0 per stream) | 2.93 | 2.85-3.09 s | 5.9-6.3 / 8.9-9.6 s | 241-257 / 253-272 s |
+| W1 C12, shared 22k prefix | 49-52 tok/s (4.0 per stream) | 2.89 | 0.69-0.73 s | 2.8-2.9 / 2.8-2.9 s | 65-68 / 68-72 s |
+| W2 C12, cold 2k prompts | 332-341 tok/s | 6.3-6.5 | prefill mixed in | 14.9-15.9 / 22-24 s | 31-33 / 40-43 s |
+| W5 C1 witness | 32 tok/s | 3.8 | 117 ms | 2.8 s | 10.8 s |
+
+Per-position acceptance under sampling is `[0.65, 0.41, 0.24, 0.16, 0.11, 0.08, 0.06,
+0.05, …]` for W1: 2.9 tokens per step, the same at C12 and C32, so tokens per step are not what
+limits C32. Greedy diagnostics on predictable text (the synthetic probes) reach 600-780 tok/s
+at C32 over short contexts with 14.5 tokens per step.
+
+- **Decode at 40k x C32 is 32-35 tok/s: a 3 s step.** About 0.5 s of it is the short-context
+  step above; the rest scales with context: the verify batch's q4 attention has no split-KV
+  path (48-73 ms per layer-call for 32 verify rows at 40k, 0.6-0.9 s over 13 layers), and
+  the draft's own work at 44k has not been profiled yet. Fixing the attention launch for
+  prefill did not touch this path.
+- **Decode at short context is bounded by the step, not by acceptance.** Without the drafter a
+  step is about 50-60 ms (14 tok/s for one stream, 316 tok/s at C32 before the row-amax fix,
+  101 ms/step); with it, 62 ms and 2.9-6.5 tokens per step. A 1000 tok/s aggregate at C32
+  needs a 32 ms step at 1 token per stream, or 62 ms at 2 tokens: the five GEMMs alone are
+  23 ms at this power cap (the streaming kernel reads 3.2 GB per rank per step at 37-51% of
+  the card's sustained 502 GB/s), and ~5,000 small kernels and four collectives per layer
+  take another ~30 ms.
+- **Prefill is 888-1300 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
+  GFLOP per token over four cards at the tile kernel's measured 43.6 TOPS each) and a raw
+  int8 MFMA ceiling of 7.3k tok/s at the sustained 94 TOPS per card. 10k tok/s is above the
+  raw rate. The gap to 3.4k is not yet attributed: the q4 attention launch fix took 40k
+  prefill from 421 to 888 tok/s, and about 70% of a short prefill chunk is still outside the
+  GEMMs.
+
+The kernels are the fastest known for their shapes on this card and the numerics are Meta's;
+the remaining work is in the step around them: the dequantization-bound q4 attention and its
+verify path, the small-kernel count per layer, the tile GEMM's efficiency at M = 512, and the
+NS default (per-position acceptance falls to 0.16 by position 3 under sampling, so 15 drafted
+tokens verify 32 x 16 rows for 2.9 tokens).

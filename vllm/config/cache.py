@@ -62,6 +62,7 @@ CacheDType = Literal[
     "int4_per_token_head",
     "int8_per_token_head",
     "fp8_per_token_head",
+    "q4_gs32_zpf16",
     "nvfp4",
     "nvfp4_4over6",
     "int8_block_g4",

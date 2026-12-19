@@ -1,0 +1,713 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""``q4_gs32_zpf16``: Meta's ``fractional_q4`` K/V cache.
+
+Muse Glimmer 1.5 quantizes the K and V of its 13 global (NoPE) layers with
+``fractional_q4`` in groups of 32 along head_dim, per token and per KV head;
+its 39 sliding-window layers stay BF16. For head_size 128 one K (or V) vector
+is 64 B of uint4 codes (two per byte, low nibble = even column), four FP16
+scales and four FP16 offsets: 80 B.
+
+The quantization is Meta's ``fractional_q4_qdq``
+(``examples/models/muse-glimmer/model/model.py`` of pytorch/executorch,
+BSD-3-Clause, Meta Platforms): ``scale = fp16(max(span * fp32(1/15), 2^-24))``
+with ``span = max - min`` (``|max|`` for a constant group),
+``offset = fp16(min / scale)``, ``codes = round(x / scale - offset)`` clamped
+to ``[0, 15]``, rounding half to even. The reference caches the dequantized
+``(codes + offset) * scale`` in the model dtype; the attention kernel here
+rebuilds ``bf16((code + offset) * scale)`` in FP32 before each dot, so it
+attends over exactly those values.
+
+Owns the whole mode: the write (quantize + pack) kernel, the read (split-dot
+attention) kernel and the ``reshape_and_cache_q4_gs32`` /
+``unified_attention_q4_gs32`` entry points.
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+
+from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops.triton_attention_helpers import (
+    cdiv_fn,
+    compute_kv_seq_mask,
+    compute_tile_loop_bounds,
+    init_softmax_M,
+    resolve_seq_and_query_len,
+    softmax_step,
+    store_segm_reduce_scalars,
+)
+from vllm.v1.attention.ops.triton_unified_attention import (
+    _get_tile_size,
+    reduce_segments,
+)
+
+GROUP = 32
+
+try:  # Triton >= 3.2
+    from triton.language.extra import libdevice as _libdevice
+except ImportError:  # older layouts
+    from triton.language.math import rint as _rint  # type: ignore
+else:
+    _rint = _libdevice.rint
+
+
+def row_bytes(head_size: int) -> int:
+    """Bytes per token per KV head for one of K or V."""
+    return head_size // 2 + 2 * (2 * (head_size // GROUP))
+
+
+# ----------------------------------------------------------------------
+# Write path: fractional_q4 quantize + pack
+# ----------------------------------------------------------------------
+
+
+@triton.jit
+def _quant_store(
+    x_ptr,
+    codes_ptr,
+    scales_ptr,
+    offsets_ptr,
+    base_codes,
+    base_scales,
+    base_offsets,
+    GROUP: tl.constexpr,
+    N_GROUPS: tl.constexpr,
+    HALF: tl.constexpr,
+):
+    """Quantize one head vector with ``fractional_q4_qdq`` and store its
+    packed codes, FP16 scales and FP16 offsets."""
+    grp = tl.arange(0, N_GROUPS)
+    j = tl.arange(0, HALF)
+    offs_even = grp[:, None] * GROUP + 2 * j[None, :]
+    offs_odd = offs_even + 1
+    x_even = tl.load(x_ptr + offs_even).to(tl.float32)
+    x_odd = tl.load(x_ptr + offs_odd).to(tl.float32)
+    low = tl.minimum(tl.min(x_even, axis=1), tl.min(x_odd, axis=1))
+    high = tl.maximum(tl.max(x_even, axis=1), tl.max(x_odd, axis=1))
+    span = high - low
+    span = tl.where(span > 0, span, tl.abs(high))
+    # fp32 clamp, one FP16 rounding, then FP32 arithmetic on the FP16 values.
+    scale16 = tl.maximum(span * (1.0 / 15.0), 2**-24).to(tl.float16)
+    scale = scale16.to(tl.float32)
+    offset16 = (low / scale).to(tl.float16)
+    offset = offset16.to(tl.float32)
+    # round(x / scale - offset): true division, round half to even.
+    q_even = tl.minimum(
+        tl.maximum(_rint(x_even / scale[:, None] - offset[:, None]), 0.0), 15.0
+    )
+    q_odd = tl.minimum(
+        tl.maximum(_rint(x_odd / scale[:, None] - offset[:, None]), 0.0), 15.0
+    )
+    packed = q_even.to(tl.uint8) | (q_odd.to(tl.uint8) << 4)
+    tl.store(codes_ptr + base_codes + grp[:, None] * HALF + j[None, :], packed)
+    tl.store(scales_ptr + base_scales + grp, scale16)
+    tl.store(offsets_ptr + base_offsets + grp, offset16)
+
+
+@triton.jit
+def _reshape_cache_q4_gs32_kernel(
+    key_ptr,
+    value_ptr,
+    k_codes_ptr,
+    k_scales_ptr,
+    k_offsets_ptr,
+    v_codes_ptr,
+    v_scales_ptr,
+    v_offsets_ptr,
+    slot_mapping_ptr,
+    stride_key_tok: tl.int64,
+    stride_key_head: tl.int64,
+    stride_val_tok: tl.int64,
+    stride_val_head: tl.int64,
+    stride_kc_blk: tl.int64,
+    stride_kc_slot: tl.int64,
+    stride_kc_head: tl.int64,
+    stride_ks_blk: tl.int64,
+    stride_ks_slot: tl.int64,
+    stride_ks_head: tl.int64,
+    stride_ko_blk: tl.int64,
+    stride_ko_slot: tl.int64,
+    stride_ko_head: tl.int64,
+    stride_vc_blk: tl.int64,
+    stride_vc_slot: tl.int64,
+    stride_vc_head: tl.int64,
+    stride_vs_blk: tl.int64,
+    stride_vs_slot: tl.int64,
+    stride_vs_head: tl.int64,
+    stride_vo_blk: tl.int64,
+    stride_vo_slot: tl.int64,
+    stride_vo_head: tl.int64,
+    BLOCK_SIZE: tl.constexpr,
+    GROUP: tl.constexpr,
+    N_GROUPS: tl.constexpr,
+    HALF: tl.constexpr,
+):
+    tok = tl.program_id(0)
+    head = tl.program_id(1)
+    slot = tl.load(slot_mapping_ptr + tok).to(tl.int64)
+    if slot < 0:
+        return
+    blk = slot // BLOCK_SIZE
+    sin = slot % BLOCK_SIZE
+    _quant_store(
+        key_ptr + tok * stride_key_tok + head * stride_key_head,
+        k_codes_ptr,
+        k_scales_ptr,
+        k_offsets_ptr,
+        blk * stride_kc_blk + sin * stride_kc_slot + head * stride_kc_head,
+        blk * stride_ks_blk + sin * stride_ks_slot + head * stride_ks_head,
+        blk * stride_ko_blk + sin * stride_ko_slot + head * stride_ko_head,
+        GROUP,
+        N_GROUPS,
+        HALF,
+    )
+    _quant_store(
+        value_ptr + tok * stride_val_tok + head * stride_val_head,
+        v_codes_ptr,
+        v_scales_ptr,
+        v_offsets_ptr,
+        blk * stride_vc_blk + sin * stride_vc_slot + head * stride_vc_head,
+        blk * stride_vs_blk + sin * stride_vs_slot + head * stride_vs_head,
+        blk * stride_vo_blk + sin * stride_vo_slot + head * stride_vo_head,
+        GROUP,
+        N_GROUPS,
+        HALF,
+    )
+
+
+def reshape_and_cache_q4_gs32(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    k_codes: torch.Tensor,
+    k_scales: torch.Tensor,
+    k_offsets: torch.Tensor,
+    v_codes: torch.Tensor,
+    v_scales: torch.Tensor,
+    v_offsets: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Quantize K/V with ``fractional_q4`` and write the packed cache."""
+    num_tokens, num_kv_heads, head_size = key.shape
+    assert head_size == value.shape[2] and head_size % GROUP == 0
+    n_groups = head_size // GROUP
+    _reshape_cache_q4_gs32_kernel[(num_tokens, num_kv_heads)](
+        key,
+        value,
+        k_codes,
+        k_scales,
+        k_offsets,
+        v_codes,
+        v_scales,
+        v_offsets,
+        slot_mapping,
+        key.stride(0),
+        key.stride(1),
+        value.stride(0),
+        value.stride(1),
+        k_codes.stride(0),
+        k_codes.stride(1),
+        k_codes.stride(2),
+        k_scales.stride(0),
+        k_scales.stride(1),
+        k_scales.stride(2),
+        k_offsets.stride(0),
+        k_offsets.stride(1),
+        k_offsets.stride(2),
+        v_codes.stride(0),
+        v_codes.stride(1),
+        v_codes.stride(2),
+        v_scales.stride(0),
+        v_scales.stride(1),
+        v_scales.stride(2),
+        v_offsets.stride(0),
+        v_offsets.stride(1),
+        v_offsets.stride(2),
+        BLOCK_SIZE=k_codes.shape[1],
+        GROUP=GROUP,
+        N_GROUPS=n_groups,
+        HALF=GROUP // 2,
+        num_warps=4,
+        # x / scale must stay a true division and (q + off) * s an add then
+        # a multiply: no FMA contraction in the quantizer.
+        enable_fp_fusion=False,
+    )
+
+
+# ----------------------------------------------------------------------
+# Read path: split-dot attention over the packed cache
+# ----------------------------------------------------------------------
+
+
+@triton.jit
+def _dequant_stream(codes, scales, offsets):
+    """``bf16((code + offset) * scale)`` in FP32 for one nibble stream."""
+    return ((codes.to(tl.float32) + offsets) * scales).to(tl.bfloat16)
+
+
+@triton.jit
+def _attn_q4_gs32(
+    output_ptr,
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    query_ptr,
+    k_codes_ptr,
+    k_scales_ptr,
+    k_offsets_ptr,
+    v_codes_ptr,
+    v_scales_ptr,
+    v_offsets_ptr,
+    block_tables_ptr,
+    seq_lens_ptr,
+    scale,
+    num_query_heads: tl.constexpr,
+    num_queries_per_kv: tl.constexpr,
+    block_table_stride: tl.int64,
+    query_stride_0: tl.int64,
+    query_stride_1: tl.int64,
+    output_stride_0: tl.int64,
+    output_stride_1: tl.int64,
+    BLOCK_SIZE: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
+    GROUP: tl.constexpr,
+    N_GROUPS: tl.constexpr,
+    PACKED: tl.constexpr,
+    stride_kc_blk: tl.int64,
+    stride_kc_slot: tl.int64,
+    stride_kc_head: tl.int64,
+    stride_ks_blk: tl.int64,
+    stride_ks_slot: tl.int64,
+    stride_ks_head: tl.int64,
+    stride_ko_blk: tl.int64,
+    stride_ko_slot: tl.int64,
+    stride_ko_head: tl.int64,
+    stride_vc_blk: tl.int64,
+    stride_vc_slot: tl.int64,
+    stride_vc_head: tl.int64,
+    stride_vs_blk: tl.int64,
+    stride_vs_slot: tl.int64,
+    stride_vs_head: tl.int64,
+    stride_vo_blk: tl.int64,
+    stride_vo_slot: tl.int64,
+    stride_vo_head: tl.int64,
+    query_start_len_ptr,
+    BLOCK_Q: tl.constexpr,
+    num_seqs: tl.int32,
+    BLOCK_M: tl.constexpr,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+    IS_3D: tl.constexpr,
+):
+    q_block_global_idx = tl.program_id(0)
+    kv_head_idx = tl.program_id(1)
+    segm_idx = tl.program_id(2) if IS_3D else 0
+
+    (
+        seq_idx,
+        q_block_local_idx,
+        cur_batch_in_all_start_index,
+        cur_batch_query_len,
+        seq_len,
+    ) = resolve_seq_and_query_len(
+        query_start_len_ptr, seq_lens_ptr, q_block_global_idx, num_seqs, BLOCK_Q
+    )
+
+    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
+        return
+
+    if IS_3D:
+        tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
+        if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
+            return
+    else:
+        tiles_per_segment = 0
+
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_t = tl.arange(0, TILE_SIZE)
+    query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
+
+    query_offset_0 = cur_batch_in_all_start_index + query_pos
+    query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
+
+    query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
+    query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
+
+    # Split-Q: one stream per nibble. A packed byte holds columns 2j (low)
+    # and 2j + 1 (high), which share one group, so each stream carries its own
+    # dequantized half of every group.
+    offs_p = tl.arange(0, PACKED)
+    offs_s0 = offs_p * 2
+    offs_s1 = offs_p * 2 + 1
+    # Group of packed element j: columns 2j and 2j + 1 lie in group j // 16.
+    grp_of_p = offs_p // (GROUP // 2)
+    q_base = (
+        query_offset_0[:, None] * query_stride_0
+        + query_offset_1[:, None] * query_stride_1
+    )
+    q_mask = query_mask_0[:, None] & query_mask_1[:, None]
+    Q_s0 = tl.load(query_ptr + q_base + offs_s0[None, :], mask=q_mask, other=0.0)
+    Q_s1 = tl.load(query_ptr + q_base + offs_s1[None, :], mask=q_mask, other=0.0)
+
+    block_table_offset = seq_idx * block_table_stride
+
+    M = init_softmax_M(
+        None, query_offset_1, query_mask_1, segm_idx, BLOCK_M, False, IS_3D
+    )
+    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    acc_s0 = tl.zeros([BLOCK_M, PACKED], dtype=tl.float32)
+    acc_s1 = tl.zeros([BLOCK_M, PACKED], dtype=tl.float32)
+
+    context_len = seq_len - cur_batch_query_len
+
+    loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
+        context_len,
+        seq_len,
+        cur_batch_query_len,
+        q_block_local_idx,
+        segm_idx,
+        tiles_per_segment,
+        TILE_SIZE,
+        BLOCK_M,
+        BLOCK_Q,
+        num_queries_per_kv,
+        0,
+        False,
+        IS_3D,
+    )
+
+    for j in range(loop_lo, loop_hi):
+        seq_offset = j * TILE_SIZE + offs_t
+        tile_mask = seq_offset < max_seq_prefix_len
+
+        physical_block_idx = tl.load(
+            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+        ).to(tl.int64)
+        slot_in_blk = seq_offset % BLOCK_SIZE
+
+        # K tiles are (PACKED, TILE_SIZE): codes, then the group metadata.
+        k_base = (
+            physical_block_idx[None, :] * stride_kc_blk
+            + slot_in_blk[None, :] * stride_kc_slot
+            + kv_head_idx * stride_kc_head
+        )
+        K_packed = tl.load(
+            k_codes_ptr + k_base + offs_p[:, None],
+            mask=tile_mask[None, :],
+            other=0,
+        )
+        k_meta = (
+            physical_block_idx[None, :] * stride_ks_blk
+            + slot_in_blk[None, :] * stride_ks_slot
+            + kv_head_idx * stride_ks_head
+        )
+        k_scales = tl.load(
+            k_scales_ptr + k_meta + grp_of_p[:, None],
+            mask=tile_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        k_offsets = tl.load(
+            k_offsets_ptr
+            + physical_block_idx[None, :] * stride_ko_blk
+            + slot_in_blk[None, :] * stride_ko_slot
+            + kv_head_idx * stride_ko_head
+            + grp_of_p[:, None],
+            mask=tile_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        K_s0 = _dequant_stream(K_packed & 0xF, k_scales, k_offsets)
+        K_s1 = _dequant_stream(K_packed >> 4, k_scales, k_offsets)
+
+        # V tiles are (TILE_SIZE, PACKED).
+        v_base = (
+            physical_block_idx[:, None] * stride_vc_blk
+            + slot_in_blk[:, None] * stride_vc_slot
+            + kv_head_idx * stride_vc_head
+        )
+        V_packed = tl.load(
+            v_codes_ptr + v_base + offs_p[None, :],
+            mask=tile_mask[:, None],
+            other=0,
+        )
+        v_meta = (
+            physical_block_idx[:, None] * stride_vs_blk
+            + slot_in_blk[:, None] * stride_vs_slot
+            + kv_head_idx * stride_vs_head
+        )
+        v_scales = tl.load(
+            v_scales_ptr + v_meta + grp_of_p[None, :],
+            mask=tile_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        v_offsets = tl.load(
+            v_offsets_ptr
+            + physical_block_idx[:, None] * stride_vo_blk
+            + slot_in_blk[:, None] * stride_vo_slot
+            + kv_head_idx * stride_vo_head
+            + grp_of_p[None, :],
+            mask=tile_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        V_s0 = _dequant_stream(V_packed & 0xF, v_scales, v_offsets)
+        V_s1 = _dequant_stream(V_packed >> 4, v_scales, v_offsets)
+
+        query_abs_pos = context_len + query_pos[:, None]
+        seq_mask = compute_kv_seq_mask(
+            query_abs_pos,
+            seq_offset,
+            seq_idx,
+            seq_len,
+            None,
+            0,
+            False,
+            0,
+        )
+
+        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+        S += scale * (tl.dot(Q_s0, K_s0) + tl.dot(Q_s1, K_s1))
+        S = tl.where(
+            query_mask_1[:, None] & query_mask_0[:, None] & seq_mask, S, float("-inf")
+        )
+
+        M, L, P, alpha = softmax_step(S, M, L)
+        acc_s0 = acc_s0 * alpha[:, None]
+        acc_s1 = acc_s1 * alpha[:, None]
+        P_bf16 = P.to(tl.bfloat16)
+        acc_s0 += tl.dot(P_bf16, V_s0)
+        acc_s1 += tl.dot(P_bf16, V_s1)
+
+    out_mask = query_mask_0[:, None] & query_mask_1[:, None]
+    if IS_3D:
+        segm_base = (
+            query_offset_0[:, None].to(tl.int64)
+            * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+            + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+            + segm_idx * HEAD_SIZE_PADDED
+        )
+        tl.store(
+            segm_output_ptr + segm_base + offs_s0[None, :],
+            acc_s0,
+            mask=out_mask,
+        )
+        tl.store(
+            segm_output_ptr + segm_base + offs_s1[None, :],
+            acc_s1,
+            mask=out_mask,
+        )
+        store_segm_reduce_scalars(
+            segm_max_ptr,
+            segm_expsum_ptr,
+            query_offset_0,
+            query_offset_1,
+            segm_idx,
+            M,
+            L,
+            query_mask_0,
+            query_mask_1,
+            num_query_heads,
+            NUM_SEGMENTS_PER_SEQ,
+        )
+    else:
+        acc_s0 = acc_s0 / L[:, None]
+        acc_s1 = acc_s1 / L[:, None]
+        out_base = (
+            query_offset_0[:, None] * output_stride_0
+            + query_offset_1[:, None] * output_stride_1
+        )
+        tl.store(output_ptr + out_base + offs_s0[None, :], acc_s0, mask=out_mask)
+        tl.store(output_ptr + out_base + offs_s1[None, :], acc_s1, mask=out_mask)
+
+
+def unified_attention_q4_gs32(
+    q: torch.Tensor,
+    k_codes: torch.Tensor,
+    k_scales: torch.Tensor,
+    k_offsets: torch.Tensor,
+    v_codes: torch.Tensor,
+    v_scales: torch.Tensor,
+    v_offsets: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor,
+    max_seqlen_q: int,
+    seqused_k: torch.Tensor,
+    softmax_scale: float,
+    block_table: torch.Tensor,
+    seq_threshold_3D: int | None = None,
+    num_par_softmax_segments: int | None = None,
+    softmax_segm_output: torch.Tensor | None = None,
+    softmax_segm_max: torch.Tensor | None = None,
+    softmax_segm_expsum: torch.Tensor | None = None,
+) -> None:
+    """Causal paged attention over the ``q4_gs32_zpf16`` cache, into *out*.
+
+    With the split-KV buffers supplied, decode-shaped batches (short queries,
+    many sequences) run one segment per program and ``reduce_segments``
+    combines them.
+    """
+    import vllm.envs as envs
+
+    block_size = v_codes.shape[1]
+    num_seqs = len(seqused_k)
+    num_query_heads = q.shape[1]
+    num_kv_heads = v_codes.shape[2]
+    num_queries_per_kv = num_query_heads // num_kv_heads
+    head_size = q.shape[2]
+    packed = head_size // 2
+    assert head_size % GROUP == 0 and k_codes.shape[-1] == packed
+
+    BLOCK_M = (
+        16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
+    )
+    BLOCK_Q = BLOCK_M // num_queries_per_kv
+    # Rows per program. The generic 16 rows are 2 queries at GQA 8:1, and
+    # every K/V tile is fetched and dequantized once per program: quadratic
+    # in a prefill chunk's context (107 ms per layer-call for one 2048-token
+    # chunk at 40k). Real prefill chunks take the gfx908 levers of
+    # ``triton_unified_attention`` (``VLLM_UA_PREFILL_BLOCKM`` / ``_WARPS``;
+    # 128 rows with 4 warps is 3.3x faster at every context); a verify batch
+    # (q_len = draft + 1) is decode-shaped and keeps its own lever, off by
+    # default (128 rows is 1.5x at 40k but slower for a single stream).
+    num_warps = 4
+    if max_seqlen_q > 64:
+        if blockm := os.environ.get("VLLM_UA_PREFILL_BLOCKM"):
+            BLOCK_M = max(16, int(blockm))
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
+        num_warps = int(os.environ.get("VLLM_UA_PREFILL_WARPS", "4"))
+    elif max_seqlen_q > 1:
+        if blockm := os.environ.get("VLLM_Q4_VERIFY_BLOCKM"):
+            BLOCK_M = max(16, int(blockm))
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
+            num_warps = 8 if BLOCK_M > 16 else 4
+    total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+    tile_prefill = _get_tile_size(head_size, 0, q.element_size(), is_prefill=True)
+    tile_decode = _get_tile_size(head_size, 0, q.element_size(), is_prefill=False)
+
+    use_3d = not (
+        seq_threshold_3D is None
+        or num_par_softmax_segments is None
+        or softmax_segm_output is None
+        or softmax_segm_max is None
+        or softmax_segm_expsum is None
+        or max_seqlen_q > 8
+        or num_seqs > seq_threshold_3D
+        or q.shape[0] > softmax_segm_output.shape[0]
+        or envs.VLLM_BATCH_INVARIANT
+    )
+    segm_output_ptr = softmax_segm_output if use_3d else out
+    segm_max_ptr = softmax_segm_max if use_3d else out
+    segm_expsum_ptr = softmax_segm_expsum if use_3d else out
+    num_segments = num_par_softmax_segments if use_3d else 1
+    if use_3d:
+        grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
+        tile_size = tile_decode
+    else:
+        grid = (total_num_q_blocks, num_kv_heads)
+        tile_size = tile_prefill
+
+    _attn_q4_gs32[grid](
+        output_ptr=out,
+        segm_output_ptr=segm_output_ptr,
+        segm_max_ptr=segm_max_ptr,
+        segm_expsum_ptr=segm_expsum_ptr,
+        query_ptr=q,
+        k_codes_ptr=k_codes,
+        k_scales_ptr=k_scales,
+        k_offsets_ptr=k_offsets,
+        v_codes_ptr=v_codes,
+        v_scales_ptr=v_scales,
+        v_offsets_ptr=v_offsets,
+        block_tables_ptr=block_table,
+        seq_lens_ptr=seqused_k,
+        scale=softmax_scale,
+        num_query_heads=num_query_heads,
+        num_queries_per_kv=num_queries_per_kv,
+        block_table_stride=block_table.stride(0),
+        query_stride_0=q.stride(0),
+        query_stride_1=q.stride(1),
+        output_stride_0=out.stride(0),
+        output_stride_1=out.stride(1),
+        BLOCK_SIZE=block_size,
+        TILE_SIZE=tile_size,
+        HEAD_SIZE=head_size,
+        HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+        GROUP=GROUP,
+        N_GROUPS=head_size // GROUP,
+        PACKED=packed,
+        stride_kc_blk=k_codes.stride(0),
+        stride_kc_slot=k_codes.stride(1),
+        stride_kc_head=k_codes.stride(2),
+        stride_ks_blk=k_scales.stride(0),
+        stride_ks_slot=k_scales.stride(1),
+        stride_ks_head=k_scales.stride(2),
+        stride_ko_blk=k_offsets.stride(0),
+        stride_ko_slot=k_offsets.stride(1),
+        stride_ko_head=k_offsets.stride(2),
+        stride_vc_blk=v_codes.stride(0),
+        stride_vc_slot=v_codes.stride(1),
+        stride_vc_head=v_codes.stride(2),
+        stride_vs_blk=v_scales.stride(0),
+        stride_vs_slot=v_scales.stride(1),
+        stride_vs_head=v_scales.stride(2),
+        stride_vo_blk=v_offsets.stride(0),
+        stride_vo_slot=v_offsets.stride(1),
+        stride_vo_head=v_offsets.stride(2),
+        query_start_len_ptr=cu_seqlens_q,
+        BLOCK_Q=BLOCK_Q,
+        num_seqs=num_seqs,
+        BLOCK_M=BLOCK_M,
+        NUM_SEGMENTS_PER_SEQ=num_segments,
+        IS_3D=use_3d,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+
+    if use_3d:
+        reduce_segments[(q.shape[0], num_query_heads)](
+            output_ptr=out,
+            segm_output_ptr=softmax_segm_output,
+            segm_max_ptr=softmax_segm_max,
+            segm_expsum_ptr=softmax_segm_expsum,
+            seq_lens_ptr=seqused_k,
+            num_seqs=num_seqs,
+            num_query_heads=num_query_heads,
+            out_scale_inv=1.0,
+            output_stride_0=out.stride(0),
+            output_stride_1=out.stride(1),
+            block_table_stride=block_table.stride(0),
+            TILE_SIZE=tile_decode,
+            HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+            query_start_len_ptr=cu_seqlens_q,
+            BLOCK_Q=BLOCK_Q,
+            NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
+            USE_FP8=False,
+        )
+
+
+def cache_views(kv_cache: torch.Tensor, head_size: int):
+    """Split a ``(num_blocks, num_kv_heads, block_size, 2 * row_bytes)``
+    uint8 cache into six per-half views, each
+    ``(num_blocks, block_size, num_kv_heads, width)``:
+    ``(k_codes, k_scales, k_offsets, v_codes, v_scales, v_offsets)``.
+
+    Content per (head, slot), in FP16 units: ``K codes | K scales |
+    K offsets | V codes | V scales | V offsets``.
+    """
+    row = row_bytes(head_size)
+    assert kv_cache.shape[-1] == 2 * row and kv_cache.dtype == torch.uint8
+    code_units = head_size // 4  # two codes per byte
+    meta_units = head_size // GROUP  # one FP16 scale or offset per group
+    f16 = kv_cache.view(torch.float16).transpose(1, 2)
+    views = []
+    for base in (0, head_size // 4 + 2 * meta_units):
+        codes = f16[..., base : base + code_units].view(torch.uint8)
+        scales = f16[..., base + code_units : base + code_units + meta_units]
+        offsets = f16[
+            ..., base + code_units + meta_units : base + code_units + 2 * meta_units
+        ]
+        views += [codes, scales, offsets]
+    return tuple(views)

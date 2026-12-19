@@ -1,0 +1,117 @@
+# Muse Glimmer 1.5 30B INT4 on 4x MI100 (`glimmer15`)
+
+Muse Glimmer 1.5 30B in Meta's `fractional_q4` INT4 format with its INT4
+DFlash-2 assistant, served on four Instinct MI100 (gfx908) with the
+checkpoint's own numerics: no gfx908 INT8 lever touches it. The model keeps
+its packed uint4 weights and FP16 group metadata, its per-token INT8
+activation quantization, its q4 group-32 K/V cache on the 13 global-attention
+layers and BF16 cache on the 39 sliding-window layers, and its packed Q4_1 /
+Q8_0 vision encoder.
+
+## Install
+
+- Checkpoints: `~/models/Muse-Glimmer-1.5-30B-INT4` (15 GiB) and
+  `~/models/Muse-Glimmer-1.5-30B-INT4-assistant` (1.7 GiB), from the
+  publisher's HF repos (`meta-models/...`; `mi100-serve.sh` pins the
+  revisions). Set `MODEL_DIR` / `DRAFT_MODEL_DIR` to move them.
+- Serving venv: the repo's `.venv` and the `int8-aiter` checkout as a sibling
+  (`PYTHONPATH` consumer).
+- The target's linear layers use a small HIP extension
+  (`vllm/model_executor/layers/quantization/fractional_q4/kernels/`), built
+  on first use by `hipcc` into torch's extension cache (~20 s once per source
+  revision; needs `ninja`, found next to the interpreter). The boot log says
+  `glimmer15 target linears: gfx908 QAD W4A8 kernels active`.
+
+## Start
+
+```bash
+scripts/serve_recipe_glimmer15.sh {start|stop|restart|status|supervise|prune}
+```
+
+Defaults: TP4 over XGMI, the DFlash-2 drafter with 15 speculative tokens,
+`--max-model-len 1048576`, 32 concurrent sequences, AIS weight loading. The
+API id is `muse-glimmer-1.5-30b-int4` on port 8055 (`PORT`).
+
+Environment levers: `NS` (speculative tokens; `SPEC=0` disables the
+drafter), `C`, `MAXLEN`, `MI100_XGMI=off` for PCIe, `TPS`, `MI100_DEVICES`,
+`EAGER=1`. A first boot at a new tensor-parallel size writes the per-rank AIS
+repack cache (16-25 minutes); later boots load in 2-3.5 minutes and are
+serving about 6 minutes after launch. A boot that fails during its first
+load leaves incomplete rank caches, which the next boot rewrites (slowly).
+
+At TP4 the K/V pages are shared by three kinds of layer: the q4 global
+layers at 128 tokens per block, the BF16 sliding-window layers at 32 and the
+drafter's sliding-window layers at 16, in 20,480-byte pages (about 9.0M
+tokens of cache per rank, 8.6x the 1M context).
+
+`ROCPROF=1` launches under `rocprofv3` as the Flint recipe does; on this
+checkpoint's stack the kernel trace wedges the workers at the first traced
+dispatch, so it is not a working profiler here (see the report for the
+instruments that do work).
+
+## Use
+
+```bash
+curl -s http://127.0.0.1:8055/v1/completions -H 'content-type: application/json' \
+  -d '{"model":"muse-glimmer-1.5-30b-int4","prompt":"...","max_tokens":128}'
+```
+
+The server registers the Muse chat template, tool-call and reasoning parsers
+(`--enable-auto-tool-choice --tool-call-parser muse --reasoning-parser muse`)
+and accepts images (4 per prompt).
+
+## Numerics
+
+- Target linears and lm_head: Meta's `q4_zpf16_a8` inference kernels, written
+  for gfx908 in `fractional_q4/kernels/`: an activation quantizer bit-equal
+  to `int8_act_quant`, a weight-streaming GEMM for M <= 64 and a tile GEMM
+  for M > 64, over full rows or a tensor-parallel row shard, with the exact
+  INT32 dot per 256-group and FP32 group math of the reference.
+- On a row shard the per-token scale is still the amax of the whole row: each
+  rank's amax reaches the others through the custom all-reduce (exact; see
+  `_full_row_amax`), not an RCCL all-gather, which costs a quarter of a
+  decode step on this card.
+- The MLP activation is Meta's eager order (`silu(gate)` rounded to BF16
+  before the product with `up`).
+- The checkpoint stores the canonical `low_nibble_even_col` layout; the
+  linears are permuted at load into the kernel layout of Meta's
+  `pack_q4_zpf16_linear` (a nibble permutation: same dtype, size, values).
+- Drafter: W4A16 on the packed weights (BF16 operands), BF16 sliding-window
+  KV cache; its conv projections stay BF16 as published.
+
+End to end on one card, the served logprobs are identical to an independent
+float64 oracle of Meta's inference arithmetic. Validation results, the
+anatomy of a decode step, kernel measurements and what bounds decode and
+prefill on this hardware are in
+[`docs/gfx908_w4a8_gemm_report.md`](../gfx908_w4a8_gemm_report.md); A/B rows
+are in `docs/recipes/surface_experiments_ledger.jsonl`.
+
+## Performance
+
+At TP4 with the drafter at NS=15, under the recipe's sampling (temperature
+1.0, top-p 0.95, top-k 20), three repeats each:
+
+| Workload (procedure W1-W5) | Decode | Tokens per step | Per step | TTFT p50 |
+|---|---|---|---|---|
+| W1 agent-steady, C32, shared 44k prefix | 32-35 tok/s aggregate (1.0 per stream) | 2.9 | 2.9-3.1 s | 5.9-6.3 s |
+| W1 agent-steady, C12, shared 22k prefix | 49-52 tok/s (about 4 per stream) | 2.9 | 0.69-0.73 s | 2.8-2.9 s |
+| W2 agent-cold, C12, 2k prompts | 332-341 tok/s | 6.3-6.5 | (prefill mixed in) | 14.9-15.9 s |
+| W5 witness, C1 | 32 tok/s | 3.8 | 117 ms | 2.8 s |
+
+Single-stream prefill (raw completions, one request): 1300 tok/s at 10k
+tokens, 1111 at 21.7k, 888 at 40k. Greedy diagnostics on predictable text reach
+600-780 tok/s at C32 over short contexts. The decode step is GPU-bound and
+about 60 ms at short context for a single stream even without the drafter;
+where it goes, what was fixed (the row-amax exchange, the prefill attention
+launch) and what still bounds it is in the report.
+
+Tests: `tests/quantization/test_fractional_q4.py`,
+`tests/quantization/test_fractional_q4_w4a8.py`,
+`tests/models/test_dflash2_fractional_q4.py`,
+`tests/v1/attention/test_q4_gs32_zpf16.py`.
+
+Test-only switches: `VLLM_GLMIMMER_W4A8=0` (fallback GEMM),
+`VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE=1` (Meta's inference numerics in
+float64 torch), `VLLM_FRACTIONAL_Q4_EAGER_CHAIN=1` (eager QAD numerics),
+`VLLM_GLMIMMER_NO_SPLIT_K=1` (unsplit GEMM order),
+`VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1` (the earlier row-amax exchange).

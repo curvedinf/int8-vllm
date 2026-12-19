@@ -79,6 +79,11 @@ class KVQuantMode(IntEnum):
     INT8_BLOCK_G64 = 24
     INT8_BLOCK_G128 = 25
 
+    # Meta's fractional_q4 K/V cache (Muse Glimmer 1.5 global layers): uint4
+    # codes in groups of 32 along head_dim with an FP16 scale and an FP16
+    # fractional offset per group, per token per KV head.
+    Q4_GS32_ZPF16 = 26
+
     @property
     def is_per_token_head(self) -> bool:
         """True for any per-token-head quantization mode."""
@@ -92,6 +97,11 @@ class KVQuantMode(IntEnum):
     def is_int8_block(self) -> bool:
         """True for the int8_block_g{G} (per-dim-group fp16 scale) modes."""
         return 20 <= self.value <= 25
+
+    @property
+    def is_q4_gs32(self) -> bool:
+        """True for the q4_gs32_zpf16 (fractional_q4 K/V) mode."""
+        return self == KVQuantMode.Q4_GS32_ZPF16
 
     @property
     def int8_block_group(self) -> int | None:
@@ -154,6 +164,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode.INT8_PER_TOKEN_HEAD
     if kv_cache_dtype == "fp8_per_token_head":
         return KVQuantMode.FP8_PER_TOKEN_HEAD
+    if kv_cache_dtype == "q4_gs32_zpf16":
+        return KVQuantMode.Q4_GS32_ZPF16
     _g = int8_block_group_size(kv_cache_dtype)
     if _g is not None:
         return KVQuantMode[f"INT8_BLOCK_G{_g}"]

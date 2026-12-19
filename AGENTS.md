@@ -185,7 +185,9 @@ systemd: per-recipe unit templates — `scripts/vllm-qwen4.service` (unit name
 name `vllm-inkling2mini`, the Inkling 2 Mini recipe), `scripts/vllm-flint.service` (unit name
 `vllm-flint`, the Flint recipe), `scripts/vllm-qwen38.service` /
 `scripts/vllm.service` (unit names `vllm-qwen38` and `vllm`, the Qwen3.8
-recipe) and `scripts/vllm-bolt.service` (unit name `vllm-bolt`); the copies
+recipe), `scripts/vllm-bolt.service` (unit name `vllm-bolt`) and
+`scripts/vllm-glimmer15.service` (unit name `vllm-glimmer15`, the Muse Glimmer
+1.5 recipe); the copies
 installed under `/etc/systemd/system` can lag the templates, and host-only
 settings live in their drop-ins. Hardcoded `/home/curved` paths — `%h`
 resolves to `/root` in system units, do not reintroduce it. Install: copy to

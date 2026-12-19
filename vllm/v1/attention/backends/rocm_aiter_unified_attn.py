@@ -121,6 +121,7 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
         "fp8_e4m3",
         "fp8_e5m2",
         "int8_per_token_head",
+        "q4_gs32_zpf16",
     ]
 
     @staticmethod
@@ -201,6 +202,21 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
             half = spec.head_size + 2 * spec.head_size // _g
             half = ((half + 15) // 16) * 16
             return replace(spec, state_content_bytes=2 * half)
+        if mode.is_q4_gs32:
+            # Meta's fractional_q4 K/V: per half, uint4 codes plus an FP16
+            # scale and offset per 32-wide group (80 B at head_size 128).
+            from vllm.v1.attention.ops.q4_gs32_zpf16 import row_bytes
+
+            if spec.head_size != spec.head_size_v:
+                raise ValueError(
+                    "q4_gs32_zpf16 needs K and V of the same head size"
+                )
+            content = 2 * row_bytes(spec.head_size)
+            if content % 16:
+                raise ValueError(
+                    f"q4_gs32_zpf16 content {content} B is not a multiple of 16"
+                )
+            return replace(spec, state_content_bytes=content)
         if not mode.is_per_token_head:
             return spec
         hs_k, hs_v = spec.head_size, spec.head_size_v
@@ -484,6 +500,20 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         self._block_g = (
             self._kv_quant_mode.int8_block_group if self._is_int8_block else None
         )
+        self._is_q4_gs32 = self._kv_quant_mode.is_q4_gs32
+        self._q4_views: tuple[torch.Tensor, ...] | None = None
+        self._q4_views_ptr: int | None = None
+
+    def _get_q4_views(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """The six per-half views of a ``q4_gs32_zpf16`` cache, rebuilt when
+        the bound cache changes (profiling runs before the real cache)."""
+        ptr = kv_cache.data_ptr()
+        if self._q4_views_ptr != ptr or self._q4_views is None:
+            from vllm.v1.attention.ops.q4_gs32_zpf16 import cache_views
+
+            self._q4_views = cache_views(kv_cache, self.head_size)
+            self._q4_views_ptr = ptr
+        return self._q4_views
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
@@ -664,6 +694,35 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         max_seqlen_q = attn_metadata.max_query_len
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
+
+        if self._is_q4_gs32:
+            from vllm.v1.attention.ops.q4_gs32_zpf16 import (
+                unified_attention_q4_gs32,
+            )
+
+            _segm_kw = {}
+            if os.environ.get("VLLM_G128_ATTN3D", "1") == "1":
+                if not hasattr(self, "_segm_buffers"):
+                    self._alloc_segm_buffers(kv_cache.device)
+                _segm_kw = dict(
+                    seq_threshold_3D=self._segm_seq_threshold,
+                    num_par_softmax_segments=self._segm_splits,
+                    softmax_segm_output=self._segm_out,
+                    softmax_segm_max=self._segm_max,
+                    softmax_segm_expsum=self._segm_sum,
+                )
+            unified_attention_q4_gs32(
+                query[:num_actual_tokens],
+                *self._get_q4_views(kv_cache),
+                output[:num_actual_tokens],
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                seqused_k=seqused_k,
+                softmax_scale=self.scale,
+                block_table=block_table,
+                **_segm_kw,
+            )
+            return output
 
         if attn_metadata.causal:
             if getattr(self, "_g8_k", None) is not None:
@@ -1586,6 +1645,17 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             return
         key_cache, value_cache = self._split_kv_cache(kv_cache)
 
+        if self._is_q4_gs32:
+            # fractional_q4_qdq quantize + pack (bit-identical to Meta's).
+            from vllm.v1.attention.ops.q4_gs32_zpf16 import (
+                reshape_and_cache_q4_gs32,
+            )
+
+            reshape_and_cache_q4_gs32(
+                key, value, *self._get_q4_views(kv_cache), slot_mapping
+            )
+            return
+
         # int8_block_g* and the VLLM_KV_G8 env diagnostic both take the
         # grouped-f16-scale triton writer (and skip the C++ fallback below,
         # which only knows auto/fp8).
@@ -1696,17 +1766,19 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         )
 
     def fused_rope_kvcache_supported(self):
-        if self._is_per_token_head_quant or self._is_int8_block:
+        if self._is_per_token_head_quant or self._is_int8_block or self._is_q4_gs32:
             return False
         return rocm_aiter_ops.is_enabled()
 
     def fused_qk_norm_rope_kvcache_supported(self):
-        if self._is_per_token_head_quant or self._is_int8_block:
+        if self._is_per_token_head_quant or self._is_int8_block or self._is_q4_gs32:
             # The fused op writes unquantized fp16 K into the cache.
             return False
         return rocm_aiter_ops.is_enabled()
 
     def fused_qk_norm_mrope_kvcache_supported(self) -> bool:
+        if self._is_q4_gs32:
+            return False
         return IS_AITER_FOUND
 
     def set_interleaved_v_cache(self):

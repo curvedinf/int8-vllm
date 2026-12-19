@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Muse Glimmer 1.5 30B INT4 (fractional_q4) with its INT4 DFlash-2 assistant,
+# served with the checkpoint's numerics: no gfx908 INT8 lever touches it.
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+python="${VLLM_PYTHON:-$root/.venv/bin/python}"
+model="${MODEL_DIR:-$HOME/models/Muse-Glimmer-1.5-30B-INT4}"
+draft="${DRAFT_MODEL_DIR:-$HOME/models/Muse-Glimmer-1.5-30B-INT4-assistant}"
+logs="${LOG_DIR:-$root/logs/serve_recipe_glimmer15}"
+pid_file="$logs/server.pid"
+
+launcher="$root/scripts/serve_recipe_glimmer15.sh"
+served_name=muse-glimmer-1.5-30b-int4
+recipe_label=GLIMMER15
+
+# Every lever that would replace a published tensor or arithmetic with the
+# gfx908 INT8 stack. A value that switches something on refuses the boot.
+_glimmer15_lever_on() {
+  local value="${1:-}"
+  [[ -n "$value" && ! "$value" =~ ^(0|false|off|no)$ ]]
+}
+
+serve() {
+  local tp="${TPS:-4}" pp="${MI100_PP_SIZE:-1}" load="${LOAD_FORMAT:-ais}"
+  local devices="${MI100_DEVICES:-0,1,2,3}" default_ar=1 lever
+  if [[ "${MI100_XGMI:-on}" == off ]]; then
+    default_ar=0
+    export HSA_FORCE_FINE_GRAIN_PCIE="${HSA_FORCE_FINE_GRAIN_PCIE:-1}"
+    # Four RCCL ranks need a fixed FP32 summation order across prefill
+    # chunk sizes; the XGMI profile provides that order in custom AR.
+    export VLLM_TP_AR_FP32="${VLLM_TP_AR_FP32:-gather}"
+  else
+    export VLLM_TP_CAR_MAX_BYTES="${VLLM_TP_CAR_MAX_BYTES:-67108864}"
+  fi
+  for lever in VLLM_GFX908_INT8_EMBEDDING VLLM_GFX908_INT8_LM_HEAD \
+    VLLM_GFX908_DF2_W8A8 VLLM_GFX908_DF2_CONV_I8 VLLM_GFX908_DF2_CODEBOOK_I8 \
+    VLLM_GFX908_DF2_CTXKV_W8A8 VLLM_GFX908_RESIDUAL_INT8 VLLM_DECODE_INT8_INTERMEDIATES \
+    VLLM_GFX908_O_PROJ_I8 VLLM_GFX908_DRAFT_GATED_I8 VLLM_MLP_CAR_INT8_GS32 \
+    VLLM_GFX908_EAGER_EPILOGUE; do
+    if _glimmer15_lever_on "${!lever:-}"; then
+      echo "glimmer15: $lever=${!lever} would change the published numerics; unset it" >&2
+      return 2
+    fi
+  done
+  # The activation quantizer is the checkpoint's own (per-token INT8 fake
+  # quant); the fork's lever selects a different one.
+  if [[ -n "${VLLM_GFX908_ACT_QUANT:-}" ]]; then
+    echo "glimmer15: VLLM_GFX908_ACT_QUANT is set; the checkpoint's quantizers are not selectable" >&2
+    return 2
+  fi
+  if [[ ! -r "$model/config.json" ]]; then
+    echo "Muse Glimmer 1.5 INT4 target checkpoint missing at $model" >&2
+    return 1
+  fi
+  export ROCM_PATH="${ROCM_PATH:-/opt/rocm}" HIP_PATH="${HIP_PATH:-/opt/rocm}"
+  export PATH="$(dirname -- "$python"):$ROCM_PATH/bin:$PATH"
+  export PYTHONPATH="$root/python_startup:$root:${AITER_DIR:-$root/../int8-aiter}${PYTHONPATH:+:$PYTHONPATH}"
+  export LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export GPU_ARCHS=gfx908 PYTORCH_ROCM_ARCH=gfx908 VLLM_TARGET_DEVICE=rocm
+  export FLYDSL_GPU_ARCH="${FLYDSL_GPU_ARCH:-gfx908}"
+  export VLLM_AIS_REPACK_WINDOW_MB="${VLLM_AIS_REPACK_WINDOW_MB:-16}"
+  # Prefill attention: the generic launch gives a program 16 rows (2 query
+  # tokens at GQA 8:1), so every K/V tile is fetched (and, for the q4 global
+  # layers, dequantized) once per query pair. 128 rows (16 tokens) is 3.3x
+  # faster for the q4 kernel at every context and helps the BF16 one too.
+  export VLLM_UA_PREFILL_BLOCKM="${VLLM_UA_PREFILL_BLOCKM:-128}"
+  export HIP_VISIBLE_DEVICES="$devices" CUDA_VISIBLE_DEVICES="$devices"
+  export VLLM_USE_V2_MODEL_RUNNER=1
+  export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=1
+  export VLLM_ROCM_USE_AITER_CUSTOM_AR="${VLLM_ROCM_USE_AITER_CUSTOM_AR:-0}"
+  # A set-but-empty VLLM_API_KEY serves without authentication; the key
+  # file is only read when the variable is unset.
+  if [[ ! ${VLLM_API_KEY+x} && -n "${API_KEY_FILE:-}" ]]; then
+    VLLM_API_KEY="$(tr -d '\r\n' <"$API_KEY_FILE")"
+    export VLLM_API_KEY
+  else
+    export VLLM_API_KEY
+  fi
+  echo "glimmer15 numeric contract: fractional_q4_w4a8 target (packed uint4 + FP16 scale/offset, per-token INT8 activation fake quant, BF16 GEMM); fractional_q4 W4A16 draft; KV q4_gs32_zpf16 on the 13 global layers and BF16 on the 39 sliding-window layers and the draft; packed Q4_1/Q8_0 vision; no gfx908 INT8 lever; TP=$tp PP=$pp XGMI=${MI100_XGMI:-on}" >&2
+  source "$root/scripts/mi100-cpu-map.sh"
+  local mm_limit='{"image":4,"video":0}' spec
+  local -a args=(
+    -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name"
+    "${cpu_bind_args[@]}"
+    --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}"
+    --tensor-parallel-size "$tp" --pipeline-parallel-size "$pp"
+    --dtype bfloat16 --load-format "$load"
+    --kv-cache-dtype q4_gs32_zpf16 --kv-cache-dtype-skip-layers '["sliding_window"]'
+    --max-model-len "${MAXLEN:-1048576}" --max-num-seqs "${C:-32}"
+    --max-num-batched-tokens "${MNBT:-2048}"
+    --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.92}"
+    --mm-encoder-tp-mode data --limit-mm-per-prompt "${MM_LIMIT:-$mm_limit}"
+    --generation-config auto --enable-auto-tool-choice
+    --tool-call-parser muse --reasoning-parser muse
+  )
+  if [[ "${SPEC:-1}" == 1 ]]; then
+    if [[ ! -r "$draft/config.json" ]]; then
+      echo "Muse Glimmer 1.5 INT4 DFlash-2 checkpoint missing at $draft" >&2
+      return 1
+    fi
+    spec="$("$python" - "$draft" "${NS:-15}" <<'PY'
+import json, sys
+# The assistant stores a BF16 KV cache on every layer: it never inherits the
+# target's quantized cache.
+print(json.dumps(dict(method="dflash", model=sys.argv[1],
+                      num_speculative_tokens=int(sys.argv[2]),
+                      kv_cache_dtype="bfloat16")))
+PY
+)"
+    args+=(--speculative-config "$spec")
+  fi
+  [[ "${AR:-$default_ar}" == 1 ]] || args+=(--disable-custom-all-reduce)
+  [[ "${EAGER:-0}" == 0 ]] || args+=(--enforce-eager)
+  [[ -z "${COMPILATION_CONFIG:-}" ]] || args+=(--compilation-config "$COMPILATION_CONFIG")
+  local -a launch=()
+  if [[ "${ROCPROF:-0}" == 1 ]]; then
+    # rocprofv3 boot (the Flint recipe's switch): kernel dispatch trace of
+    # the whole process tree, graph replays traced individually; CSV is
+    # written incrementally. ROCPROF_PERIOD=start:length:repeat in seconds
+    # keeps the boot untraced: tracing during the weight load wedges the
+    # workers.
+    local pdir="${ROCPROF_DIR:-$logs/rocprof}"
+    mkdir -p "$pdir"
+    local -a period=()
+    [[ -z "${ROCPROF_PERIOD:-}" ]] || period=(--collection-period "$ROCPROF_PERIOD")
+    launch=(rocprofv3 --kernel-trace -f csv -d "$pdir" "${period[@]}" --)
+  fi
+  exec "${launch[@]}" "$python" "${args[@]}" "$@"
+}
+
+source "$root/scripts/mi100-recipe-lifecycle.sh"

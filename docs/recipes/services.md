@@ -1,6 +1,6 @@
 # Run a native MI100 recipe with systemd
 
-Use these units to start Qwen3.8, Qwen4, Flint, Bolt, HY4-Flash or Inkling 2 Mini at boot on a four-card host. The services use the same GPUs and localhost port `8020`. Select one service for the host.
+Use these units to start Qwen3.8, Qwen4, Flint, Bolt, HY4-Flash, Inkling 2 Mini or Muse Glimmer 1.5 at boot on a four-card host. The services use the same GPUs and localhost port `8020`. Select one service for the host.
 
 | Model | Unit template |
 | --- | --- |
@@ -10,6 +10,7 @@ Use these units to start Qwen3.8, Qwen4, Flint, Bolt, HY4-Flash or Inkling 2 Min
 | Inkling 2 Mini | [vllm-inkling2mini.service](../../scripts/vllm-inkling2mini.service) |
 | Flint | [vllm-flint.service](../../scripts/vllm-flint.service) |
 | Nemotron Bolt | [vllm-bolt.service](../../scripts/vllm-bolt.service) |
+| Muse Glimmer 1.5 30B INT4 | [vllm-glimmer15.service](../../scripts/vllm-glimmer15.service) |
 
 ## Install a service
 
