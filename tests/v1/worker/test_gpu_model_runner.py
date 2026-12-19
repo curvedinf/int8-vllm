@@ -39,7 +39,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.system_utils import update_environment_variables
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backend import AttentionType, MultipleOf
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
@@ -56,6 +56,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
+    SlidingWindowSpec,
 )
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -517,6 +518,110 @@ def test_alignment_rejected_by_a_sibling_backend_raises(monkeypatch, cpu):
     platform = CpuPlatform if cpu else Platform
     with pytest.raises(ValueError, match="MOCK_EXACT"):
         platform.update_block_size_for_backend(vllm_config)
+
+
+def _q4_packing_backend():
+    """A backend whose q4_gs32_zpf16 pages pack one K and one V of head size
+    128 into 160 B (64 B of uint4 codes, four FP16 scales and offsets each)."""
+    from dataclasses import replace
+
+    from vllm.v1.kv_cache_interface import KVQuantMode
+
+    class _Q4PackingBackend(_mock_backend([MultipleOf(16)])):
+        @classmethod
+        def customize_spec(cls, spec):
+            if spec.kv_quant_mode == KVQuantMode.Q4_GS32_ZPF16:
+                return replace(spec, state_content_bytes=160)
+            return spec
+
+    return _Q4PackingBackend
+
+
+def _kv_page_model_config(num_kv_heads: int):
+    return SimpleNamespace(
+        dtype=torch.bfloat16,
+        get_num_kv_heads=lambda parallel_config: num_kv_heads,
+        get_head_size=lambda: 128,
+    )
+
+
+@pytest.mark.parametrize(
+    "tp_size,heads,draft_heads,block,shared",
+    [(4, 1, 2, 128, 20480), (1, 2, 8, 256, 81920)],
+)
+def test_shared_kv_page_holds_a_sliding_window_drafter(
+    tp_size, heads, draft_heads, block, shared
+):
+    """Muse Glimmer 1.5 with its DFlash-2 draft: a q4 primary, BF16 skip layers
+    and a draft whose five layers are sliding window with more KV heads per
+    rank than the target's skip layers. The shared page has to hold the draft's
+    smallest kernel page (16 tokens); sized for the target's skip layers alone
+    it is smaller than that page and the draft's padded spec would be smaller
+    than its own page."""
+    backend = _q4_packing_backend()
+    draft = _kv_page_model_config(draft_heads)
+    draft.hf_config = SimpleNamespace(layer_types=["sliding_attention"] * 5)
+    cache_config = SimpleNamespace(
+        block_size=64,
+        cache_dtype="q4_gs32_zpf16",
+        kv_cache_dtype_skip_layers=["sliding_window"],
+        mamba_page_size_padded=None,
+        skip_page_size_padded=None,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=_kv_page_model_config(heads),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+        speculative_config=SimpleNamespace(
+            draft_model_config=draft, kv_cache_dtype="bfloat16"
+        ),
+    )
+    Platform._align_heterogeneous_kv_block_size(vllm_config, backend)
+    # the primary page stays exact, and every padded spec (the target's skip
+    # layers and the draft's) fits its smallest kernel block inside it
+    assert cache_config.block_size == block
+    assert cache_config.skip_page_size_padded == shared == block * heads * 160
+    assert shared >= 16 * heads * 128 * 2 * 2
+    assert shared >= 16 * draft_heads * 128 * 2 * 2
+
+    # A full-attention drafter (no sliding layers) leaves the layout unchanged.
+    draft.hf_config = SimpleNamespace(dflash_config={})
+    cache_config.block_size = 64
+    Platform._align_heterogeneous_kv_block_size(vllm_config, backend)
+    assert cache_config.block_size == 64
+    assert cache_config.skip_page_size_padded == 64 * heads * 160
+
+
+def test_sliding_window_spec_pads_only_inside_its_own_page(default_vllm_config):
+    """A sliding-window layer pads to the shared page only while that page
+    holds its kernel block; a wider layer keeps its natural page for
+    ``unify_kv_cache_spec_page_size`` instead of a padded page smaller than
+    its own."""
+    attn = Attention.__new__(Attention)
+    torch.nn.Module.__init__(attn)
+    attn.attn_type = AttentionType.DECODER
+    attn.sliding_window = 2048
+    attn.kv_cache_dtype = "auto"
+    attn.kv_cache_torch_dtype = torch.bfloat16
+    attn.num_kv_heads, attn.head_size, attn.head_size_v = 2, 128, 128
+    attn.attn_backend = _mock_backend([MultipleOf(16)])
+    block_size = default_vllm_config.cache_config.block_size
+
+    # 2 heads x 128 x 2 B x 2 = 1,024 B per token: 16 tokens need 16,384 B.
+    default_vllm_config.cache_config.skip_page_size_padded = 10240
+    spec = attn.get_kv_cache_spec(default_vllm_config)
+    assert isinstance(spec, SlidingWindowSpec)
+    assert spec.page_size_padded is None
+    assert spec.block_size == 16 and spec.page_size_bytes == 16384
+
+    default_vllm_config.cache_config.skip_page_size_padded = 20480
+    spec = attn.get_kv_cache_spec(default_vllm_config)
+    assert spec.page_size_padded == 20480 and spec.page_size_bytes == 20480
+
+    default_vllm_config.cache_config.skip_page_size_padded = None
+    spec = attn.get_kv_cache_spec(default_vllm_config)
+    assert spec.page_size_padded is None
+    assert spec.block_size == block_size
 
 
 class _CheckpointingMambaLayer(MambaBase):

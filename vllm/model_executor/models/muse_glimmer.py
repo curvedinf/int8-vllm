@@ -35,9 +35,9 @@ import inspect
 import itertools
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import islice
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import numpy as np
 import torch
@@ -183,7 +183,11 @@ def _resize_video_frames(
     frames: Any, target_h: int, target_w: int
 ) -> np.ndarray | torch.Tensor:
     if isinstance(frames, torch.Tensor):
-        if frames.ndim == 4 and frames.shape[1] in (1, 3, 4) and frames.shape[-1] not in (1, 3, 4):
+        if (
+            frames.ndim == 4
+            and frames.shape[1] in (1, 3, 4)
+            and frames.shape[-1] not in (1, 3, 4)
+        ):
             # TCHW -> THWC
             frames_hwc = frames.permute(0, 2, 3, 1)
         else:
@@ -200,7 +204,11 @@ def _resize_video_frames(
             return resized.to(frames.dtype).permute(0, 2, 3, 1)
         frames_np = frames_hwc.cpu().numpy()
     elif isinstance(frames, np.ndarray):
-        if frames.ndim == 4 and frames.shape[1] in (1, 3, 4) and frames.shape[-1] not in (1, 3, 4):
+        if (
+            frames.ndim == 4
+            and frames.shape[1] in (1, 3, 4)
+            and frames.shape[-1] not in (1, 3, 4)
+        ):
             frames_np = np.transpose(frames, (0, 2, 3, 1))
         else:
             frames_np = frames
@@ -209,10 +217,14 @@ def _resize_video_frames(
 
     if frames_np.shape[1] == target_h and frames_np.shape[2] == target_w:
         return frames_np
-    out = np.empty((len(frames_np), target_h, target_w, frames_np.shape[-1]), dtype=np.uint8)
+    out = np.empty(
+        (len(frames_np), target_h, target_w, frames_np.shape[-1]), dtype=np.uint8
+    )
     for i, f in enumerate(frames_np):
         pil = PILImage.fromarray(f.astype(np.uint8, copy=False))
-        out[i] = np.asarray(pil.resize((target_w, target_h), PILImage.Resampling.LANCZOS))
+        out[i] = np.asarray(
+            pil.resize((target_w, target_h), PILImage.Resampling.LANCZOS)
+        )
     return out
 
 
@@ -363,12 +375,8 @@ class MuseGlimmerMultiModalProcessor(
             processor = self.info.get_hf_processor(**hf_kwargs)
             video_processor = processor.video_processor
             compression_ratio, pool_factor = self.info.get_video_compression_ratio()
-            patch_size = int(
-                hf_kwargs.get("patch_size", video_processor.patch_size)
-            )
-            merge_size = int(
-                hf_kwargs.get("merge_size", video_processor.merge_size)
-            )
+            patch_size = int(hf_kwargs.get("patch_size", video_processor.patch_size))
+            merge_size = int(hf_kwargs.get("merge_size", video_processor.merge_size))
             temporal_patch_size = int(
                 hf_kwargs.get(
                     "temporal_patch_size", video_processor.temporal_patch_size
@@ -390,7 +398,11 @@ class MuseGlimmerMultiModalProcessor(
             processed_videos = []
             group_timestamps = []
             for item in videos:
-                if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], Mapping):
+                if (
+                    isinstance(item, tuple)
+                    and len(item) == 2
+                    and isinstance(item[1], Mapping)
+                ):
                     frames, meta = item
                 else:
                     frames, meta = item, {}
@@ -411,7 +423,11 @@ class MuseGlimmerMultiModalProcessor(
                     and n_frames > temporal_patch_size
                 ):
                     sel = _sample_video_indices(
-                        n_frames, orig_fps, sampling_fps, max_frames, temporal_patch_size
+                        n_frames,
+                        orig_fps,
+                        sampling_fps,
+                        max_frames,
+                        temporal_patch_size,
                     )
                     if isinstance(frames, (np.ndarray, torch.Tensor)):
                         frames = frames[sel]
@@ -428,7 +444,9 @@ class MuseGlimmerMultiModalProcessor(
                 if rem != 0:
                     pad = temporal_patch_size - rem
                     if isinstance(frames, torch.Tensor):
-                        frames = torch.cat([frames, frames[-1:].repeat(pad, 1, 1, 1)], dim=0)
+                        frames = torch.cat(
+                            [frames, frames[-1:].repeat(pad, 1, 1, 1)], dim=0
+                        )
                     elif isinstance(frames, np.ndarray):
                         frames = np.concatenate(
                             [frames, np.repeat(frames[-1:], pad, axis=0)], axis=0
@@ -1224,7 +1242,10 @@ class MuseGlimmerVisionEncoder(nn.Module):
         patch_offset = 0
         for grid in grids:
             g_patches = grid[0] * grid[1]
-            if chunk_grids and chunk_patches + g_patches > _VISION_MAX_PATCHES_PER_CHUNK:
+            if (
+                chunk_grids
+                and chunk_patches + g_patches > _VISION_MAX_PATCHES_PER_CHUNK
+            ):
                 outputs.append(
                     self._forward_chunk(
                         pixel_values[patch_offset : patch_offset + chunk_patches],
@@ -1297,7 +1318,17 @@ class MuseGlimmerMLP(nn.Module):
                 f"MuseGlimmer uses `silu` as the hidden activation; "
                 f"got `{hidden_activation}`."
             )
-        self.act_fn = SiluAndMul()
+        # Meta's reference is the eager ``F.silu(gate) * up``: SiLU is rounded
+        # to BF16 before the product. The gfx908 kernels have that order;
+        # elsewhere vLLM's fused SiluAndMul rounds once.
+        try:
+            from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
+
+            self.act_fn: Callable[[torch.Tensor], torch.Tensor] = (
+                w4a8.silu_mul if w4a8.available() else SiluAndMul()
+            )
+        except ImportError:
+            self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
@@ -1607,6 +1638,11 @@ class MuseGlimmerForCausalLM(
     # apply as a single forward pass).
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
+            # The vision MLP's Q8_0 ``mlp.fc2`` stores its int8 codes in a
+            # tensor named ``weight``; the int8 layer's parameter is
+            # ``weight_packed`` (the fused qkv_proj keeps ``weight`` for its
+            # int8 part). Before the fc2 rename below.
+            re.compile(r"\.mlp\.fc2\.weight$"): ".mlp.fc2.weight_packed",
             re.compile(r"\.attn\.proj(?=\.|$)"): ".attn.o_proj",
             re.compile(r"\.mlp\.fc1(?=\.|$)"): ".mlp.c_fc",
             re.compile(r"\.mlp\.fc2(?=\.|$)"): ".mlp.c_proj",
@@ -1650,6 +1686,11 @@ class MuseGlimmerForCausalLM(
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
+
+    # The vision encoder runs replicated under ``--mm-encoder-tp-mode data``:
+    # its attention and MLP linears take ``disable_tp`` from
+    # ``is_vit_use_data_parallel`` (the quantized vision attention requires it).
+    supports_encoder_tp_data: ClassVar[Literal[True]] = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

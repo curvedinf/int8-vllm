@@ -661,6 +661,17 @@ class Attention(nn.Module, AttentionLayerBase):
                 block_size,
                 kv_cache_spec,
             )
+            # Pad to the shared page only while it holds this layer's page. A
+            # layer wider than the shared page was sized for (a drafter's,
+            # with more KV heads per rank than the target's skip layers) keeps
+            # its natural page, and ``unify_kv_cache_spec_page_size`` pads it
+            # to the largest page of the model instead.
+            padded_page = (
+                shared_page
+                if shared_page is not None
+                and shared_page >= sw_block_size * sw_per_token
+                else None
+            )
             return SlidingWindowSpec(
                 block_size=sw_block_size,
                 num_kv_heads=self.num_kv_heads,
@@ -669,7 +680,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
                 sliding_window=self.sliding_window,
-                page_size_padded=shared_page,
+                page_size_padded=padded_page,
             )
         else:
             return FullAttentionSpec(

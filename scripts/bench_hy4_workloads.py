@@ -69,16 +69,16 @@ def prepare(args):
         ["git", "rev-parse", args.revision], text=True
     ).strip()
     excerpts = []
-    # Preserve the original 12-request corpus for existing comparisons.
+    # Preserve the original 12-request corpus for existing comparisons. A
+    # concurrency above the number of sources reuses them at new offsets (the
+    # manifest of every smaller size is unchanged).
     size = max(12, args.concurrency)
-    if size > len(SOURCES):
-        raise ValueError(f"Only {len(SOURCES)} distinct workload excerpts are defined")
-    for name in SOURCES[:size]:
+    for name in SOURCES[: min(size, len(SOURCES))]:
         source = subprocess.check_output(["git", "show", f"{base}:{name}"], text=True)
         excerpts.append((name, tokenizer.encode(source, add_special_tokens=False).ids))
 
     def excerpt(index, count, start):
-        name, ids = excerpts[index]
+        name, ids = excerpts[index % len(excerpts)]
         if len(ids) < count:
             raise ValueError(f"Source excerpt too short for {name}")
         offset = start % (len(ids) - count + 1)
@@ -91,12 +91,12 @@ def prepare(args):
     shared = "Review these repository excerpts.\n\n" + "\n\n".join(
         excerpt(i, 1360, 730 * (i + 1)) for i in range(len(excerpts))
     )
-    short = [excerpt(i, 1950, 974 * (i + 1)) for i in range(len(excerpts))]
+    short = [excerpt(i, 1950, 974 * (i + 1)) for i in range(size)]
     corpus = {
         "revision": base,
         "shared": shared,
         "short": short,
-        "questions": QUESTIONS[:size],
+        "questions": [QUESTIONS[i % len(QUESTIONS)] for i in range(size)],
         "witness": excerpt(0, 2900, 849),
     }
     corpus["sha256"] = digest(corpus)

@@ -35,12 +35,16 @@ using Params = W4A8TileParams;
 
 struct Problem {
   int M, N, K, G;
-  std::vector<uint8_t> w;         // [N][K/2] checkpoint packed layout
+  std::vector<uint8_t> w;         // [N][K/2] linear kernel layout (byte j: code j low, 128 + j high)
   std::vector<__half> sc, of;     // [N][G]
-  std::vector<int8_t> a;          // [M][K]
+  std::vector<int8_t> a;          // [M][K] codes (reference only)
   std::vector<__half> as;         // [M]
   std::vector<uint32_t> SO;       // [G][N]
   std::vector<uint8_t> q;         // [N][K] codes (reference only)
+  // the K slice [k0, k0 + L) the kernel computes (k0 = 0, L = K: whole rows)
+  int k0 = 0, L = 0, Gt = 0, b0 = 0;
+  std::vector<int8_t> sa;         // [M][L] the slice's codes
+  std::vector<uint32_t> tso;      // [Gt][N] scales | offsets of the touched groups
 };
 
 static uint64_t rng = 0x9E3779B97F4A7C15ull;
@@ -48,6 +52,8 @@ static double rnd() {
   rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
   return (rng >> 11) * (1.0 / 9007199254740992.0);
 }
+
+static void set_shard(Problem &p, int k0, int L);
 
 static Problem make_problem(int M, int N, int K, bool extreme = false) {
   Problem p;
@@ -76,34 +82,56 @@ static Problem make_problem(int M, int N, int K, bool extreme = false) {
       memcpy(&sb, &hs, 2); memcpy(&ob, &ho, 2);
       p.SO[(size_t)g * N + n] = (uint32_t)sb | ((uint32_t)ob << 16);
     }
+  set_shard(p, 0, K);
   return p;
 }
 
-// Meta's q4_zpf16_a8_exact in double, its residual and bound (test_q4_zpf16_a8_linear.check_linear).
+// The K slice [k0, k0 + L) of a problem (both multiples of 128): the slice's codes, the scales
+// of the full-row groups it touches, and the first byte of its first 256-code block.
+static void set_shard(Problem &p, int k0, int L) {
+  p.k0 = k0; p.L = L;
+  const int g0 = k0 / GS;
+  p.Gt = (L / 128 + ((k0 / 128) & 1) + 1) / 2;
+  p.b0 = 128 * ((k0 / 128) >> 1);
+  p.sa.assign((size_t)p.M * L, 0);
+  for (int m = 0; m < p.M; ++m)
+    for (int k = 0; k < L; ++k) p.sa[(size_t)m * L + k] = p.a[(size_t)m * p.K + k0 + k];
+  p.tso.assign((size_t)p.Gt * p.N, 0);
+  for (int g = 0; g < p.Gt; ++g)
+    for (int n = 0; n < p.N; ++n) p.tso[(size_t)g * p.N + n] = p.SO[(size_t)(g0 + g) * p.N + n];
+}
+
+// Meta's q4_zpf16_a8_exact in double over the slice, its residual and bound
+// (test_q4_zpf16_a8_linear.check_linear).
 static double check(const Problem &p, const std::vector<__hip_bfloat16> &y, bool print) {
-  const int M = p.M, N = p.N, G = p.G, K = p.K;
-  std::vector<double> gsum((size_t)M * G), ex((size_t)M * N), res((size_t)M * N), colmax(N, 0.0);
-  for (int m = 0; m < M; ++m)
-    for (int g = 0; g < G; ++g) {
+  const int M = p.M, N = p.N, K = p.K, k0 = p.k0, L = p.L;
+  const int g0 = k0 / GS, G = p.Gt;
+  std::vector<int> gsum((size_t)M * G, 0);
+  std::vector<double> ex((size_t)M * N, 0.0), res((size_t)M * N, 0.0), colmax(N, 0.0);
+  for (int g = 0; g < G; ++g) {   // the slice's part of each touched group
+    const int lo = std::max(k0, (g0 + g) * GS), hi = std::min(k0 + L, (g0 + g) * GS + GS);
+    for (int m = 0; m < M; ++m) {
       int s = 0;
-      for (int i = 0; i < GS; ++i) s += p.a[(size_t)m * K + g * GS + i];
+      for (int k = lo; k < hi; ++k) s += p.a[(size_t)m * K + k];
       gsum[(size_t)m * G + g] = s;
     }
-  for (int m = 0; m < M; ++m)
-    for (int n = 0; n < N; ++n) {
-      double acc = 0, r = 0;
-      for (int g = 0; g < G; ++g) {
+    for (int m = 0; m < M; ++m)
+      for (int n = 0; n < N; ++n) {
         double dot = 0;
-        for (int i = 0; i < GS; ++i) dot += (double)p.a[(size_t)m * K + g * GS + i] * p.q[(size_t)n * K + g * GS + i];
-        const double s = (double)(float)p.sc[(size_t)n * G + g], o = (double)(float)p.of[(size_t)n * G + g];
-        acc += (dot + o * gsum[(size_t)m * G + g]) * s;
-        r += std::abs(gsum[(size_t)m * G + g]) * std::abs(s * (o + 8));
+        for (int k = lo; k < hi; ++k) dot += (double)p.a[(size_t)m * K + k] * p.q[(size_t)n * K + k];
+        const double s = (double)(float)p.sc[(size_t)n * p.G + g0 + g], o = (double)(float)p.of[(size_t)n * p.G + g0 + g];
+        ex[(size_t)m * N + n] += (dot + o * gsum[(size_t)m * G + g]) * s;
+        res[(size_t)m * N + n] += std::abs((double)gsum[(size_t)m * G + g]) * std::abs(s * (o + 8));
       }
-      const double as = (double)(float)p.as[m];
-      ex[(size_t)m * N + n] = (double)(float)(acc * as);
-      res[(size_t)m * N + n] = r * as;
+  }
+  for (int m = 0; m < M; ++m) {
+    const double as = (double)(float)p.as[m];
+    for (int n = 0; n < N; ++n) {
+      ex[(size_t)m * N + n] = (double)(float)(ex[(size_t)m * N + n] * as);
+      res[(size_t)m * N + n] *= as;
       colmax[n] = std::max(colmax[n], std::abs(ex[(size_t)m * N + n]));
     }
+  }
   long bad = 0;
   double worst = -1e300;
   for (int m = 0; m < M; ++m)
@@ -114,8 +142,8 @@ static double check(const Problem &p, const std::vector<__hip_bfloat16> &y, bool
       worst = std::max(worst, e - bound);
       if (e > bound) ++bad;
     }
-  if (print) printf("  M=%d N=%d K=%d: %ld outputs outside Meta's bound; worst (error - bound) = %.3g -> %s\n",
-                    M, N, K, bad, worst, (bad == 0 && worst <= 0) ? "PASS" : "FAIL");
+  if (print) printf("  M=%d N=%d K=%d slice[%d,%d): %ld outputs outside Meta's bound; worst (error - bound) = %.3g -> %s\n",
+                    M, N, K, k0, k0 + L, bad, worst, (bad == 0 && worst <= 0) ? "PASS" : "FAIL");
   return (bad == 0 && worst <= 0) ? 0.0 : worst;
 }
 
@@ -123,13 +151,13 @@ struct Dev {
   int8_t *a; __half *as; uint8_t *w; uint32_t *so; __hip_bfloat16 *y;
   Params p;
   void alloc(const Problem &q) {
-    CHK(hipMalloc(&a, q.a.size())); CHK(hipMalloc(&as, q.as.size() * 2));
-    CHK(hipMalloc(&w, q.w.size())); CHK(hipMalloc(&so, q.SO.size() * 4)); CHK(hipMalloc(&y, (size_t)q.M * q.N * 2));
-    CHK(hipMemcpy(a, q.a.data(), q.a.size(), hipMemcpyHostToDevice));
+    CHK(hipMalloc(&a, q.sa.size())); CHK(hipMalloc(&as, q.as.size() * 2));
+    CHK(hipMalloc(&w, q.w.size())); CHK(hipMalloc(&so, q.tso.size() * 4)); CHK(hipMalloc(&y, (size_t)q.M * q.N * 2));
+    CHK(hipMemcpy(a, q.sa.data(), q.sa.size(), hipMemcpyHostToDevice));
     CHK(hipMemcpy(as, q.as.data(), q.as.size() * 2, hipMemcpyHostToDevice));
     CHK(hipMemcpy(w, q.w.data(), q.w.size(), hipMemcpyHostToDevice));
-    CHK(hipMemcpy(so, q.SO.data(), q.SO.size() * 4, hipMemcpyHostToDevice));
-    p = Params{a, as, w, so, y, q.M, q.N, q.K};
+    CHK(hipMemcpy(so, q.tso.data(), q.tso.size() * 4, hipMemcpyHostToDevice));
+    p = Params{a, as, w + q.b0, so, y, q.M, q.N, q.L, q.k0, q.K / 2};
   }
   void free_() { hipFree(a); hipFree(as); hipFree(w); hipFree(so); hipFree(y); }
 };
@@ -203,14 +231,27 @@ int main(int argc, char **argv) {
 
   if (mode == 0 || mode == 1) {
     printf("correctness (double reference, Meta's bound, group size 256, checkpoint packed layout):\n");
+    // tuples: M, N, K[, k0, L]   (a K slice [k0, k0 + L), a tensor-parallel row shard)
     for (bool extreme : {false, true})
-      for (auto s : {std::vector<int>{256, 384, 256}, {200, 300, 512}, {129, 257, 768}, {128, 384, 6656}, {1024, 9984, 6656}}) {
+      for (auto s : {std::vector<int>{256, 384, 256}, {200, 300, 512}, {129, 257, 768}, {128, 384, 6656}, {1024, 9984, 6656},
+                     {200, 300, 19968, 4992, 4992}, {129, 257, 19968, 14976, 4992}, {256, 384, 1024, 384, 640},
+                     {1024, 9984, 19968, 0, 4992}, {1024, 9984, 19968, 9984, 4992}}) {
         Problem p = make_problem(s[0], s[1], s[2], extreme);
+        if (s.size() > 3) set_shard(p, s[3], s[4]);
         std::vector<__hip_bfloat16> y;
         run_kernel(p, y);
         if (check(p, y, true) > 0) { printf("STOP: correctness failure\n"); return 1; }
       }
     printf("correctness: PASS\n");
+  }
+  if (mode == 7) {   // one shape a few times, for the profiler: argv[2] = M (default 512)
+    const int m = argc > 2 ? atoi(argv[2]) : 512;
+    Problem q = make_problem(m, 9984, 6656);
+    Dev d; d.alloc(q);
+    dim3 grid((q.N + TILE_N - 1) / TILE_N, (q.M + TILE_M - 1) / TILE_M);
+    for (int r = 0; r < 6; ++r) { hipLaunchKernelGGL(w4a8_tile_kernel, grid, dim3(256), 0, 0, d.p); CHK(hipDeviceSynchronize()); }
+    d.free_();
+    return 0;
   }
   if (mode == 0 || mode == 2) {
     bool tel = rsmi_init(0) == RSMI_STATUS_SUCCESS;

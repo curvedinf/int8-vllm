@@ -199,3 +199,81 @@ def fractional_q4_qdq(
     offset = (low / scale).to(torch.float16).float()
     codes = torch.round(rows / scale - offset).clamp(0, 15)
     return ((codes + offset) * scale).flatten(-2).to(x.dtype)
+
+
+def inference_linear(
+    x: torch.Tensor,
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+    k_offset: int = 0,
+    length: int | None = None,
+    group_size: int = FRACTIONAL_GROUP_SIZE,
+    split: int = 1,
+) -> torch.Tensor:
+    """Meta's ``q4_zpf16_a8`` inference numerics as plain torch: the oracle
+    for the gfx908 kernels, reproducing their FP32 arithmetic bit for bit
+    (each step is exact in float64, then rounded once to FP32).
+
+    ``y[m, n] = a_scale[m] * sum_g scale[n, g] * (dot_g(q[n], a[m]) +
+    offset[n, g] * asum_g[m])`` with ``dot_g`` and ``asum_g`` exact integers.
+    ``codes`` is uint8 ``[N, K // 2]`` in the canonical layout, ``scale`` and
+    ``offset`` FP16 ``[N, K // group_size]`` over the whole row; ``x`` is this
+    rank's slice ``[k_offset, k_offset + length)`` of the activation row.
+    ``split`` is SPLIT_K: each split's FP32 partial is multiplied by the token
+    scale before the ordered sum, as in the kernels and Meta's splitk_reduce.
+    """
+    m, n = x.shape[0], codes.shape[0]
+    length = codes.shape[1] * 2 if length is None else length
+    a, a_scale = quantize_per_token_int8(x)  # == int8_act_quant
+    a = a.to(torch.float64)
+    g0, g1 = k_offset // group_size, (k_offset + length + group_size - 1) // group_size
+
+    def f32(t: torch.Tensor) -> torch.Tensor:
+        """One FP32 round-to-nearest of an exactly held value."""
+        return t.float().to(torch.float64)
+
+    out = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
+    # Meta's split-K: consecutive ranges of cdiv(G, split) whole groups, each
+    # accumulated in order, multiplied by the token scale, and the FP32 partials
+    # summed in split order.
+    ng = g1 - g0
+    splits = min(split, ng)
+    groups_of = [
+        range(
+            s * ((ng + splits - 1) // splits),
+            min((s + 1) * ((ng + splits - 1) // splits), ng),
+        )
+        for s in range(splits)
+    ]
+    rows = 4096  # the float64 codes of a whole lm_head would not fit a card
+    for r0 in range(0, n, rows):
+        r1 = min(n, r0 + rows)
+        q = (
+            unpack_uint4(codes[r0:r1])
+            .to(torch.float64)
+            .unflatten(-1, (scale.shape[1], group_size))
+        )
+        s = scale[r0:r1].to(torch.float64)
+        o = offset[r0:r1].to(torch.float64)
+        total = torch.zeros(m, r1 - r0, dtype=torch.float64, device=x.device)
+        for grp in groups_of:
+            acc = torch.zeros(m, r1 - r0, dtype=torch.float64, device=x.device)
+            for gi in grp:
+                g = g0 + gi
+                lo, hi = (
+                    max(k_offset, g * group_size),
+                    min(k_offset + length, (g + 1) * group_size),
+                )
+                acodes = a[:, lo - k_offset : hi - k_offset]
+                # The integer dot and sum are exact here, so every intermediate
+                # below is exactly representable in float64 and one FP32 rounding
+                # reproduces the kernels' fmaf(offset, asum, dot), fmaf(that,
+                # scale, acc) bit for bit.
+                dot = acodes @ q[:, g, lo - g * group_size : hi - g * group_size].T
+                asum = acodes.sum(-1)
+                acc = f32(f32(o[:, g] * asum[:, None] + dot) * s[:, g] + acc)
+            # the reduce adds the FP32 partials in split order, in FP32
+            total = f32(total + f32(acc * a_scale.to(torch.float64)))
+        out[:, r0:r1] = total.bfloat16()
+    return out

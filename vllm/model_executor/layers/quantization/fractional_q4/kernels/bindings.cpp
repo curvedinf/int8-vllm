@@ -17,6 +17,7 @@
 #include <hip/hip_fp16.h>
 
 #include "int8_act_quant.hip"
+#include "silu_mul.hip"
 #include "w4a8_stream.hip"
 #include "w4a8_tile.hip"
 
@@ -184,19 +185,25 @@ torch::Tensor w4a8_gemm_stream(torch::Tensor codes_t, torch::Tensor scale, torch
   return y;
 }
 
-// The tile GEMM for M > 64 over full rows: codes [M, K] INT8 in natural order.
-torch::Tensor w4a8_gemm_tile(torch::Tensor codes, torch::Tensor scale, torch::Tensor weight_packed, torch::Tensor so) {
+// The tile GEMM for M > 64 over the K slice [k0, k0 + L): codes [M, L] INT8 in natural
+// order, weight_packed [N, >= L / 2] UINT8 in the linear kernel layout starting at the first
+// byte of the slice's first 256-code block, so [G][N] INT32 for the touched groups.
+torch::Tensor w4a8_gemm_tile(torch::Tensor codes, torch::Tensor scale, torch::Tensor weight_packed, torch::Tensor so,
+                             int64_t k0) {
   const c10::cuda::CUDAGuard guard(codes.device());
   const auto dev = codes.device();
-  const int64_t M = codes.size(0), K = codes.size(1), N = weight_packed.size(0);
+  const int64_t M = codes.size(0), L = codes.size(1), N = weight_packed.size(0);
   check_dev(codes, dev, torch::kInt8, "codes");
   check_dev(scale, dev, torch::kFloat16, "scale");
   check_dev(weight_packed, dev, torch::kUInt8, "weight_packed");
   check_dev(so, dev, torch::kInt32, "so");
-  TORCH_CHECK(codes.is_contiguous() && codes.dim() == 2 && scale.numel() == M, "codes [M, K], scale [M]");
-  TORCH_CHECK(K % 256 == 0 && weight_packed.is_contiguous() && weight_packed.size(1) * 2 == K,
-              "K must be a multiple of 256 and weight_packed contiguous [N, K / 2]");
-  TORCH_CHECK(so.is_contiguous() && so.size(0) == K / 256 && so.size(1) == N, "so must be contiguous [K / 256][N]");
+  TORCH_CHECK(codes.is_contiguous() && codes.dim() == 2 && scale.numel() == M, "codes [M, L], scale [M]");
+  TORCH_CHECK(k0 % 128 == 0 && L % 128 == 0, "the slice must start and end on 128-column boundaries");
+  TORCH_CHECK(weight_packed.is_contiguous() && weight_packed.dim() == 2 && weight_packed.size(1) >= L / 2 &&
+                  weight_packed.size(1) % 64 == 0,
+              "weight_packed must be contiguous [N, >= L / 2] with whole 128-code blocks");
+  const int64_t groups = (L / 128 + ((k0 / 128) & 1) + 1) / 2;
+  TORCH_CHECK(so.is_contiguous() && so.size(0) == groups && so.size(1) == N, "so must be contiguous [G][N]");
   torch::Tensor y = torch::empty({M, N}, torch::TensorOptions().dtype(torch::kBFloat16).device(dev));
   W4A8TileParams p{};
   p.X = ptr<int8_t>(codes);
@@ -206,8 +213,24 @@ torch::Tensor w4a8_gemm_tile(torch::Tensor codes, torch::Tensor scale, torch::Te
   p.Y = reinterpret_cast<__hip_bfloat16 *>(y.data_ptr());
   p.M = static_cast<int>(M);
   p.N = static_cast<int>(N);
-  p.K = static_cast<int>(K);
+  p.K = static_cast<int>(L);
+  p.K0 = static_cast<int>(k0);
+  p.Wstride = static_cast<int>(weight_packed.size(1));
   w4a8_tile_launch(p, current_stream());
+  return y;
+}
+
+// silu(gate) * up of a BF16 [M, 2F] gate_up tensor in Meta's eager order -> BF16 [M, F].
+torch::Tensor silu_mul(torch::Tensor gate_up) {
+  const c10::cuda::CUDAGuard guard(gate_up.device());
+  TORCH_CHECK(gate_up.is_cuda() && gate_up.dtype() == torch::kBFloat16 && gate_up.dim() == 2 && gate_up.is_contiguous(),
+              "gate_up must be a contiguous BF16 [M, 2F] tensor");
+  const int64_t m = gate_up.size(0), f = gate_up.size(1) / 2;
+  TORCH_CHECK(gate_up.size(1) % 2 == 0, "gate_up must have an even number of columns");
+  torch::Tensor y = torch::empty({m, f}, torch::TensorOptions().dtype(torch::kBFloat16).device(gate_up.device()));
+  if (m == 0 || f == 0) return y;
+  SiluMulParams p{reinterpret_cast<const __hip_bfloat16 *>(gate_up.data_ptr()), reinterpret_cast<__hip_bfloat16 *>(y.data_ptr()), f};
+  silu_mul_launch(p, m, current_stream());
   return y;
 }
 
@@ -216,5 +239,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("act_quant", &w4a8_act_quant, "pass 2 of the per-token INT8 quantizer (codes, scale, group sums)");
   m.def("act_quant_fused", &w4a8_act_quant_fused, "the fused per-token INT8 quantizer (large M)");
   m.def("gemm_stream", &w4a8_gemm_stream, "QAD W4A8 weight-streaming GEMM for M <= 64");
-  m.def("gemm_tile", &w4a8_gemm_tile, "QAD W4A8 tile GEMM for M > 64 (full rows)");
+  m.def("gemm_tile", &w4a8_gemm_tile, "QAD W4A8 tile GEMM for M > 64 over a K slice");
+  m.def("silu_mul", &silu_mul, "silu(gate) * up in the eager BF16 order");
 }

@@ -36,7 +36,7 @@
 typedef int v4i __attribute__((ext_vector_type(4)));
 
 #define INV127 0x1.020408p-7f   /* the fp32 value nearest 1/127 (0x3c010204) */
-#define MAXG 64                            // largest supported group count (K <= 16384)
+#define MAXG 128                           // largest supported group count (K <= 32768)
 
 struct W4A8QuantParams {
   const __hip_bfloat16 *x;   // [M][...] row m at x + m * sx, the slice starts at column k0

@@ -22,17 +22,18 @@ reads the group of each K tile from the unsharded column. No padding is added
 and no scale is replicated.
 
 ``VLLM_FRACTIONAL_Q4_EAGER_CHAIN=1`` (tests only) runs every layer through the
-plain-torch reference chain instead of the kernels.
+plain-torch reference chain instead of the kernels, and
+``VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE=1`` through Meta's inference numerics
+computed by torch in float64 (``reference.inference_linear``).
 
 On gfx908 the quantized-activation layers go through Meta's inference kernels
 (``w4a8.py``: exact INT32 dot per 256-group, FP32 group math) when they are
-built: the weight-streaming GEMM for M <= 64 over any row shard and the tile
-GEMM for M > 64 over full rows. As in Meta's own stack, the linear weights are
-permuted at load into the kernel layout of ``pack_q4_zpf16_linear`` (a nibble
-permutation per 256-code block: same dtype, size, groups and values); a row
-shard keeps the canonical cut as well for the fallback (M > 64 on a shard).
-``VLLM_GLMIMMER_W4A8=0`` keeps the fallback (the fake-quantized BF16 GEMM
-above) everywhere.
+built: the weight-streaming GEMM for M <= 64 and the tile GEMM for M > 64,
+over full rows or a tensor-parallel row shard. As in Meta's own stack, the
+linear weights are permuted at load into the kernel layout of
+``pack_q4_zpf16_linear`` (a nibble permutation per 256-code block: same
+dtype, size, groups and values). ``VLLM_GLMIMMER_W4A8=0`` keeps the fallback
+(the fake-quantized BF16 GEMM above) everywhere.
 """
 
 import os
@@ -40,7 +41,11 @@ import os
 import torch
 from torch.nn import Parameter
 
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
@@ -53,8 +58,11 @@ from vllm.model_executor.utils import set_weight_attrs
 
 logger = init_logger(__name__)
 
-# Test-only oracle: the plain-torch reference chain instead of the kernels.
+# Test-only oracles: the plain-torch reference chain (the eager QAD numerics)
+# or Meta's inference numerics computed by torch in float64, instead of the
+# kernels.
 EAGER_CHAIN = os.environ.get("VLLM_FRACTIONAL_Q4_EAGER_CHAIN", "0") == "1"
+INFERENCE_ORACLE = os.environ.get("VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE", "0") == "1"
 
 FORMATS = {
     # name: (checkpoint tensors, group size)
@@ -151,39 +159,82 @@ def _gemm(x: torch.Tensor, layer, fmt: str, bias: torch.Tensor | None) -> torch.
     )
 
 
+# Tests: the all-gather exchange this one replaced (same maximum, slower).
+_AMAX_ALL_GATHER = os.environ.get("VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER", "0") == "1"
+
+# The row-amax exchange buffer (see ``_full_row_amax``): [rows, tp] FP32, zero
+# outside this rank's column. Allocated once at its full capacity: a decode
+# graph captures its address.
+_AMAX_EXCHANGE_ROWS = 65536
+_AMAX_EXCHANGE: dict[tuple[int, str], torch.Tensor] = {}
+
+
+def _full_row_amax(amax: torch.Tensor) -> torch.Tensor:
+    """The whole row's amax from every rank's piece of it (``amax`` is this
+    rank's).
+
+    The reference scale is ``max(abs(row)) / 127`` over the whole row, which a
+    rank holding a row shard cannot know alone. Each rank's amax reaches the
+    others through the custom all-reduce: a ``[rows, tp]`` matrix whose
+    ``rank`` column carries this rank's amax and is zero elsewhere sums to
+    every rank's amax in every column (one contributor per column, so the sum
+    is exact), and the local maximum equals what an all-gather yields. One
+    RCCL all-gather costs about 0.2 ms on gfx908 however small its payload,
+    against about 20 us for the custom all-reduce, and a decode step issues
+    two per layer.
+    """
+    group = get_tp_group()
+    world_size, rank = group.world_size, group.rank
+    if world_size == 1:
+        return amax
+    rows = amax.numel()
+    assert rows <= _AMAX_EXCHANGE_ROWS, rows
+    key = (world_size, str(amax.device))
+    buf = _AMAX_EXCHANGE.get(key)
+    if buf is None:
+        buf = torch.zeros(
+            _AMAX_EXCHANGE_ROWS, world_size, dtype=torch.float32, device=amax.device
+        )
+        _AMAX_EXCHANGE[key] = buf
+    view = buf[:rows]
+    view[:, rank].copy_(amax.reshape(rows))
+    if _AMAX_ALL_GATHER:
+        # The earlier exchange (tests compare the two): one RCCL all-gather.
+        return tensor_model_parallel_all_gather(view[:, :1].contiguous()).amax(-1)
+    return tensor_model_parallel_all_reduce(view).amax(-1)
+
+
 def _kernel_linear(
     x2: torch.Tensor, layer, bias: torch.Tensor | None
 ) -> torch.Tensor | None:
     """Meta's inference kernels on gfx908 (w4a8.py): the weight-streaming GEMM
-    for M <= 64 over any row shard, the tile GEMM for M > 64 over full rows.
-    None when the shape needs the fallback."""
+    for M <= 64 and the tile GEMM for M > 64, over full rows or a row shard."""
     m, length = x2.shape
     k0 = layer.fq4_k_offset
+    # rows per group-sum entry: the streaming kernel's row tile, or M rounded
+    # up to 16 for the tile kernel (which forms its own group sums)
+    mt = (1 if m <= 16 else 2 if m <= 32 else 4) if m <= 64 else (m + 15) // 16
+    if layer.fq4_row_parallel:
+        # The reference scale is the full-row amax: pass 1 on this shard, take
+        # the maximum over the ranks, then pass 2 with it.
+        amax, gsum = w4a8.quantize_amax(x2, k0, length, mt)
+        amax = _full_row_amax(amax)
+        codes, codes_t, scale, gsum = w4a8.quantize_with(x2, k0, length, mt, amax, gsum)
+    else:
+        codes, codes_t, scale, gsum = w4a8.quantize(x2, k0, length, mt)
     if m <= 64:
-        mt = 1 if m <= 16 else (2 if m <= 32 else 4)
-        if layer.fq4_row_parallel:
-            # The reference scale is the full-row amax: pass 1 on this shard,
-            # gather every rank's, then pass 2 with the maximum.
-            amax, gsum = w4a8.quantize_amax(x2, k0, length, mt)
-            amax = tensor_model_parallel_all_gather(amax.unsqueeze(-1)).amax(-1)
-            _, codes_t, scale, gsum = w4a8.quantize_with(x2, k0, length, mt, amax, gsum)
-        else:
-            _, codes_t, scale, gsum = w4a8.quantize(x2, k0, length, mt)
         y = w4a8.gemm_stream(
             codes_t,
             scale,
             gsum,
-            layer.fq4_qk,
+            layer.weight_packed,
             layer.fq4_so,
             k0,
-            w4a8.split_k(layer.fq4_qk.shape[0], length, k0),
+            w4a8.split_k(layer.fq4_so.shape[1], length, k0),
             mt,
         )
-    elif layer.fq4_row_parallel:
-        return None
     else:
-        codes, _, scale, _ = w4a8.quantize(x2, 0, length, (m + 15) // 16)
-        y = w4a8.gemm_tile(codes, scale, layer.fq4_qk, layer.fq4_so)
+        y = w4a8.gemm_tile(codes, scale, layer.weight_packed, layer.fq4_so, k0)
     if bias is not None:
         y = y + bias
     return y
@@ -268,6 +319,7 @@ class FractionalQ4LinearMethod(LinearMethodBase):
             self.quantized_act
             and self.fmt == "fractional"
             and not EAGER_CHAIN
+            and not INFERENCE_ORACLE
             and w4a8.available()
         )
 
@@ -278,7 +330,9 @@ class FractionalQ4LinearMethod(LinearMethodBase):
             layer.fq4_k = layer.fq4_stored_k
             if self._kernels_apply():
                 layer.fq4_so = w4a8.pack_scales(layer.weight_scale, layer.weight_offset)
-                layer.fq4_qk = Parameter(
+                # Full rows: the kernels serve every M, so the kernel layout
+                # replaces the canonical weights outright.
+                layer.weight_packed = Parameter(
                     w4a8.pack_linear_layout(layer.weight_packed.data),
                     requires_grad=False,
                 )
@@ -290,8 +344,8 @@ class FractionalQ4LinearMethod(LinearMethodBase):
                 f"fractional_q4: the row shard at column {k0} with {k_local} "
                 "columns is not a multiple of 16"
             )
-        if EAGER_CHAIN:
-            # The oracle keeps the whole rows and slices the columns itself.
+        if EAGER_CHAIN or INFERENCE_ORACLE:
+            # The oracles keep the whole rows and slice the columns themselves.
             layer.fq4_k_offset = k0
             layer.fq4_k = k_local
             return
@@ -304,7 +358,7 @@ class FractionalQ4LinearMethod(LinearMethodBase):
             return Parameter(param.data[:, lo:hi].contiguous(), requires_grad=False)
 
         if self._kernels_apply():
-            layer.fq4_whole_packed = layer.weight_packed.data
+            layer.fq4_whole = w4a8.pack_linear_layout(layer.weight_packed.data)
         layer.weight_packed = cut(layer.weight_packed, c0, c1)
         for name in FORMATS[self.fmt][1:]:
             setattr(layer, name, cut(getattr(layer, name), g0, g1))
@@ -312,12 +366,13 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         layer.fq4_k = k_local
         if self._kernels_apply():
             layer.fq4_so = w4a8.pack_scales(layer.weight_scale, layer.weight_offset)
-            # The kernels read the row shard in Meta's linear kernel layout. The
-            # fallback for M > 64 (the Triton GEMM) keeps the canonical cut above.
+            # The kernels read the row shard in Meta's linear kernel layout, as
+            # whole 256-code blocks starting at the shard's first block.
             b0, b1 = w4a8.shard_blocks(k0, k_local)
-            whole = w4a8.pack_linear_layout(layer.fq4_whole_packed)
-            layer.fq4_qk = Parameter(whole[:, b0:b1].contiguous(), requires_grad=False)
-            del layer.fq4_whole_packed
+            layer.weight_packed = Parameter(
+                layer.fq4_whole[:, b0:b1].contiguous(), requires_grad=False
+            )
+            del layer.fq4_whole
 
     def apply(
         self,
@@ -328,17 +383,30 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         if x.dtype != torch.bfloat16:
             raise ValueError(f"fractional_q4 takes BF16 activations; got {x.dtype}")
         x2 = x.reshape(-1, layer.fq4_k)
-        if self._kernels_apply() and not EAGER_CHAIN:
+        if self._kernels_apply():
             y = _kernel_linear(x2, layer, bias)
             if y is not None:
                 return y.reshape(*x.shape[:-1], y.shape[-1])
+        if self.quantized_act and INFERENCE_ORACLE and self.fmt == "fractional":
+            y = ref.inference_linear(
+                x2,
+                layer.weight_packed,
+                layer.weight_scale,
+                layer.weight_offset,
+                k_offset=layer.fq4_k_offset,
+                length=layer.fq4_k,
+                group_size=self.group_size,
+            )
+            if bias is not None:
+                y = y + bias
+            return y.reshape(*x.shape[:-1], y.shape[-1])
         if self.quantized_act:
             amax = None
             if layer.fq4_row_parallel:
-                # The reference scale is the full-row amax: gather every
-                # rank's piece before quantizing this shard.
+                # The reference scale is the full-row amax over every rank's
+                # piece of the row.
                 local = x2.float().abs().amax(-1, keepdim=True)
-                amax = tensor_model_parallel_all_gather(local).amax(-1, keepdim=True)
+                amax = _full_row_amax(local).unsqueeze(-1)
             x2 = ref.fake_quant_per_token_int8(x2, amax)
         if EAGER_CHAIN:
             y = _eager_linear(x2, layer, self.fmt, bias)
@@ -508,8 +576,15 @@ def _make_vision_qkv_loader(role: str, n_q: int, n_qk: int):
     row 0 and the scales after the ``q``/``k`` scales, at row ``n_qk``.
     """
 
-    def load(param: Parameter, loaded_weight: torch.Tensor) -> None:
-        shard = getattr(loaded_weight, "shard_id", None)
+    def load(
+        param: Parameter,
+        loaded_weight: torch.Tensor,
+        shard_id: str | None = None,
+        *unused,
+    ) -> None:
+        # The merged-linear loader passes the shard id; older call sites only
+        # set it on the tensor.
+        shard = shard_id or getattr(loaded_weight, "shard_id", None)
         if shard == "q":
             start = 0
         elif shard == "k":

@@ -13,9 +13,11 @@
 //   from the codes); the group term is FP32; the output is BF16.
 //
 // Inputs are consumed as the checkpoint stores them:
-//   X [M, K] int8 row-major; W [N, K/2] uint8 "packed" layout (pack_q4_zpf16_linear): within
-//   each 256-element block, byte j holds code j (low nibble) and code 128 + j (high nibble).
-//   SO uint32 [G][N]: scale fp16 low | offset fp16 high. Rows beyond M are not read.
+//   X [M, K] int8 row-major (the rank's K slice); W uint8 in the linear kernel layout
+//   (pack_q4_zpf16_linear): within each 256-element block, byte j holds code j (low nibble)
+//   and code 128 + j (high nibble). SO uint32 [G][N]: scale fp16 low | offset fp16 high for
+//   the touched groups. Rows beyond M are not read. A slice may start and end inside a group
+//   (TP4 down_proj: 4992 = 19.5 groups); its edge half groups carry their full-row scale.
 //
 // MFMA register layouts (gfx908, wave64; measured in mfma_layout_probe.hip):
 //   v_mfma_i32_32x32x8i8: A: lane = r%32 + 32*(k/4), byte k%4;  B: lane = c%32 + 32*(k/4), byte k%4;
@@ -37,7 +39,9 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 
+// __attribute__((ext_vector_type))
 #include <cstdint>
+#include <type_traits>
 
 typedef int v4i __attribute__((ext_vector_type(4)));
 typedef int v16i __attribute__((ext_vector_type(16)));
@@ -54,12 +58,19 @@ struct StageRegs {
 };
 
 struct W4A8TileParams {
+  // X: int8 codes of this rank's K slice [K0, K0 + K), natural order, row stride K
+  // W: first byte of the slice's first 256-code block (linear kernel layout), row stride Wstride;
+  //    a slice that starts or ends inside a block carries that block's whole 128 bytes
+  // SO: [G][N] scale fp16 low | offset fp16 high for the full-row groups the slice touches,
+  //     first touched group first
   const int8_t *X;
   const __half *AS;
   const uint8_t *W;
-  const uint32_t *SO;   // [G][N] scale fp16 low | offset fp16 high
+  const uint32_t *SO;
   __hip_bfloat16 *Y;
-  int M, N, K;
+  int M, N, K;      // K: slice length, a multiple of 128
+  int K0;           // slice start in the row, a multiple of 128
+  int Wstride;      // >= K / 2
 };
 
 // Launcher declaration (the bindings include this header with W4A8_DECLARATIONS_ONLY).
@@ -71,12 +82,18 @@ __global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams 
   __shared__ __align__(16) uint32_t As[NBUF][2][SK][TILE_M];        // [buf][half l/32][k-step][row]: activation word
   __shared__ __align__(16) uint32_t Bs[NBUF][SK][2][TILE_N / 4][4]; // [buf][k-step][half][lrow][c']: packed weight word
   __shared__ __align__(16) uint32_t Sc[2][TILE_N / 4][4];           // [group parity][lrow][c']: scale|offset
-  __shared__ __align__(16) uint32_t Asm[4][2][TILE_M / 4];          // [wave][group parity][row]: group sums
+  __shared__ __align__(16) uint32_t Asm[4][2][2][TILE_M / 4];       // [wave][group parity][half][row]: each lane's part of the group sums
 
   const int t = threadIdx.x, wave = t >> 6, lane = t & 63;
   const int lrow = lane & 31, lh = lane >> 5;
   const int n0 = blockIdx.x * TILE_N, m0 = blockIdx.y * TILE_M;   // column tile fastest
-  const int K = p.K, N = p.N, M = p.M, G = K / GS, nst = G * 4;
+  const int K = p.K, N = p.N, M = p.M, nst = K / 64;   // one stage per 64 codes of the slice
+  // Stage st covers the slice's codes [64 st, 64 st + 64): half-block h0 + (st >> 1) of the
+  // row (its 64-byte half is st & 1; its nibble side hi0 ^ (st >> 1)) and belongs to the
+  // full-row group (K0 + 64 st) / 256. A slice that starts inside a group has a half group first.
+  const int h0 = p.K0 >> 7, hi0 = h0 & 1, blk0 = h0 >> 1, g0 = p.K0 / GS;
+  auto gstart = [&](int st) { return st == 0 || ((p.K0 + 64 * st) % GS) == 0; };   // stage opens a group
+  auto gend = [&](int st) { return st == nst - 1 || ((p.K0 + 64 * (st + 1)) % GS) == 0; };   // stage closes one
 
   // coalesced load mapping: 64 lanes x 16 bytes = 16 rows (or columns) x 64 stage bytes
   const int lsel = lane >> 2, lpiece = lane & 3;   // lane -> row/column within 16, 16-byte piece
@@ -91,20 +108,22 @@ __global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams 
   int buf = 0, g = 0;   // set per stage; used by store_stage
 
   auto load_stage = [&](int st, StageRegs &r) {
-    const int gg = st >> 2, q = st & 3, k0 = gg * GS + q * 64;
+    const int k0 = 64 * st;                                   // first code of the stage in the slice
+    const int gg = (p.K0 + k0) / GS - g0;                     // touched group of the stage
+    const int blk = ((h0 + (st >> 1)) >> 1) - blk0;           // the stage's 256-code block
     // activations: wave w, pieces i = 0,1 -> rows m0 + 32w + 16i + lsel
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int m = m0 + wave * 32 + i * 16 + lsel;
-      r.a[i] = (m < M && k0 + 64 <= K) ? *(const v4i *)(p.X + (int64_t)m * K + k0 + lpiece * 16) : (v4i){0, 0, 0, 0};
+      r.a[i] = (m < M) ? *(const v4i *)(p.X + (int64_t)m * K + k0 + lpiece * 16) : (v4i){0, 0, 0, 0};
     }
     // weights: wave w, pieces i = 0,1 -> columns n0 + 32w + 16i + lsel
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int nc = n0 + wave * 32 + i * 16 + lsel;
-      const uint8_t *wb = p.W + (int64_t)nc * (K / 2) + gg * 128 + (q & 1) * 64 + lpiece * 16;
-      r.b[i] = (nc < N && k0 < K) ? *(const v4i *)wb : (v4i){0, 0, 0, 0};
-      r.so[i] = (q == 0 && nc < N) ? *(const uint32_t *)&p.SO[(int64_t)gg * N + nc] : 0u;
+      const uint8_t *wb = p.W + (int64_t)nc * p.Wstride + blk * 128 + (st & 1) * 64 + lpiece * 16;
+      r.b[i] = (nc < N) ? *(const v4i *)wb : (v4i){0, 0, 0, 0};
+      r.so[i] = (gstart(st) && nc < N) ? *(const uint32_t *)&p.SO[(int64_t)gg * N + nc] : 0u;
     }
   };
   auto store_stage = [&](const StageRegs &r) {
@@ -126,52 +145,74 @@ __global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams 
   // to the ring, so each stage's global loads are in flight for two whole stages.
   StageRegs r[2];
 
-  // One stage iteration. SLOT is the register set holding stage st+1 (loaded two stages earlier).
   int asum = 0;  // sum of the group's int8 codes over this lane's row (both halves)
-  auto stage_body = [&](auto par, int st) {
-    constexpr int SLOT = decltype(par)::value;
-    const int q = st & 3;
+
+  // One stage. SLOT is the register set holding stage st + 1 (loaded two stages earlier);
+  // OPENS says the stage is the first of its group. PART, SLOT and the group-end test are
+  // compile time on purpose: with them runtime, the compiler keeps the ~360-instruction
+  // epilogue in every stage as masked-off code that is still issued, and the kernel becomes
+  // instruction-issue-bound (730 instructions per stage against 2048 cycles of MFMA chain).
+  auto stage_body = [&](auto opens, auto slot, int st) {
+    constexpr bool OPENS = decltype(opens)::value;
+    constexpr int SLOT = decltype(slot)::value;
     buf = (st + 1) % NBUF;
-    g = (st + 1) >> 2;
+    g = (st + 1 < nst) ? (p.K0 + 64 * (st + 1)) / GS - g0 : 0;   // the group stage st+1 belongs to
     if (st + 1 < nst) store_stage(r[SLOT]);   // stage st+1 lands in the ring; its buffer held stage st-2
     if (st + 3 < nst) load_stage(st + 3, r[SLOT]);
-    if (q == 0) asum = 0;
+    if (OPENS) asum = 0;
     const int myrow = wave * 32 + lrow;
     const uint32_t mask = 0x0F0F0F0Fu;
     const int cbuf = st % NBUF;
-#pragma unroll
-    for (int s = 0; s < SK; ++s) {
+    const uint32_t sh = ((hi0 ^ (st >> 1)) & 1) << 2;   // 0: low nibbles of the block, 4: high
+    // One k-step: four MFMAs. ACC selects the C operand at compile time: a group's first
+    // k-step starts from zero, every other one from the accumulator.
+    auto kstep = [&](auto acc_on, int s) {
+      constexpr bool ACC = decltype(acc_on)::value;
       v4i P = *(const v4i *)&Bs[cbuf][s][lh][lrow][0];
-      const uint32_t aown = As[cbuf][lh][s][myrow], aoth = As[cbuf][lh ^ 1][s][myrow];
-      asum += __builtin_amdgcn_sdot4((int)aown, 0x01010101, 0, false) + __builtin_amdgcn_sdot4((int)aoth, 0x01010101, 0, false);
+      // this lane's half of the row's 8 codes of the k-step; the other half's part of the
+      // group sum is its own lane's, and the two meet in the epilogue
+      const uint32_t aown = As[cbuf][lh][s][myrow];
+      asum += __builtin_amdgcn_sdot4((int)aown, 0x01010101, 0, false);
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        const uint32_t b = (q < 2) ? ((uint32_t)P[c] & mask) : (((uint32_t)P[c] >> 4) & mask);
+        const uint32_t b = ((uint32_t)P[c] >> sh) & mask;
         const v16i zero = (v16i){0};
-        acc[c] = (q == 0 && s == 0) ? __builtin_amdgcn_mfma_i32_32x32x8i8((int)aown, (int)b, zero, 0, 0, 0)
-                                    : __builtin_amdgcn_mfma_i32_32x32x8i8((int)aown, (int)b, acc[c], 0, 0, 0);
+        acc[c] = ACC ? __builtin_amdgcn_mfma_i32_32x32x8i8((int)aown, (int)b, acc[c], 0, 0, 0)
+                     : __builtin_amdgcn_mfma_i32_32x32x8i8((int)aown, (int)b, zero, 0, 0, 0);
       }
-    }
-    if (q == 3) {  // ---- end of a group: epilogue ----
-      const int gg = st >> 2;
-      if (lh == 0) Asm[wave][gg & 1][lrow] = (uint32_t)asum;
-      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");  // the other lanes' group sums are visible
-      v4i asum4[4];
+    };
+    if (OPENS)
+      kstep(std::false_type{}, 0);   // the stage opens a group
+    else
+      kstep(std::true_type{}, 0);
 #pragma unroll
-      for (int qq = 0; qq < 4; ++qq) asum4[qq] = *(const v4i *)&Asm[wave][gg & 1][4 * lh + 8 * qq];
-      v4i so = *(const v4i *)&Sc[gg & 1][lrow][0];
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float sc = __half2float(__builtin_bit_cast(__half, (unsigned short)(so[c] & 0xFFFF)));
-        const float of = __half2float(__builtin_bit_cast(__half, (unsigned short)(so[c] >> 16)));
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-          const float tm = __builtin_fmaf(of, (float)asum4[j >> 2][j & 3], (float)acc[c][j]);
-          out[c][j] = __builtin_fmaf(tm, sc, out[c][j]);
-        }
-      }
-    }
+    for (int s = 1; s < SK; ++s) kstep(std::true_type{}, s);
     __syncthreads();
+  };
+
+  // End of the group that stage st closes: the FP32 group term of this lane's 16 accumulators.
+  auto epilogue = [&](int st) {
+    const int gg = (p.K0 + 64 * st) / GS - g0;
+    Asm[wave][gg & 1][lh][lrow] = (uint32_t)asum;
+    __syncthreads();  // every lane's part of the group sums is visible
+    v4i asum4[4];
+#pragma unroll
+    for (int qq = 0; qq < 4; ++qq) {
+      const v4i p0 = *(const v4i *)&Asm[wave][gg & 1][0][4 * lh + 8 * qq];
+      const v4i p1 = *(const v4i *)&Asm[wave][gg & 1][1][4 * lh + 8 * qq];
+      asum4[qq] = (v4i){p0.x + p1.x, p0.y + p1.y, p0.z + p1.z, p0.w + p1.w};
+    }
+    v4i so = *(const v4i *)&Sc[gg & 1][lrow][0];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const float sc = __half2float(__builtin_bit_cast(__half, (unsigned short)(so[c] & 0xFFFF)));
+      const float of = __half2float(__builtin_bit_cast(__half, (unsigned short)(so[c] >> 16)));
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const float tm = __builtin_fmaf(of, (float)asum4[j >> 2][j & 3], (float)acc[c][j]);
+        out[c][j] = __builtin_fmaf(tm, sc, out[c][j]);
+      }
+    }
   };
 
   load_stage(0, r[0]);
@@ -184,11 +225,25 @@ __global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams 
   if (nst > 2) load_stage(2, r[1]);
   __syncthreads();
 
-  for (int st = 0; st < nst; ++st) {
-    if (st & 1)
-      stage_body(std::integral_constant<int, 1>{}, st);
-    else
-      stage_body(std::integral_constant<int, 0>{}, st);
+  // A group is four stages, or two at an edge where the slice starts or ends inside one.
+  int st = 0;
+  if (nst >= 2 && gend(1)) {   // the slice starts inside a group: a half group comes first
+    stage_body(std::true_type{}, std::integral_constant<int, 0>{}, 0);
+    stage_body(std::false_type{}, std::integral_constant<int, 1>{}, 1);
+    epilogue(1);
+    st = 2;
+  }
+  for (; st + 4 <= nst; st += 4) {   // whole groups: four stages, then the group term
+    stage_body(std::true_type{}, std::integral_constant<int, 0>{}, st);
+    stage_body(std::false_type{}, std::integral_constant<int, 1>{}, st + 1);
+    stage_body(std::false_type{}, std::integral_constant<int, 0>{}, st + 2);
+    stage_body(std::false_type{}, std::integral_constant<int, 1>{}, st + 3);
+    epilogue(st + 3);
+  }
+  if (st < nst) {   // the slice ends inside a group: a half group last
+    stage_body(std::true_type{}, std::integral_constant<int, 0>{}, st);
+    stage_body(std::false_type{}, std::integral_constant<int, 1>{}, st + 1);
+    epilogue(st + 1);
   }
 
 #pragma unroll

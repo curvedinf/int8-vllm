@@ -19,7 +19,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 if TYPE_CHECKING:
     from torch.distributed import PrefixStore, ProcessGroup
 
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
@@ -831,7 +831,7 @@ class Platform:
         """Align block size when several KV dtypes share one block pool.
 
         A quantized primary (e.g. nvfp4) shares the block pool with one or more
-        higher-precision "padded specs" (skip layers today; the first/last-N
+        higher-precision "padded specs" (the skip layers today; the first/last-N
         sibling in the future). A padded spec's per-token page is larger than
         the primary's *and not an integer multiple of it*, so the trivial
         ``unify_kv_cache_spec_page_size`` cannot reconcile them. We do it here
@@ -859,12 +859,24 @@ class Platform:
         if not model_config:
             return
 
-        def per_token_page_bytes(dtype: "torch.dtype", cache_dtype: str) -> int:
-            """Bytes one token occupies in one layer, for the given dtype."""
+        def kv_dtype_of(cfg: "ModelConfig", cache_dtype: str) -> "torch.dtype":
+            if cache_dtype != "auto":
+                from vllm.utils.torch_utils import (
+                    kv_cache_dtype_str_to_dtype as _kcd,
+                )
+
+                return _kcd(cache_dtype, cfg)
+            return cfg.dtype
+
+        def per_token_page_bytes(
+            cfg: "ModelConfig", dtype: "torch.dtype", cache_dtype: str
+        ) -> int:
+            """Bytes one token occupies in one layer of ``cfg``, for the given
+            K/V cache dtype."""
             spec = FullAttentionSpec(
                 block_size=1,
-                num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
+                num_kv_heads=cfg.get_num_kv_heads(parallel_config),
+                head_size=cfg.get_head_size(),
                 dtype=dtype,
                 kv_quant_mode=get_kv_quant_mode(cache_dtype),
             )
@@ -872,20 +884,36 @@ class Platform:
             with set_current_vllm_config(vllm_config):
                 return backend_cls.customize_spec(spec).page_size_bytes
 
-        if cache_config.cache_dtype != "auto":
-            from vllm.utils.torch_utils import (
-                kv_cache_dtype_str_to_dtype as _kcd,
-            )
-
-            primary_dtype = _kcd(cache_config.cache_dtype, model_config)
-        else:
-            primary_dtype = model_config.dtype
-        primary_page = per_token_page_bytes(primary_dtype, cache_config.cache_dtype)
+        primary_page = per_token_page_bytes(
+            model_config,
+            kv_dtype_of(model_config, cache_config.cache_dtype),
+            cache_config.cache_dtype,
+        )
 
         # Per-token page of every higher-precision padded spec sharing the pool.
         padded_pages: list[int] = []
         if cache_config.kv_cache_dtype_skip_layers:
-            padded_pages.append(per_token_page_bytes(model_config.dtype, "auto"))
+            padded_pages.append(
+                per_token_page_bytes(model_config, model_config.dtype, "auto")
+            )
+            # A drafter with sliding-window layers builds the same padded
+            # sliding-window specs at its own width (the DFlash-2 draft of a
+            # Muse Glimmer target keeps 2 KV heads per rank against the
+            # target's 1): the shared page has to hold the draft's smallest
+            # kernel page too.
+            spec_config = vllm_config.speculative_config
+            draft_model_config = getattr(spec_config, "draft_model_config", None)
+            if draft_model_config is not None and cls._draft_has_sliding_window(
+                draft_model_config
+            ):
+                draft_cache_dtype = spec_config.kv_cache_dtype or "auto"
+                padded_pages.append(
+                    per_token_page_bytes(
+                        draft_model_config,
+                        kv_dtype_of(draft_model_config, draft_cache_dtype),
+                        draft_cache_dtype,
+                    )
+                )
         # To add the first/last-N sibling:
         #   padded_pages.append(per_token_page_bytes(<sibling_dtype>, "auto"))
         if not padded_pages:
@@ -939,6 +967,22 @@ class Platform:
         if cache_config.mamba_page_size_padded is not None:
             cache_config.mamba_page_size_padded = shared_page
 
+    @staticmethod
+    def _draft_has_sliding_window(draft_model_config: "ModelConfig") -> bool:
+        """Whether the drafter has sliding-window attention layers, which keep
+        sliding-window K/V specs and so pad to the shared page.
+
+        Mirrors the DFlash drafters' layer resolution: a ``layer_types`` entry
+        of ``sliding_attention`` marks a sliding layer; without
+        ``layer_types``, ``dflash_config.use_swa`` makes every layer sliding.
+        """
+        hf_config = draft_model_config.hf_config
+        layer_types = getattr(hf_config, "layer_types", None)
+        if layer_types is not None:
+            return any(t == "sliding_attention" for t in layer_types)
+        dflash_config = getattr(hf_config, "dflash_config", None) or {}
+        return bool(dflash_config.get("use_swa", False))
+
     @classmethod
     def _align_hybrid_block_size(
         cls,
@@ -970,10 +1014,9 @@ class Platform:
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
 
-        is_turboquant_cache = (
-            isinstance(cache_config.cache_dtype, str)
-            and cache_config.cache_dtype.startswith("turboquant_")
-        )
+        is_turboquant_cache = isinstance(
+            cache_config.cache_dtype, str
+        ) and cache_config.cache_dtype.startswith("turboquant_")
 
         if cache_config.cache_dtype == "auto":
             kv_cache_dtype = model_config.dtype

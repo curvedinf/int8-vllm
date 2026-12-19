@@ -23,6 +23,10 @@ from pathlib import Path
 
 import torch
 
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
 _ENABLED = os.environ.get("VLLM_GLMIMMER_W4A8", "1") != "0"
 _EXT = None
 _LOAD_ERROR: Exception | None = None
@@ -43,18 +47,47 @@ def _ext():
             _EXT = _compile()
         except Exception as exc:  # build or import failure: fall back, say why once
             _LOAD_ERROR = exc
+        if _EXT is not None:
+            logger.info(
+                "glimmer15 target linears: gfx908 QAD W4A8 kernels active (Meta's "
+                "q4_zpf16_a8 inference numerics; JIT extension vllm_glimmer_w4a8)"
+            )
+        else:
+            logger.warning(
+                "glimmer15 target linears: gfx908 QAD W4A8 kernels unavailable, "
+                "using the fallback GEMM: %s",
+                _LOAD_ERROR,
+            )
     return _EXT
 
 
 def _compile():
+    global _LOAD_ERROR
+    import shutil
+    import sysconfig
+
     import torch.utils.cpp_extension as cpp_extension
+
+    # hipcc needs ninja; a server started without the venv's bin dir on PATH
+    # (systemd units) still finds it next to the interpreter.
+    if shutil.which("ninja") is None:
+        os.environ["PATH"] = (
+            sysconfig.get_path("scripts") + os.pathsep + os.environ.get("PATH", "")
+        )
 
     # The GCN name (gfx908) is the only exact architecture identifier torch
     # reports on ROCm; get_device_capability() gives (9, 0) for every gfx90 part.
+    # e.g. "gfx908:sramecc+:xnack-": the kernels are written for gfx908 only
     arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") or ""
     if not arch.startswith("gfx"):
         major, minor = torch.cuda.get_device_capability()
         arch = f"gfx{major}{minor}"
+    arch = arch.split(":")[0]
+    if arch != "gfx908":
+        _LOAD_ERROR = RuntimeError(
+            f"the QAD W4A8 kernels are written for gfx908, not {arch}"
+        )
+        return None
     os.environ["PYTORCH_ROCM_ARCH"] = arch
     os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
     return cpp_extension.load(
@@ -62,6 +95,7 @@ def _compile():
         sources=[
             str(_HERE / "bindings.cpp"),
             str(_HERE / "int8_act_quant.hip"),
+            str(_HERE / "silu_mul.hip"),
             str(_HERE / "w4a8_stream.hip"),
             str(_HERE / "w4a8_tile.hip"),
         ],
@@ -113,9 +147,16 @@ def touched_groups(k0: int, length: int) -> int:
     return (length // 128 + (k0 // 128 & 1) + 1) // 2
 
 
+# Forces SPLIT_K 1 (tests): the unsplit order is what the oracle computes
+# unless it is told the split.
+_NO_SPLIT = os.environ.get("VLLM_GLMIMMER_NO_SPLIT_K", "0") == "1"
+
+
 def split_k(n: int, length: int, k0: int) -> int:
     """Meta's SPLIT_K choice for this shape: 1 unless the column blocks would
     leave most of the card idle, then the smallest candidate that spreads them."""
+    if _NO_SPLIT:
+        return 1
     blocks = (n + 63) // 64
     if blocks >= 80:
         return 1
@@ -223,8 +264,17 @@ def gemm_tile(
     scale: torch.Tensor,
     weight_packed: torch.Tensor,
     so: torch.Tensor,
+    k0: int,
 ) -> torch.Tensor:
-    """BF16 [M, N]: the tile GEMM over full rows."""
+    """BF16 [M, N]: the tile GEMM over the slice [k0, k0 + L)."""
     ext = _ext()
     assert ext is not None
-    return ext.gemm_tile(codes, scale, weight_packed, so)
+    return ext.gemm_tile(codes, scale, weight_packed, so, k0)
+
+
+def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
+    """BF16 [M, F]: ``silu(gate) * up`` of a BF16 [M, 2F] tensor in Meta's
+    eager order (SiLU rounded to BF16 before the product)."""
+    ext = _ext()
+    assert ext is not None
+    return ext.silu_mul(gate_up)

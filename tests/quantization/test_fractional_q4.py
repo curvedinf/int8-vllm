@@ -466,6 +466,87 @@ def _bf16_ulp_rel(got: torch.Tensor, want: torch.Tensor) -> float:
     return ((got.float() - want.float()).abs().max() / want.float().abs().max()).item()
 
 
+def test_full_row_amax_exchange_matches_the_gathered_maximum(monkeypatch):
+    """The row-amax exchange of a row shard: four ranks through the real
+    function with the collectives replaced by what they compute. Every rank
+    must end with the maximum over the whole row, bit for bit, exactly what an
+    all-gather of the pieces gives. (The same check on a real four-GPU custom
+    all-reduce is ``agents/tmp/glimmer15/amax_tp4_check.py``.)"""
+    from types import SimpleNamespace
+
+    rows, width, world = 37, 1252, 4
+    torch.manual_seed(5)
+    shards = [(torch.randn(rows, width) * 10 ** (r - 1.5)).abs() for r in range(world)]
+    shards[2][3] = 0.0  # a zero row on one rank: amax 0 there
+    pieces = [s.amax(-1) for s in shards]
+    want = torch.stack(pieces, -1).amax(-1)
+    group = SimpleNamespace(world_size=world, rank=0)
+    monkeypatch.setattr(M, "get_tp_group", lambda: group)
+    buffers, views = {}, {}
+
+    def as_rank(r):
+        # each rank has its own exchange buffer, as in its own process
+        group.rank = r
+        buffers.setdefault(r, {})
+        monkeypatch.setattr(M, "_AMAX_EXCHANGE", buffers[r])
+
+    def sum_of_views(view):
+        views[group.rank] = view.clone()
+        return sum(views[r] for r in sorted(views))
+
+    monkeypatch.setattr(M, "tensor_model_parallel_all_reduce", sum_of_views)
+    for r in range(world):  # first round: every rank publishes its column
+        as_rank(r)
+        M._full_row_amax(pieces[r])
+    for r in range(world):
+        as_rank(r)
+        assert torch.equal(M._full_row_amax(pieces[r]), want)
+    # only this rank's column is ever written; the rest of its buffer stays 0
+    for r in range(world):
+        assert views[r][:, r].equal(pieces[r])
+        assert views[r][:, [c for c in range(world) if c != r]].eq(0).all()
+
+    # The switch that keeps the earlier all-gather exchange gives the same.
+    monkeypatch.setattr(M, "_AMAX_ALL_GATHER", True)
+    monkeypatch.setattr(
+        M, "tensor_model_parallel_all_gather", lambda col: torch.stack(pieces, -1)
+    )
+    for r in range(world):
+        as_rank(r)
+        assert torch.equal(M._full_row_amax(pieces[r]), want)
+
+    # one rank: nothing to exchange
+    group.world_size = 1
+    assert M._full_row_amax(pieces[0]) is pieces[0]
+
+
+def test_drafter_conv_projection_takes_no_quant_method():
+    """The assistant stores ``attention_conv.kernel_projection`` and
+    ``mlp_conv.kernel_projection`` as plain BF16 weights. The config routes no
+    method to them, and the conv block builds them unquantized; with the config
+    passed through, ``LinearBase.__init__`` raises ("All linear layers should
+    support quant method") and the TP4 boot with the drafter dies."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.models.qwen3_dflash2 import DFlashGroupedConv
+
+    config = FractionalQ4Config()
+    for prefix in ("layers.0.attention_conv", "layers.3.mlp_conv"):
+        assert config.get_quant_method(None, prefix + ".kernel_projection") is None
+    _gpu_env()
+    conv = DFlashGroupedConv(
+        hidden_size=128,
+        taps=2,
+        group_size=16,
+        block_size=16,
+        params_dtype=torch.bfloat16,
+        prefix="layers.0.attention_conv",
+        quant_config=config,
+    )
+    assert conv.exact_bf16
+    assert isinstance(conv.kernel_projection.quant_method, UnquantizedLinearMethod)
+    assert conv.kernel_projection.weight.dtype == torch.bfloat16
+
+
 @pytest.mark.parametrize("fmt", ["fractional", "affine", "int8"])
 @pytest.mark.parametrize("quantized_act", [False, True])
 def test_packed_linear_matches_reference(fmt, quantized_act):
@@ -500,18 +581,16 @@ def test_packed_linear_matches_reference(fmt, quantized_act):
         rows = method.apply(layer, probe)
         dense = _dense(tensors, fmt).t().contiguous()
         assert torch.equal(rows.view(torch.uint16), dense.view(torch.uint16))
+    elif fmt == "fractional" and M.w4a8.available():
+        # Meta's inference kernels (gfx908) replaced the layer's weights with
+        # their kernel layout; the exact result and Meta's bound are checked in
+        # tests/quantization/test_fractional_q4_w4a8.py.
+        pass
     else:
+        # The activation quantization is the only difference from W4A16.
         plain = M.FractionalQ4LinearMethod(fmt=fmt)
         y_plain = plain.apply(layer, ref.fake_quant_per_token_int8(x))
-        if fmt == "fractional" and M.w4a8.available():
-            # Meta's inference kernels (gfx908): the exact INT32 dot and FP32
-            # group math against the W4A16 path on the same operands differ only
-            # by rounding (tests/quantization/test_fractional_q4_w4a8.py checks
-            # the exact result and Meta's bound).
-            assert _bf16_ulp_rel(y, y_plain) <= 2**-7
-        else:
-            # The activation quantization is the only difference from W4A16.
-            assert torch.equal(y.view(torch.uint16), y_plain.view(torch.uint16))
+        assert torch.equal(y.view(torch.uint16), y_plain.view(torch.uint16))
 
 
 def test_qkv_and_merged_loaders_place_every_shard():

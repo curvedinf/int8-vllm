@@ -186,21 +186,93 @@ def test_stream_gemm_within_metas_bound(m: int, n: int, k: int, k0: int, length:
         assert bad == 0, f"split={split}: {bad} outputs outside Meta's bound"
 
 
-@pytest.mark.parametrize("m,n,k", [(128, 384, 6656), (200, 300, 512), (257, 257, 768)])
-def test_tile_gemm_within_metas_bound(m: int, n: int, k: int):
+@pytest.mark.parametrize(
+    "m,n,k,k0,length",
+    [
+        (128, 384, 6656, 0, 6656),
+        (200, 300, 512, 0, 512),
+        (257, 257, 768, 0, 768),
+        (200, 300, 19968, 4992, 4992),  # TP4 down_proj shard, odd rank
+        (129, 257, 1024, 384, 640),  # both edges inside a block
+    ],
+)
+def test_tile_gemm_within_metas_bound(m: int, n: int, k: int, k0: int, length: int):
     if not w4a8.available():
         pytest.skip(f"kernels not built: {w4a8.last_error()}")
     torch.manual_seed(3)
     packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda")
     ws = (torch.rand(n, k // 256, device="cuda") * 0.08 + 0.004).half()
     wo = (torch.rand(n, k // 256, device="cuda") * 2 - 1).half()
-    so = w4a8.pack_scales(ws, wo)
+    g0, ng = k0 // 256, w4a8.touched_groups(k0, length)
+    so = w4a8.pack_scales(ws[:, g0 : g0 + ng], wo[:, g0 : g0 + ng])
     x = (
-        torch.randn(m, k, device="cuda")
+        torch.randn(m, length, device="cuda")
         * 10 ** torch.empty(m, 1, device="cuda").uniform_(-2, 3)
     ).bfloat16()
-    codes, _, scale, _ = w4a8.quantize(x, 0, k, (m + 15) // 16)
-    ex, bound = _reference_outputs(codes.int(), scale, packed, ws, wo, 0, k)
-    y = w4a8.gemm_tile(codes, scale, w4a8.pack_linear_layout(packed), so)
+    codes, _, scale, _ = w4a8.quantize(x, k0, length, (m + 15) // 16)
+    ex, bound = _reference_outputs(codes.int(), scale, packed, ws, wo, k0, length)
+    b0, b1 = w4a8.shard_blocks(k0, length)
+    qk = w4a8.pack_linear_layout(packed)[:, b0:b1].contiguous()
+    y = w4a8.gemm_tile(codes, scale, qk, so, k0)
     bad = ((y.double() - ex).abs() > bound).sum().item()
     assert bad == 0, f"{bad} outputs outside Meta's bound"
+
+
+@pytest.mark.parametrize("scale", [0.01, 1.0, 30.0])
+def test_silu_mul_is_the_eager_order(scale: float):
+    """Meta's default gate/up epilogue is ``F.silu(gate) * up``: SiLU rounded
+    to BF16 before the product (not vLLM's single-rounded SiluAndMul)."""
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(4)
+    gate_up = (torch.randn(512, 2 * 9984, device="cuda") * scale).bfloat16()
+    gate, up = gate_up.chunk(2, -1)
+    y = w4a8.silu_mul(gate_up)
+    want = torch.nn.functional.silu(gate) * up
+    assert torch.equal(y.view(torch.uint16), want.view(torch.uint16))
+
+
+@pytest.mark.parametrize("split", [1, 2, 4, 16])
+@pytest.mark.parametrize(
+    "m,n,k,k0,length",
+    [
+        (8, 9984, 6656, 0, 6656),
+        (32, 6656, 19968, 4992, 4992),
+        (1, 257, 1024, 0, 1024),
+        (16, 130, 2048, 1024, 1024),
+        (200, 300, 19968, 4992, 4992),
+        (512, 384, 6656, 0, 6656),
+        (17, 384, 6656, 0, 6656),  # narrow: every SPLIT_K round order
+    ],
+)
+def test_kernels_equal_the_inference_oracle_bit_for_bit(
+    m: int, n: int, k: int, k0: int, length: int, split: int
+):
+    """``reference.inference_linear`` reproduces the kernels' FP32 arithmetic
+    exactly (each step exact in float64, rounded once to FP32), including the
+    split-K round order (each split's partial is scaled by the token scale
+    before the ordered FP32 sum, as in Meta's splitk_reduce): every output is
+    the same BF16 value."""
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    if m > 64 and split != 1:
+        pytest.skip("the tile GEMM has no split-K: its order is the unsplit one")
+    torch.manual_seed(11)
+    packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda")
+    ws = (torch.rand(n, k // 256, device="cuda") * 0.08 + 0.004).half()
+    wo = ((torch.rand(n, k // 256, device="cuda") * 2 - 1) * 4).half()
+    x = (torch.randn(m, length, device="cuda") * 3).bfloat16()
+    mt = (1 if m <= 16 else 2 if m <= 32 else 4) if m <= 64 else (m + 15) // 16
+    codes, codes_t, scale, gsum = w4a8.quantize(x, k0, length, mt)
+    g0, ng = k0 // 256, w4a8.touched_groups(k0, length)
+    so = w4a8.pack_scales(ws[:, g0 : g0 + ng], wo[:, g0 : g0 + ng])
+    b0, b1 = w4a8.shard_blocks(k0, length)
+    qk = w4a8.pack_linear_layout(packed)[:, b0:b1].contiguous()
+    want = ref.inference_linear(
+        x, packed, ws, wo, k_offset=k0, length=length, split=split
+    )
+    if m <= 64:
+        y = w4a8.gemm_stream(codes_t, scale, gsum, qk, so, k0, split, mt)
+    else:
+        y = w4a8.gemm_tile(codes, scale, qk, so, k0)
+    assert torch.equal(y.view(torch.uint16), want.view(torch.uint16))

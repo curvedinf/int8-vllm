@@ -369,7 +369,8 @@ int main(int argc, char **argv) {
     printf("throughput (median of 5 runs; weight bytes = N x shard bytes; best SPLIT_K of 1..%d):\n", g_split_max);
     printf("   %8s %6s %6s %6s | %9s | %8s %6s %6s %5s | per-SPLIT_K ms | clock/power\n", "M", "N", "K", "L", "ms", "GB/s", "TOPS", "W", "split");
     // tuples: M, N, K[, K0, L]  — Glimmer 1.5 30B TP4 decode shapes (per rank)
-    for (auto c : {std::vector<int>{8, 9984, 6656}, {16, 9984, 6656}, {32, 9984, 6656}, {64, 9984, 6656},
+    for (auto c : {std::vector<int>{1, 9984, 6656}, {2, 9984, 6656}, {4, 9984, 6656}, {8, 9984, 6656}, {16, 9984, 6656}, {32, 9984, 6656}, {64, 9984, 6656},
+                   {1, 6656, 6656, 4992, 4992}, {1, 1280, 6656}, {1, 50512, 6656},
                    {32, 6656, 5120}, {32, 1280, 6656}, {32, 50512, 6656}, {32, 6656, 1024}, {32, 6656, 6656, 0, 4992}, {32, 6656, 6656, 4992, 1664}}) {
       Problem p = make_problem(c[0], c[1], c[2]);
       set_shard(p, c.size() > 4 ? c[3] : 0, c.size() > 4 ? c[4] : c[2]);

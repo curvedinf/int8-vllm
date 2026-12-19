@@ -243,18 +243,18 @@ class DFlashGroupedConv(nn.Module):
             torch.empty(2, taps, hidden_size, dtype=params_dtype),
             requires_grad=False,
         )
+        # A fractional_q4 checkpoint keeps this projection and its base
+        # kernel in BF16, exactly as published: it takes no quant method.
+        self.exact_bf16 = is_fractional_q4(quant_config)
         self.kernel_projection = ReplicatedLinear(
             hidden_size,
             2 * taps * self.num_groups,
             bias=False,
             params_dtype=params_dtype,
-            quant_config=quant_config,
+            quant_config=None if self.exact_bf16 else quant_config,
             prefix=maybe_prefix(prefix, "kernel_projection"),
             return_bias=False,
         )
-        # A fractional_q4 checkpoint keeps this projection and its base
-        # kernel in BF16, exactly as published.
-        self.exact_bf16 = is_fractional_q4(quant_config)
 
     def process_weights_after_loading(self) -> None:
         """W8A8 (gfx908 int8 doctrine) for the projection.
