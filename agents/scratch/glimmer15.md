@@ -115,6 +115,5 @@ Remaining, in order:
 Known facts for resumption: `o_proj` shard is 1024 (4 groups, aligned); the
 target has 2 KV heads (TP4 duplicates the cache on pairs of ranks). PP3 has no
 precedent for multimodal + hybrid KV + DFlash. `alignbit`'s shift is 5 bits (a
-shift of 32 reads as 0). `/tmp/opencode` is root-owned and not writable; use
-`agents/tmp/`. `pkill -f` on a pattern that appears in the invoking shell's
+shift of 32 reads as 0). `/tmp/opencode` is root-owned; use `agents/tmp/`. `pkill -f` on a pattern that appears in the invoking shell's
 command line kills that shell.

@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The gfx908 QAD W4A8 kernels against the torch reference (GPU, ROCm only)."""
+
+import pytest
+import torch
+
+from vllm.model_executor.layers.quantization.fractional_q4 import reference as ref
+from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
+
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.version.hip is not None),
+    reason="needs a ROCm GPU",
+)
+
+
+def _mfma_pos(length: int, k0: int, k: int) -> torch.Tensor:
+    """For each column k of the slice [k0, k0 + length): where the MFMA-order
+    codes (w4a8_stream.hip) keep it."""
+    kk = torch.arange(length, device="cuda") + k0
+    hb = kk // 128 - k0 // 128
+    s = (kk % 128) // 16
+    kg = (kk % 16) // 4
+    return hb * 128 + kg * 32 + s * 4 + kk % 4
+
+
+def _quantize_reference(x: torch.Tensor, amax: torch.Tensor | None = None):
+    """``ref.quantize_per_token_int8`` with integer codes and the group sums
+    of the whole 256-column groups."""
+    codes, scale = ref.quantize_per_token_int8(x, amax)
+    codes = codes.to(torch.int32)
+    k = codes.shape[-1]
+    assert k % 256 == 0
+    groups = codes.unflatten(-1, (k // 256, 256)).sum(-1)
+    return codes, scale.squeeze(-1), groups
+
+
+@pytest.mark.parametrize(
+    "m,k", [(8, 6656), (32, 5120), (64, 1024), (200, 1024), (257, 2048)]
+)
+def test_quantizer_matches_reference(m: int, k: int):
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(0)
+    x = (
+        torch.randn(m, k, device="cuda")
+        * 10 ** torch.empty(m, 1, device="cuda").uniform_(-5, 4)
+    ).bfloat16()
+    x[0] = 0  # an all-zero row takes the scale floor
+    _, codes_t, scale, gsum = w4a8.quantize(x, 0, k, max(1, (m + 15) // 16))
+    rcodes, rscale, rgroups = _quantize_reference(x)
+    # codes_t[m, pos(k)] = codes[m, k] with pos(k) = hb * 128 + kg * 32 + s * 4 + b
+    codes = codes_t[:, _mfma_pos(k, 0, k)].int()
+    torch.testing.assert_close(codes, rcodes.to(torch.int32), atol=0, rtol=0)
+    assert torch.equal(scale.view(torch.int16), rscale.half().view(torch.int16))
+    torch.testing.assert_close(gsum[:, :m].t(), rgroups.to(torch.int32), atol=0, rtol=0)
+    assert (gsum[:, m:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    "m,k0,length",
+    [
+        (8, 0, 6656),
+        (16, 4992, 4992),
+        (32, 0, 6656),
+        (32, 14976, 4992),
+        (64, 1024, 1024),
+    ],
+)
+def test_quantizer_shard_uses_the_full_row_amax(m: int, k0: int, length: int):
+    """A row shard quantized with the row's amax has the full-row codes
+    on its slice."""
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(1)
+    k = 19968
+    x = (
+        torch.randn(m, k, device="cuda")
+        * 10 ** torch.empty(m, 1, device="cuda").uniform_(-3, 3)
+    ).bfloat16()
+    rcodes, rscale, rgroups = _quantize_reference(x)
+    # the rank's input is the slice itself
+    xs = x[:, k0 : k0 + length].contiguous()
+    amax, gsum = w4a8.quantize_amax(xs, k0, length, max(1, (m + 15) // 16))
+    torch.testing.assert_close(amax, xs.float().abs().amax(-1), atol=0, rtol=0)
+    full_amax = x.float().abs().amax(-1)
+    _, codes_t, scale, gsum = w4a8.quantize_with(
+        xs, k0, length, max(1, (m + 15) // 16), full_amax, gsum
+    )
+    # the slice's codes, in k order
+    kk = torch.arange(length, device="cuda") + k0
+    hb = kk // 128 - k0 // 128
+    s = (kk % 128) // 16
+    kg = (kk % 16) // 4
+    pos = hb * 128 + kg * 32 + s * 4 + kk % 4
+    got = codes_t[:, pos].int()
+    torch.testing.assert_close(
+        got, rcodes[:, k0 : k0 + length].to(torch.int32), atol=0, rtol=0
+    )
+    assert torch.equal(scale.view(torch.int16), rscale.half().view(torch.int16))
+    # group sums cover the slice: a whole group equals the reference,
+    # a half group is its own part
+    g0 = k0 // 256
+    for g in range(gsum.shape[0]):
+        lo, hi = max(k0, (g0 + g) * 256), min(k0 + length, (g0 + g) * 256 + 256)
+        want = rcodes[:, lo:hi].sum(-1).to(torch.int32)
+        torch.testing.assert_close(gsum[g, :m], want, atol=0, rtol=0)
+
+
+def _reference_outputs(
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    weight_packed: torch.Tensor,
+    ws: torch.Tensor,
+    wo: torch.Tensor,
+    k0: int,
+    length: int,
+):
+    """Exact result in float64 with Meta's bound (Meta's check_linear)."""
+    n = weight_packed.shape[0]
+    q = ref.unpack_uint4(weight_packed).double()  # [N, K] codes
+    m = codes.shape[0]
+    g0, ng = k0 // 256, length // 256 + (1 if k0 % 256 else 0)
+    a = codes.double()
+    ex = torch.zeros(m, n, dtype=torch.float64, device=codes.device)
+    res = torch.zeros(m, n, dtype=torch.float64, device=codes.device)
+    for g in range(ng):
+        lo, hi = max(k0, (g0 + g) * 256), min(k0 + length, (g0 + g) * 256 + 256)
+        sl = slice(lo, hi)
+        acodes = a[:, lo - k0 : hi - k0]
+        dot = acodes @ q[:, sl].T
+        asum = acodes.sum(-1)
+        s = ws[:, g0 + g].double()
+        o = wo[:, g0 + g].double()
+        ex += (dot + o * asum[:, None]) * s
+        res += asum.abs()[:, None] * (s * (o + 8)).abs()
+    ex *= scale.double()[:, None]
+    res *= scale.double()[:, None]
+    colmax = ex.abs().amax(0)
+    bound = ex.abs() * 2**-8 + res * 2**-21 + colmax[None, :] * 2**-16
+    return ex, bound
+
+
+@pytest.mark.parametrize(
+    "m,n,k,k0,length",
+    [
+        (1, 64, 256, 0, 256),
+        (8, 9984, 6656, 0, 6656),
+        (16, 128, 512, 0, 512),
+        (32, 192, 768, 0, 768),
+        (32, 6656, 19968, 4992, 4992),  # TP4 down_proj, odd rank: starts inside a group
+        (32, 6656, 19968, 14976, 4992),  # and ends inside one
+        (20, 100, 1024, 384, 640),  # both edges inside a block
+        (64, 130, 2048, 1024, 1024),
+        (32, 1280, 6656, 0, 6656),  # the TP4 q shard, narrow: split-K
+    ],
+)
+def test_stream_gemm_within_metas_bound(m: int, n: int, k: int, k0: int, length: int):
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(2)
+    packed = torch.randint(
+        0, 256, (n, k // 2), dtype=torch.uint8, device="cuda"
+    )  # canonical
+    ws = (torch.rand(n, k // 256, device="cuda") * 0.08 + 0.004).half()
+    wo = (torch.rand(n, k // 256, device="cuda") * 2 - 1).half()
+    g0, ng = k0 // 256, w4a8.touched_groups(k0, length)  # the groups the shard touches
+    so = w4a8.pack_scales(ws[:, g0 : g0 + ng], wo[:, g0 : g0 + ng])
+    qk = w4a8.pack_linear_layout(packed)
+    b0, b1 = w4a8.shard_blocks(k0, length)
+    x = (
+        torch.randn(m, length, device="cuda")
+        * 10 ** torch.empty(m, 1, device="cuda").uniform_(-2, 3)
+    ).bfloat16()
+    mt = 1 if m <= 16 else (2 if m <= 32 else 4)
+    _, codes_t, scale, gsum = w4a8.quantize(x, k0, length, mt)
+    codes = codes_t[
+        :, _mfma_pos(length, k0, k)
+    ].int()  # the natural-order codes for the reference
+    ex, bound = _reference_outputs(codes, scale, packed, ws, wo, k0, length)
+    for split in (1, 2, 4):
+        y = w4a8.gemm_stream(
+            codes_t, scale, gsum, qk[:, b0:b1].contiguous(), so, k0, split, mt
+        )
+        bad = ((y.double() - ex).abs() > bound).sum().item()
+        assert bad == 0, f"split={split}: {bad} outputs outside Meta's bound"
+
+
+@pytest.mark.parametrize("m,n,k", [(128, 384, 6656), (200, 300, 512), (257, 257, 768)])
+def test_tile_gemm_within_metas_bound(m: int, n: int, k: int):
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(3)
+    packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda")
+    ws = (torch.rand(n, k // 256, device="cuda") * 0.08 + 0.004).half()
+    wo = (torch.rand(n, k // 256, device="cuda") * 2 - 1).half()
+    so = w4a8.pack_scales(ws, wo)
+    x = (
+        torch.randn(m, k, device="cuda")
+        * 10 ** torch.empty(m, 1, device="cuda").uniform_(-2, 3)
+    ).bfloat16()
+    codes, _, scale, _ = w4a8.quantize(x, 0, k, (m + 15) // 16)
+    ex, bound = _reference_outputs(codes.int(), scale, packed, ws, wo, 0, k)
+    y = w4a8.gemm_tile(codes, scale, w4a8.pack_linear_layout(packed), so)
+    bad = ((y.double() - ex).abs() > bound).sum().item()
+    assert bad == 0, f"{bad} outputs outside Meta's bound"

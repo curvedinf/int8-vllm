@@ -23,6 +23,16 @@ and no scale is replicated.
 
 ``VLLM_FRACTIONAL_Q4_EAGER_CHAIN=1`` (tests only) runs every layer through the
 plain-torch reference chain instead of the kernels.
+
+On gfx908 the quantized-activation layers go through Meta's inference kernels
+(``w4a8.py``: exact INT32 dot per 256-group, FP32 group math) when they are
+built: the weight-streaming GEMM for M <= 64 over any row shard and the tile
+GEMM for M > 64 over full rows. As in Meta's own stack, the linear weights are
+permuted at load into the kernel layout of ``pack_q4_zpf16_linear`` (a nibble
+permutation per 256-code block: same dtype, size, groups and values); a row
+shard keeps the canonical cut as well for the fallback (M > 64 on a shard).
+``VLLM_GLMIMMER_W4A8=0`` keeps the fallback (the fake-quantized BF16 GEMM
+above) everywhere.
 """
 
 import os
@@ -33,12 +43,12 @@ from torch.nn import Parameter
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
-    LinearBase,
     LinearMethodBase,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.fractional_q4 import reference as ref
+from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
 from vllm.model_executor.utils import set_weight_attrs
 
 logger = init_logger(__name__)
@@ -75,22 +85,38 @@ def _shard_groups(k_offset: int, k_local: int, group: int) -> tuple[int, int]:
     return k_offset // group, (k_offset + k_local + group - 1) // group
 
 
-def _dequant_shard(layer, fmt: str) -> torch.Tensor:
-    """BF16 rows of this rank's K slice, for the eager-chain oracle."""
-    group = GROUP_SIZES[fmt]
+def _eager_linear(
+    x: torch.Tensor, layer, fmt: str, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """This rank's weight rows dequantized 128 at a time, then a BF16 GEMM:
+    the reference chain as plain torch ops."""
     k0 = layer.fq4_k_offset
     k1 = k0 + layer.fq4_k
+    full = k0 == 0 and k1 == layer.fq4_stored_k
     if fmt == "fractional":
-        rows = ref.dequant_rows(
-            layer.weight_packed, layer.weight_scale, layer.weight_offset
-        )
+        dequant = ref.dequant_rows
+        first, second = layer.weight_scale, layer.weight_offset
     elif fmt == "affine":
-        rows = ref.dequant_affine_rows(
-            layer.weight_packed, layer.weight_scale, layer.weight_min
-        )
+        dequant = ref.dequant_affine_rows
+        first, second = layer.weight_scale, layer.weight_min
     else:
-        rows = ref.dequant_sym_rows(layer.weight_packed, layer.weight_scale)
-    return rows[:, k0:k1] if k0 or k1 != rows.shape[1] else rows
+        dequant = lambda c, sc, _: ref.dequant_sym_rows(c, sc)  # noqa: E731
+        first, second = layer.weight_scale, None
+    if full:
+        return ref.tiled_gemm_bf16(x, layer.weight_packed, first, second, dequant, bias)
+    # A row shard: dequantize whole rows (the slice starts inside a group),
+    # then take this rank's columns, 128 output rows at a time.
+    out = []
+    for i in range(0, layer.weight_packed.shape[0], 128):
+        rows = slice(i, i + 128)
+        dense = dequant(
+            layer.weight_packed[rows],
+            first[rows],
+            second[rows] if second is not None else None,
+        )
+        b = None if bias is None else bias[rows].bfloat16()
+        out.append(torch.nn.functional.linear(x, dense[:, k0:k1], b))
+    return torch.cat(out, dim=-1)
 
 
 def _gemm(x: torch.Tensor, layer, fmt: str, bias: torch.Tensor | None) -> torch.Tensor:
@@ -123,6 +149,44 @@ def _gemm(x: torch.Tensor, layer, fmt: str, bias: torch.Tensor | None) -> torch.
         k_offset=layer.fq4_k_offset,
         group_size=GROUP_SIZES[fmt],
     )
+
+
+def _kernel_linear(
+    x2: torch.Tensor, layer, bias: torch.Tensor | None
+) -> torch.Tensor | None:
+    """Meta's inference kernels on gfx908 (w4a8.py): the weight-streaming GEMM
+    for M <= 64 over any row shard, the tile GEMM for M > 64 over full rows.
+    None when the shape needs the fallback."""
+    m, length = x2.shape
+    k0 = layer.fq4_k_offset
+    if m <= 64:
+        mt = 1 if m <= 16 else (2 if m <= 32 else 4)
+        if layer.fq4_row_parallel:
+            # The reference scale is the full-row amax: pass 1 on this shard,
+            # gather every rank's, then pass 2 with the maximum.
+            amax, gsum = w4a8.quantize_amax(x2, k0, length, mt)
+            amax = tensor_model_parallel_all_gather(amax.unsqueeze(-1)).amax(-1)
+            _, codes_t, scale, gsum = w4a8.quantize_with(x2, k0, length, mt, amax, gsum)
+        else:
+            _, codes_t, scale, gsum = w4a8.quantize(x2, k0, length, mt)
+        y = w4a8.gemm_stream(
+            codes_t,
+            scale,
+            gsum,
+            layer.fq4_qk,
+            layer.fq4_so,
+            k0,
+            w4a8.split_k(layer.fq4_qk.shape[0], length, k0),
+            mt,
+        )
+    elif layer.fq4_row_parallel:
+        return None
+    else:
+        codes, _, scale, _ = w4a8.quantize(x2, 0, length, (m + 15) // 16)
+        y = w4a8.gemm_tile(codes, scale, layer.fq4_qk, layer.fq4_so)
+    if bias is not None:
+        y = y + bias
+    return y
 
 
 class FractionalQ4LinearMethod(LinearMethodBase):
@@ -197,12 +261,27 @@ class FractionalQ4LinearMethod(LinearMethodBase):
             set_weight_attrs(meta, {"output_dim": 0, "weight_loader": weight_loader})
             layer.register_parameter(name, meta)
 
+    def _kernels_apply(self) -> bool:
+        """Meta's gfx908 inference kernels serve the fractional (zpf16, group
+        256) linears with quantized activations when they are built."""
+        return (
+            self.quantized_act
+            and self.fmt == "fractional"
+            and not EAGER_CHAIN
+            and w4a8.available()
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         group = self.group_size
-        if not layer.fq4_row_parallel or EAGER_CHAIN:
-            # The oracle dequantizes the whole rows and slices, so it keeps them.
+        if not layer.fq4_row_parallel:
             layer.fq4_k_offset = 0
             layer.fq4_k = layer.fq4_stored_k
+            if self._kernels_apply():
+                layer.fq4_so = w4a8.pack_scales(layer.weight_scale, layer.weight_offset)
+                layer.fq4_qk = Parameter(
+                    w4a8.pack_linear_layout(layer.weight_packed.data),
+                    requires_grad=False,
+                )
             return
         k_local = layer.input_size_per_partition
         k0 = layer.tp_rank * k_local
@@ -211,6 +290,11 @@ class FractionalQ4LinearMethod(LinearMethodBase):
                 f"fractional_q4: the row shard at column {k0} with {k_local} "
                 "columns is not a multiple of 16"
             )
+        if EAGER_CHAIN:
+            # The oracle keeps the whole rows and slices the columns itself.
+            layer.fq4_k_offset = k0
+            layer.fq4_k = k_local
+            return
         g0, g1 = _shard_groups(k0, k_local, group)
         c0, c1 = (
             (k0, k0 + k_local) if self.fmt == "int8" else (k0 // 2, (k0 + k_local) // 2)
@@ -219,11 +303,21 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         def cut(param: Parameter, lo: int, hi: int) -> Parameter:
             return Parameter(param.data[:, lo:hi].contiguous(), requires_grad=False)
 
+        if self._kernels_apply():
+            layer.fq4_whole_packed = layer.weight_packed.data
         layer.weight_packed = cut(layer.weight_packed, c0, c1)
         for name in FORMATS[self.fmt][1:]:
             setattr(layer, name, cut(getattr(layer, name), g0, g1))
         layer.fq4_k_offset = k0
         layer.fq4_k = k_local
+        if self._kernels_apply():
+            layer.fq4_so = w4a8.pack_scales(layer.weight_scale, layer.weight_offset)
+            # The kernels read the row shard in Meta's linear kernel layout. The
+            # fallback for M > 64 (the Triton GEMM) keeps the canonical cut above.
+            b0, b1 = w4a8.shard_blocks(k0, k_local)
+            whole = w4a8.pack_linear_layout(layer.fq4_whole_packed)
+            layer.fq4_qk = Parameter(whole[:, b0:b1].contiguous(), requires_grad=False)
+            del layer.fq4_whole_packed
 
     def apply(
         self,
@@ -234,6 +328,10 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         if x.dtype != torch.bfloat16:
             raise ValueError(f"fractional_q4 takes BF16 activations; got {x.dtype}")
         x2 = x.reshape(-1, layer.fq4_k)
+        if self._kernels_apply() and not EAGER_CHAIN:
+            y = _kernel_linear(x2, layer, bias)
+            if y is not None:
+                return y.reshape(*x.shape[:-1], y.shape[-1])
         if self.quantized_act:
             amax = None
             if layer.fq4_row_parallel:
@@ -243,7 +341,7 @@ class FractionalQ4LinearMethod(LinearMethodBase):
                 amax = tensor_model_parallel_all_gather(local).amax(-1, keepdim=True)
             x2 = ref.fake_quant_per_token_int8(x2, amax)
         if EAGER_CHAIN:
-            y = torch.nn.functional.linear(x2, _dequant_shard(layer, self.fmt), bias)
+            y = _eager_linear(x2, layer, self.fmt, bias)
         else:
             y = _gemm(x2, layer, self.fmt, bias)
         return y.reshape(*x.shape[:-1], y.shape[-1])
@@ -319,9 +417,9 @@ class FractionalQ4VisionQKVMethod(LinearMethodBase):
     ) -> None:
         if getattr(layer, "tp_size", 1) != 1:
             raise NotImplementedError(
-                "fractional_q4 vision attention runs data-parallel (--mm-encoder-tp-mode data)"
+                "fractional_q4 vision attention runs data-parallel "
+                "(--mm-encoder-tp-mode data)"
             )
-        weight_loader = extra_weight_attrs["weight_loader"]
         n_q = layer.num_heads * layer.head_size
         n_kv = layer.num_kv_heads * layer.v_head_size
         n_qk = n_q + n_kv
@@ -365,16 +463,20 @@ class FractionalQ4VisionQKVMethod(LinearMethodBase):
         else:
             bias_qk, bias_v = bias[:n_qk], bias[n_qk:]
         if EAGER_CHAIN:
-            qk = torch.nn.functional.linear(
+            qk = ref.tiled_gemm_bf16(
                 x2,
-                ref.dequant_affine_rows(
-                    layer.weight_packed, layer.weight_scale[:n_qk], layer.weight_min
-                ),
+                layer.weight_packed,
+                layer.weight_scale[:n_qk],
+                layer.weight_min,
+                ref.dequant_affine_rows,
                 bias_qk,
             )
-            v = torch.nn.functional.linear(
+            v = ref.tiled_gemm_bf16(
                 x2,
-                ref.dequant_sym_rows(layer.weight, layer.weight_scale[n_qk:]),
+                layer.weight,
+                layer.weight_scale[n_qk:],
+                None,
+                ref.dequant_sym_rows,
                 bias_v,
             )
         else:

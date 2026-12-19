@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The gfx908 QAD W4A8 kernels for the Muse Glimmer 1.5 target (HIP, JIT-compiled).
+
+Meta's inference kernels for the ``q4_zpf16_a8`` linears: a per-token INT8
+activation quantizer bit-equal to ``int8_act_quant``, a weight-streaming GEMM
+for M <= 64 (decode) and a tile GEMM for M > 64, all on the packed checkpoint
+weights with Meta's numerics (exact INT32 dot per 256-group, FP32 group math,
+BF16 output). The kernels are compiled once per source revision into torch's
+extension cache with ``torch.utils.cpp_extension``.
+
+    y = w4a8_linear(x2, weight_packed, so, k0, split)
+
+with ``x2`` the BF16 [M, L] activations of this rank's K slice.
+
+``so`` is the INT32 [G][N] packing of the checkpoint's FP16 scale and offset
+(``pack_scales``). ``VLLM_GLMIMMER_W4A8=0`` disables the kernels (the caller
+then takes its fallback).
+"""
+
+import os
+from pathlib import Path
+
+import torch
+
+_ENABLED = os.environ.get("VLLM_GLMIMMER_W4A8", "1") != "0"
+_EXT = None
+_LOAD_ERROR: Exception | None = None
+_HERE = Path(__file__).resolve().parent / "kernels"
+
+
+def available() -> bool:
+    """Whether the HIP kernels are enabled and compiled for this GPU."""
+    return _ENABLED and _ext() is not None
+
+
+def _ext():
+    global _EXT, _LOAD_ERROR
+    if not _ENABLED:
+        return None
+    if _EXT is None and _LOAD_ERROR is None:
+        try:
+            _EXT = _compile()
+        except Exception as exc:  # build or import failure: fall back, say why once
+            _LOAD_ERROR = exc
+    return _EXT
+
+
+def _compile():
+    import torch.utils.cpp_extension as cpp_extension
+
+    # The GCN name (gfx908) is the only exact architecture identifier torch
+    # reports on ROCm; get_device_capability() gives (9, 0) for every gfx90 part.
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") or ""
+    if not arch.startswith("gfx"):
+        major, minor = torch.cuda.get_device_capability()
+        arch = f"gfx{major}{minor}"
+    os.environ["PYTORCH_ROCM_ARCH"] = arch
+    os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
+    return cpp_extension.load(
+        name="vllm_glimmer_w4a8",
+        sources=[
+            str(_HERE / "bindings.cpp"),
+            str(_HERE / "int8_act_quant.hip"),
+            str(_HERE / "w4a8_stream.hip"),
+            str(_HERE / "w4a8_tile.hip"),
+        ],
+        extra_cflags=["-O2", "-Wno-attributes"],
+        extra_cuda_cflags=["-O2", "-Wno-attributes"],
+        verbose=False,
+    )
+
+
+def last_error() -> Exception | None:
+    return _LOAD_ERROR
+
+
+def pack_scales(scale: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
+    """INT32 [G][N]: the FP16 scale in the low half, the FP16 offset in the high."""
+    so = offset.view(torch.int16).to(torch.int32) << 16
+    so |= scale.view(torch.int16).to(torch.int32) & 0xFFFF
+    return so.t().contiguous()
+
+
+def pack_linear_layout(qdata: torch.Tensor) -> torch.Tensor:
+    """Canonical uint4 codes (element 2m in the low nibble of byte m, the
+    checkpoint's ``low_nibble_even_col``) -> the linear kernel layout of Meta's
+    ``pack_q4_zpf16_linear``: within each 256-element block of K, byte j holds
+    code j in its low nibble and code j + 128 in its high nibble. A nibble
+    permutation: same dtype, size, groups and values."""
+    n, half_k = qdata.shape
+    block = 256
+    assert half_k % (block // 2) == 0, f"K = {half_k * 2} is not a multiple of {block}"
+    codes = torch.stack(((qdata & 15), (qdata >> 4)), -1).reshape(n, -1, block)
+    return (codes[..., : block // 2] | (codes[..., block // 2 :] << 4)).reshape(
+        n, half_k
+    )
+
+
+def shard_blocks(k0: int, length: int) -> tuple[int, int]:
+    """Byte range of the linear-kernel-layout rows that holds the codes
+    [k0, k0 + length) (both multiples of 128): whole 256-code blocks, so a
+    shard that starts or ends inside a block shares that block's 128 bytes
+    with its neighbouring rank."""
+    assert k0 % 128 == 0 and length % 128 == 0
+    b0 = 128 * ((k0 // 128) >> 1)
+    b1 = 128 * (((k0 + length) // 128 - 1) >> 1) + 128
+    return b0, b1
+
+
+def touched_groups(k0: int, length: int) -> int:
+    """Full-row 256-groups a K slice that starts on a 128-column boundary touches."""
+    return (length // 128 + (k0 // 128 & 1) + 1) // 2
+
+
+def split_k(n: int, length: int, k0: int) -> int:
+    """Meta's SPLIT_K choice for this shape: 1 unless the column blocks would
+    leave most of the card idle, then the smallest candidate that spreads them."""
+    blocks = (n + 63) // 64
+    if blocks >= 80:
+        return 1
+    groups = touched_groups(k0, length)
+    for split in (2, 4, 8, 16):
+        if blocks * split >= 80 or split >= groups:
+            return min(split, groups)
+    return 1
+
+
+def quantize_amax(
+    x2: torch.Tensor, k0: int, length: int, mt: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pass 1 on the slice [k0, k0 + length) of each row of ``x2``: the slice's
+    amax [M] FP32 and a zeroed gsum [G][16 * mt] INT32 ready for pass 2."""
+    ext = _ext()
+    assert ext is not None
+    m, _ = x2.shape
+    rows = 16 * mt
+    amax = torch.zeros((m,), dtype=torch.float32, device=x2.device)
+    gsum = torch.empty(
+        (touched_groups(k0, length), rows), dtype=torch.int32, device=x2.device
+    )
+    ext.act_quant_amax(x2, k0, length, amax, gsum, rows, max(1, min(16, 1024 // m)))
+    return amax, gsum
+
+
+def quantize_with(
+    x2: torch.Tensor,
+    k0: int,
+    length: int,
+    mt: int,
+    amax: torch.Tensor,
+    gsum: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pass 2 with the row's amax (the full-row value for a tensor-parallel row
+    shard): ``(codes [M, L] INT8, codes_t [M, L] INT8 in MFMA order, scale [M]
+    FP16, gsum [G][16 * mt] INT32)``."""
+    ext = _ext()
+    assert ext is not None
+    m, _ = x2.shape
+    rows = 16 * mt
+    codes = torch.empty((m, length), dtype=torch.int8, device=x2.device)
+    codes_t = torch.empty((m, length), dtype=torch.int8, device=x2.device)
+    scale = torch.empty((m,), dtype=torch.float16, device=x2.device)
+    if gsum is None:
+        gsum = torch.empty(
+            (touched_groups(k0, length), rows), dtype=torch.int32, device=x2.device
+        )
+    gsum.zero_()
+    ext.act_quant(
+        x2,
+        k0,
+        length,
+        amax,
+        codes,
+        codes_t,
+        scale,
+        gsum,
+        rows,
+        max(1, min(16, 1024 // m)),
+    )
+    return codes, codes_t, scale, gsum
+
+
+def quantize(x2: torch.Tensor, k0: int, length: int, mt: int):
+    """``int8_act_quant`` of the slice [k0, k0 + length) of each row of ``x2``
+    with the row's own amax: ``(codes, codes_t, scale, gsum)`` as in
+    ``quantize_with``."""
+    ext = _ext()
+    assert ext is not None
+    m, _ = x2.shape
+    rows = 16 * mt
+    groups = touched_groups(k0, length)
+    codes = torch.empty((m, length), dtype=torch.int8, device=x2.device)
+    codes_t = torch.empty((m, length), dtype=torch.int8, device=x2.device)
+    scale = torch.empty((m,), dtype=torch.float16, device=x2.device)
+    gsum = torch.empty((groups, rows), dtype=torch.int32, device=x2.device)
+    if m >= 128:
+        ext.act_quant_fused(x2, k0, length, codes, codes_t, scale, gsum, rows)
+    else:
+        amax, gsum = quantize_amax(x2, k0, length, mt)
+        return quantize_with(x2, k0, length, mt, amax, gsum)
+    return codes, codes_t, scale, gsum
+
+
+def gemm_stream(
+    codes_t: torch.Tensor,
+    scale: torch.Tensor,
+    gsum: torch.Tensor,
+    weight_packed: torch.Tensor,
+    so: torch.Tensor,
+    k0: int,
+    split: int,
+    mt: int,
+) -> torch.Tensor:
+    """BF16 [M, N]: the weight-streaming GEMM over the shard [k0, k0 + L)."""
+    ext = _ext()
+    assert ext is not None
+    return ext.gemm_stream(codes_t, scale, gsum, weight_packed, so, k0, split, mt)
+
+
+def gemm_tile(
+    codes: torch.Tensor,
+    scale: torch.Tensor,
+    weight_packed: torch.Tensor,
+    so: torch.Tensor,
+) -> torch.Tensor:
+    """BF16 [M, N]: the tile GEMM over full rows."""
+    ext = _ext()
+    assert ext is not None
+    return ext.gemm_tile(codes, scale, weight_packed, so)

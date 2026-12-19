@@ -138,11 +138,93 @@ copies from two runtime conditions (zero-or-accumulator as the MFMA's C operand,
 nibble). Resolving those at compile time (version 7) was correct but slower (33.4 ms): the
 compiler then used all 256 VGPRs. The kernel is still below tuned CK W8A8 (65-71 TOPS).
 
-Next, in order: (1) cut accumulator and select traffic without raising register pressure (peel the
-first k-step of a group out of the loop; per-lane activation half chosen by address, not by
-select); (2) profile again and compare with the 13.8 ms MFMA-only bound; (3) a weight-streaming
-kernel for M <= 64, where every library and this kernel are far from the 1.23 TB/s that decode
-needs; (4) the unaligned TP4 shard of `down_proj` (K=4992 is 19.5 groups).
+Next for the tile kernel: (1) cut accumulator and select traffic without raising register
+pressure; (2) K shards (a TP4 `down_proj` shard starts and ends inside a block), so that
+prefill on row-parallel layers also runs Meta's inference numerics (today it falls back to the
+Triton GEMM on BF16 operands).
+
+## Weight-streaming kernel for M <= 64 and the activation quantizer
+
+Sources (kernel, launcher): `vllm/model_executor/layers/quantization/fractional_q4/kernels/
+{w4a8_stream.hip, w4a8_tile.hip, int8_act_quant.hip, bindings.cpp}`; harnesses in
+`benchmarks/kernels/mi100_w4a8_qad/`. vLLM loads them as a JIT torch extension
+(`fractional_q4/w4a8.py`, ~20 s once per source revision); `tests/quantization/
+test_fractional_q4_w4a8.py` checks them against the torch reference (22 cases).
+
+**The checkpoint's layout is the canonical one.** `packed_quant_config.json` declares
+`packing_order: low_nibble_even_col` (element 2m in the low nibble of byte m), which the
+existing torch reference already reads. Meta's inference kernels read a different layout that
+their `pack_q4_zpf16_linear` builds from it: within each 256-element block, byte j holds code j
+(low nibble) and code j + 128 (high nibble), "every q4_zpf16_a8 linear kernel reads this
+layout; the embedding table keeps the canonical one". Both kernels here read that layout, so
+`FractionalQ4LinearMethod` permutes the linear weights into it at load, as Meta's stack does (a
+nibble permutation: same dtype, size, groups and values). An earlier note in this report had
+the kernel layout as the checkpoint's; that was wrong.
+
+`w4a8_stream.hip` — decode, M <= 64, any row shard:
+
+- Numerics: Meta's `q4_zpf16_a8` contract — exact INT32 dot per 256-group on the MFMA unit
+  (`v_mfma_i32_16x16x16i8`), FP32 group math `fma(fma(offset, asum, dot), scale, acc)`, the
+  per-token FP16 scale applied once in FP32, BF16 output. Split-K copies Meta's small-M kernel:
+  consecutive ranges of whole 256-groups, FP32 partials times the token scale, summed in split
+  order (`SPLIT_K` 1, 2, 4, 8, 16).
+- A block of four wavefronts owns 64 columns and all rows; a wavefront owns 16 columns and
+  MT x 16 rows (MT = 1, 2, 4). Each iteration consumes a 128-code half-block: weights fetched
+  once per 256-code block with two full 64-byte lines per column and exchanged through a
+  per-wavefront LDS buffer (k-group slot rotated by column & 3); codes staged by the block as
+  16-byte vectors into a swizzled LDS layout (piece `(2*kg + h) ^ (row & 7)`); eight k-steps of
+  MT MFMAs from registers. Loads run three half-blocks ahead from a three-stage register ring
+  with `s_waitcnt` counts that wait only for what the previous step issued. One barrier per
+  iteration.
+- A row shard is a range of whole 128-code half-blocks starting at the first byte of its first
+  block (`hi0` says whether its first half-block is the high nibbles); the groups it touches
+  carry their full-row scale and offset, and a shard that starts or ends inside a group has a
+  lone half group (TP4 `down_proj`: K=4992 = 19.5 groups, odd ranks start inside one).
+- Correct against Meta's bound (the double-precision reference and residual of
+  `check_linear`) in 65 cases — 13 shapes x SPLIT_K 1, 2, 3, 4, 8, mid-group shards and both
+  edges inside a block included — plus a one-hot position check (15 configurations, 0 wrong).
+
+`int8_act_quant.hip` — Meta's `int8_act_quant` bit for bit: per-token
+`fp16(max(amax * fp32(1/127), 2^-24))`, `clamp(rint(x / scale), +-127)` with a correctly
+rounded division (Meta's reciprocal-multiply-plus-residual equals `torch.round(x.float() /
+scale)`), INT32 group sums, NaN handling as Meta's. Codes are written in natural order (tile
+kernel) and in MFMA A-operand order (streaming kernel). 63 cases against an IEEE FP32 host
+reference (9 shapes x 7 input patterns). Under tensor parallelism the scale belongs to the
+whole row: a rank whose input is a row shard runs pass 1 on its slice, all-gathers the amax,
+and runs pass 2 with the maximum. Two launches: 14.5 us at M=8, 22 us at M=32 (K=6656).
+
+Throughput on GPU 3 (sustained 105 W regime of the harness; weight bytes = N x shard bytes):
+
+| Shape (per rank) | M=8 | M=16 | M=32 | M=64 |
+|---|---|---|---|---|
+| gate/up 9984 x 6656 | 131 us, 254 GB/s | 139 | 177 us, 188 GB/s | 372 |
+| down 6656 x 4992 | | | 97 | |
+| lm_head 50512 x 6656 | | | 865 | |
+| q/k/v 1280 x 6656 | | | 35 (SPLIT_K 4) | |
+| o_proj 6656 x 1024 | | | 22 | |
+
+Progression on gate/up at M=32: 233 us (first barrier-per-iteration version) -> 194 (loads two
+half-blocks ahead, explicit ring) -> 186 (pipelined k-loop, weights fetched once per block) ->
+177 (vector LDS with swizzles, codes in MFMA order). Each step is 5-8%; the structure is now
+within 2x of what the card sustains (below).
+
+**What was learned, measured:**
+
+- The cards hold a sustained power target of about 105 W. A trivial full-line read kernel does
+  1.0 TB/s in a 1 ms burst (300 MHz, 35 W) and 502 GB/s sustained over 1.6 s (493 MHz,
+  104.6 W). The GEMM harness (0.4 s runs) measures the sustained regime; serving lives there.
+  In it, a kernel's time is roughly its dynamic energy over the headroom above the static power
+  at the clock the governor picks, so bytes moved and instruction count decide, not latency:
+  removing the barrier changed nothing, and each wavefront loading its own code pieces
+  (v4: no LDS, no barrier) was 3.4x slower at M >= 2.
+- L2-resident reads (`benchmarks/kernels/mi100_mfma_valu/l2bw.hip`): 5.9 TB/s with fully used
+  64-byte lines, 1.1-1.4 TB/s for 16-byte pieces of separate lines. Every load instruction must
+  consume whole lines.
+- `clock64()` phase timers cost about 400 cycles each here and mislead; rocprofv3 counters work
+  (`prof_read.py`; results under `<out>/<host>/<pid>_results.db`).
+- Split-K does not help the wide shards (SPLIT_K 1 is best from 104 blocks up) and is essential
+  for narrow ones (1280 columns: 20 blocks leave the card idle; SPLIT_K 4 takes q/k/v from 70
+  to 35 us).
 
 ## What this means for the targets
 
@@ -151,6 +233,19 @@ Muse Glimmer 1.5 is 25.1B parameters; its dense part costs 51.2 GFLOP per token.
 - Prefill: the four cards' raw int8 rate is 393 TOPS, which is 7.8k tok/s with every MFMA cycle
   busy and nothing else costing time. A real GEMM at 65-70% of that is 3.3k-4.1k tok/s for the
   GEMMs alone. 10k tok/s is above the hardware's raw rate at this power cap.
-- Decode at 1000 tok/s fits, and needs two things no library provides: >=55% MFMA utilisation at
-  M=128-512 for the verification step, and weight streaming near HBM speed at M<=32 for the
-  drafter. The kernel above is the start of the first; the second is not written yet.
+- Decode is bound by the sustained 105 W regime, per rank and per step:
+  - Weights: 25.1B int4 codes plus FP16 group metadata is about 13 GB, 3.3 GB per rank, which
+    is 6.5 ms per step at the sustained 502 GB/s (3.3 ms in a burst). The streaming kernel is at
+    37-51% of that ceiling today.
+  - With the DFlash-2 draft at C32 the target verifies M = 256 rows per step: 3.2 TFLOP per
+    rank, at least 34 ms at the sustained 94 TOPS int8 peak, before attention.
+  - Attention at 40k context: 2 KV heads x 128 in BF16 is 1 KB per token per layer; 13 of 52
+    layers are full attention (39 are 2048 sliding window), so 612 MB per stream per step, 19.6
+    GB per rank (two KV heads cannot be split four ways; every rank reads all of it), 39 ms at
+    the sustained rate. The checkpoint's own q4 group-32 KV format would cut this about 3x.
+- So 1000 tok/s at 40k x C32 is five to ten times above what this hardware configuration can
+  read or multiply per step; at short context the ceiling is roughly 110-140 tok/s with
+  speculation and less without it. An earlier version of this section said decode at 1000 tok/s
+  fits; that assumed burst bandwidth and left out the verification compute. The kernels are
+  still worth their speed (each is the fastest known for its shape on this card), but the
+  target is not a tuning goal: it needs a different power envelope or a smaller model.

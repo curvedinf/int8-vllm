@@ -47,7 +47,6 @@ def dequant_rows(
     ``codes`` is uint8 ``[N, K // 2]``; ``scale`` and ``offset`` are FP16
     ``[N, K // group_size]``.
     """
-    rows = codes.shape[0]
     q = unpack_uint4(codes).unflatten(-1, (scale.shape[1], group_size))
     return (
         ((q.float() + offset.float().unsqueeze(-1)) * scale.float().unsqueeze(-1))
@@ -131,6 +130,38 @@ def packed_linear(
         tiles.append(
             torch.nn.functional.linear(
                 x, dequant_rows(codes[rows], scale[rows], offset[rows]), b
+            )
+        )
+    return torch.cat(tiles, dim=-1)
+
+
+def tiled_gemm_bf16(
+    x: torch.Tensor,
+    codes: torch.Tensor,
+    first: torch.Tensor,
+    second: torch.Tensor | None,
+    dequant,
+    bias: torch.Tensor | None = None,
+    rows_per_tile: int = 128,
+) -> torch.Tensor:
+    """BF16 GEMM against dequantized rows built 128 rows at a time.
+
+    The same operands as ``F.linear(x, dequant(codes, first, second))``; the
+    tiling only bounds the memory an oracle run needs.
+    """
+    tiles = []
+    for i in range(0, codes.shape[0], rows_per_tile):
+        rows = slice(i, i + rows_per_tile)
+        b = None if bias is None else bias[rows].bfloat16()
+        tiles.append(
+            torch.nn.functional.linear(
+                x,
+                dequant(
+                    codes[rows],
+                    first[rows],
+                    second[rows] if second is not None else None,
+                ),
+                b,
             )
         )
     return torch.cat(tiles, dim=-1)

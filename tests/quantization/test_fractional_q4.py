@@ -8,8 +8,6 @@ checked against the published formulas. The packed layers are checked against
 those functions: operands bit for bit, GEMM outputs within summation order.
 """
 
-import math
-
 import pytest
 import torch
 
@@ -350,7 +348,6 @@ def test_quant_method_routing_by_name():
         == "FractionalQ4LinearMethod"
     )
 
-    fmt = {}
     for prefix, name in (
         ("vision_encoder.transformer.7.attn.o_proj", "affine"),
         ("vision_encoder.transformer.7.mlp.c_fc", "affine"),
@@ -370,7 +367,6 @@ def _bare(cls):
 def test_activation_quantization_flags():
     target = FractionalQ4W4A8Config()
     from vllm.model_executor.layers.linear import ColumnParallelLinear
-
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
     lm = target.get_quant_method(_bare(ParallelLMHead), "lm_head")
@@ -474,7 +470,7 @@ def _bf16_ulp_rel(got: torch.Tensor, want: torch.Tensor) -> float:
 @pytest.mark.parametrize("quantized_act", [False, True])
 def test_packed_linear_matches_reference(fmt, quantized_act):
     _gpu_env()
-    from vllm.model_executor.layers.linear import ColumnParallelLinear, LinearMethodBase
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
 
     dev = "cuda"
     k, n = 1024, 320
@@ -505,10 +501,17 @@ def test_packed_linear_matches_reference(fmt, quantized_act):
         dense = _dense(tensors, fmt).t().contiguous()
         assert torch.equal(rows.view(torch.uint16), dense.view(torch.uint16))
     else:
-        # The activation quantization is the only difference from W4A16.
         plain = M.FractionalQ4LinearMethod(fmt=fmt)
         y_plain = plain.apply(layer, ref.fake_quant_per_token_int8(x))
-        assert torch.equal(y.view(torch.uint16), y_plain.view(torch.uint16))
+        if fmt == "fractional" and M.w4a8.available():
+            # Meta's inference kernels (gfx908): the exact INT32 dot and FP32
+            # group math against the W4A16 path on the same operands differ only
+            # by rounding (tests/quantization/test_fractional_q4_w4a8.py checks
+            # the exact result and Meta's bound).
+            assert _bf16_ulp_rel(y, y_plain) <= 2**-7
+        else:
+            # The activation quantization is the only difference from W4A16.
+            assert torch.equal(y.view(torch.uint16), y_plain.view(torch.uint16))
 
 
 def test_qkv_and_merged_loaders_place_every_shard():
