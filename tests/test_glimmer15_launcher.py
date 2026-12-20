@@ -10,6 +10,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "scripts/serve_recipe_glimmer15.sh"
 
@@ -89,6 +91,25 @@ def test_default_serving_arguments(tmp_path):
     assert spec["num_speculative_tokens"] == 3
     assert spec["kv_cache_dtype"] == "bfloat16"
     assert "--mm-encoder-tp-mode" in argv and "data" in argv
+
+
+@pytest.mark.parametrize(
+    "layout,tp,dps",
+    [("tp4", "4", "1"), ("tp2dp2", "2", "2"), ("dp4", "1", "4"), ("tp1", "1", "1")],
+)
+def test_layout_shorthand_sets_the_parallel_sizes(tmp_path, layout, tp, dps):
+    """LAYOUT names a parallel layout: how far a layer's weights are split
+    over XGMI (TP) and how many whole-model replicas serve requests (DP)."""
+    code, argv, stderr = _launch(tmp_path, LAYOUT=layout)
+    assert code == 0, stderr
+    assert _value(argv, "--tensor-parallel-size") == tp
+    assert _value(argv, "--data-parallel-size") == dps
+
+
+def test_unknown_layout_refuses_the_boot(tmp_path):
+    code, argv, stderr = _launch(tmp_path, LAYOUT="tp3")
+    assert code == 2 and not argv
+    assert "LAYOUT=tp3" in stderr
 
 
 def test_an_int8_lever_refuses_the_boot(tmp_path):

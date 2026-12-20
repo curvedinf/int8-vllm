@@ -100,26 +100,34 @@ three repeats per boot, by the drafter's `NS`:
 
 | Workload (procedure W1-W5) | NS=3 (default) | NS=7 |
 |---|---|---|
-| W1 agent-steady, C32, shared 44k prefix: decode, step, request p50 | **248-271 tok/s** (about 8 per stream), 0.28-0.31 s, 32-35 s | 141-170 tok/s (before the attention kernel and the norm; not re-measured), 0.55-0.64 s, 51-59 s |
-| W1 agent-steady, C12, shared 22k prefix: decode, step, request p50 | **224-249 tok/s** (about 19 per stream), 0.14-0.16 s, 14-15 s | 159-188 tok/s (same), 0.23-0.26 s, 19-21 s |
-| W2 agent-cold, C12, 2k prompts: decode | 298-331 tok/s | 330-354 tok/s (same) |
+| W1 agent-steady, C32, shared 44k prefix: decode, step, request p50 | **262-311 tok/s** (about 8 per stream), 0.26-0.29 s, 29-33 s | 141-170 tok/s (before the attention kernel, the norm, the joined projection and the quantizer; not re-measured), 0.55-0.64 s, 51-59 s |
+| W1 agent-steady, C12, shared 22k prefix: decode, step, request p50 | **221-239 tok/s** (about 18 per stream), 0.14-0.16 s, 14-15 s | 159-188 tok/s (same), 0.23-0.26 s, 19-21 s |
+| W2 agent-cold, C12, 2k prompts: decode | 298-321 tok/s | 330-354 tok/s (same) |
 
 Tokens per step are 2.5 (NS=3) and 2.9 (NS=7) in W1: under sampling the
 per-position acceptance is `[0.69, 0.47, 0.30, 0.19, 0.14, 0.11, 0.09, …]`,
 the same at every NS, so each dropped position mostly removes verify rows
-from the step. TTFT is 1.2-1.3 s for W1 at C12 and 2.5-2.7 s at C32 on the
+from the step. TTFT is 1.1-1.2 s for W1 at C12 and 2.4-2.6 s at C32 on the
 warmed shared prefix.
 
-Single-stream prefill (raw completions, one request): 1566 tok/s at 10k
-tokens, 1488 at 21.7k, 1364 at 40k. Without the drafter a decode step is
+Single-stream prefill (raw completions, one request): 1631 tok/s at 10k
+tokens, 1558 at 21.7k, 1418 at 40k. Without the drafter a decode step is
 37 ms for one stream and 76 ms at C32 over short contexts (422 tok/s on
 predictable text). The decode step is GPU-bound; where it goes, what was
 fixed (the row-amax exchange, the prefill attention launch, the
-sliding-window K/V flag, the attention kernel) and what still bounds it is
-in the report.
+sliding-window K/V flag, the attention kernel, the joined projection, the
+quantizer) and what still bounds it is in the report.
 
 The RMSNorms keep torch's per-row reduction and do their five elementwise
-ops in one kernel, bit for bit the eager chain.
+ops in one kernel, bit for bit the eager chain. The attention's qkv
+projection and output gate run as one GEMM, and the activation quantizer
+reads a row in one burst: both give the separate launches' outputs value
+for value.
+
+The recipe keeps TP4. `docs/gfx908_tp_layout_report.md` measures what each
+collective costs at this model's shapes and why neither a data-parallel
+attention block nor another split of the weights would make the step
+faster; `LAYOUT=tp4|tp2dp2|dp4|tp1` boots the alternatives.
 
 Tests: `tests/quantization/test_fractional_q4.py`,
 `tests/quantization/test_fractional_q4_w4a8.py`,

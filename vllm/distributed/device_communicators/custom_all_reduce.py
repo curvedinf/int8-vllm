@@ -633,7 +633,10 @@ class CustomAllreduce:
             return self.all_reduce(input, registered=False)
 
     def should_custom_all_gather(self, inp: torch.Tensor) -> bool:
-        if self.disabled or not current_platform.is_cuda():
+        # cuda_alike: the ROCm build carries these kernels too (hipified with the
+        # all-reduce); with an is_cuda() test they never ran there and every
+        # all-gather went through RCCL at about 250 us a call.
+        if self.disabled or not current_platform.is_cuda_alike():
             return False
         if self.world_size == 16 and not self.mnnvl_only:
             return False
@@ -689,7 +692,7 @@ class CustomAllreduce:
     def _select_reduce_scatter_backend(
         self, inp: torch.Tensor
     ) -> _ReduceScatterBackend | None:
-        if self.disabled or not current_platform.is_cuda():
+        if self.disabled or not current_platform.is_cuda_alike():
             return None
         # The size gates below would switch backends per batch.
         if self.batch_invariant:

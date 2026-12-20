@@ -87,6 +87,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
+from vllm.utils import step_timeline as _step_timeline
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -109,6 +110,10 @@ from .utils import (
 from .vision import get_fp8_padded_hidden_size, is_vit_use_data_parallel
 
 logger = init_logger(__name__)
+
+# VLLM_STEP_TIMELINE=1: the captured forward is cut at these points into
+# pieces timed separately (a diagnostic; nothing runs when it is off).
+_CT = _step_timeline.enabled()
 
 
 def _text_config(config):
@@ -1336,8 +1341,14 @@ class MuseGlimmerMLP(nn.Module):
             self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _CT:
+            _step_timeline.mark("m.gate_up")
         gate_up, _ = self.gate_up_proj(x)
+        if _CT:
+            _step_timeline.mark("m.act")
         x = self.act_fn(gate_up)
+        if _CT:
+            _step_timeline.mark("m.down")
         x, _ = self.down_proj(x)
         return x
 
@@ -1405,6 +1416,12 @@ class MuseGlimmerAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.output_gate_proj",
         )
+        # Both read the layer input. With the gfx908 QAD kernels their packed
+        # weights become one GEMM after loading (fractional_q4._fuse_columns):
+        # at M = 128 each of the two was a tenth of the CUs for 0.27 ms.
+        self.qkv_rows = self.q_size + 2 * self.kv_size
+        self.gate_rows = self.output_gate_proj.output_size_per_partition
+        self.output_gate_proj.fq4_fuse_with = self.qkv_proj
 
         self.rotary_emb = (
             get_rope(
@@ -1438,8 +1455,17 @@ class MuseGlimmerAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        if _CT:
+            _step_timeline.mark("a.qkv")
+        if getattr(self.qkv_proj, "fq4_fused_rows", None) is not None:
+            fused, _ = self.qkv_proj(hidden_states)
+            qkv, gate = fused.split([self.qkv_rows, self.gate_rows], dim=-1)
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            gate = None
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if _CT:
+            _step_timeline.mark("a.qknorm")
 
         # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
         q = q.reshape(-1, self.head_dim)
@@ -1452,12 +1478,19 @@ class MuseGlimmerAttention(nn.Module):
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
 
+        if _CT:
+            _step_timeline.mark("a.attn")
         attn_output = self.attn(q, k, v)
 
         # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
+        if _CT:
+            _step_timeline.mark("a.gate")
+        if gate is None:
+            gate, _ = self.output_gate_proj(hidden_states)
         attn_output = torch.sigmoid(gate) * attn_output
 
+        if _CT:
+            _step_timeline.mark("a.o")
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -1507,14 +1540,22 @@ class MuseGlimmerDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Gemma2-style sandwich, replicated explicitly (matches HF MuseGlimmer).
         residual = hidden_states
+        if _CT:
+            _step_timeline.mark("in_norm")
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        if _CT:
+            _step_timeline.mark("post_attn")
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = residual + hidden_states
 
         residual = hidden_states
+        if _CT:
+            _step_timeline.mark("pre_mlp_norm")
         hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
+        if _CT:
+            _step_timeline.mark("post_mlp")
         hidden_states = self.post_feedforward_layernorm(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states, residual
@@ -1588,6 +1629,8 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
+        if _CT:
+            _step_timeline.mark("final_norm")
         hidden_states = self.norm(hidden_states)
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
@@ -1851,6 +1894,8 @@ class MuseGlimmerForCausalLM(
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if _CT:
+            _step_timeline.mark("lm_head")
         logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is None:
             return None

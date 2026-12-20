@@ -317,9 +317,14 @@ async def bench(args):
         max_field_size=2**23,
     ) as session:
         if warm:
-            w = await service.request(session, body(0, warmup=True), "warm")
-            if w["status"] != "complete":
-                raise RuntimeError(w.get("error"))
+            # With data-parallel replicas each one needs the shared prefix in
+            # its own cache, and requests are spread over them: send one
+            # warm-up per replica (--warmups). One request: the original
+            # behaviour, right for a single scheduler.
+            for _ in range(args.warmups):
+                w = await service.request(session, body(0, warmup=True), "warm")
+                if w["status"] != "complete":
+                    raise RuntimeError(w.get("error"))
         log_offset = args.server_log.stat().st_size if args.server_log else 0
         measurements = [await snapshot(session, args.url)]
         stopped = asyncio.Event()
@@ -461,6 +466,13 @@ async def bench(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument(
+        "--warmups",
+        type=int,
+        default=1,
+        help="warm-up requests for the shared prefix before measuring (one per "
+        "data-parallel replica)",
+    )
     p.add_argument("--prepare", action="store_true")
     p.add_argument("--tokenizer", type=Path)
     p.add_argument("--revision", default="HEAD")

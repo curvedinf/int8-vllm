@@ -209,16 +209,18 @@ Step anatomy at TP4 (2026-12-19, greedy, short context, kernels on):
   `attn_bench.py`, `node_overhead.py`. Never `pkill -f` a pattern that is in
   the invoking command line.
 
-State (2026-12-19 night): committed and pushed through acdab53201 / 21098d9784;
-8492623bb9 (tiled q4 attention kernel: `_attn_q4_gs32_tiled` default,
-`VLLM_Q4_ATTN_KERNEL=v1` = first kernel, `VLLM_Q4_ATTN_TILE` default 32,
-64 opt-in) and the fused RMSNorm commit after it. int8-aiter a83b9de7b2 (nothing new). Tests: 28 in
-tests/v1/attention/test_q4_gs32_zpf16.py + tests/test_glimmer15_launcher.py;
-earlier 105 passed in the quantization/model suites, battery 4/4. Ledger
-rows GLIMMER15_*_20261219: ROW_AMAX_CUSTOM_AR, Q4_PREFILL_BLOCKM128,
-TP4_SERVED_BASELINE, NS_SWEEP, SLIDING_WINDOW_LAYERS_BF16_WINDOW,
-SERVED_ROWS_CORRECTION, NS_SWEEP_AFTER_KV_FIX, Q4_ATTN_TILED_KERNEL,
-RMSNORM_APPLY (20261220).
+State (2026-12-20): committed and pushed through 45962b49e0; in the next commit: the
+joined qkv+gate projection and the burst quantizer (bit-identical; W1 C32@44k 262-311
+tok/s at a 0.26-0.29 s step, prefill 1418-1631 tok/s), VLLM_STEP_TIMELINE (the captured
+forward cut into pieces; boot with VLLM_DISABLE_CUDAGRAPH_MEM_PROFILE=1
+GPU_MEMORY_UTILIZATION=0.80), the custom one-shot all-gather/reduce-scatter enabled on
+ROCm (was gated on is_cuda()), LAYOUT=tp4|tp2dp2|dp4|tp1 via scripts/tp-layout.sh,
+bench --warmups, docs/gfx908_tp_layout_report.md. int8-aiter a83b9de7b2 (nothing new).
+Tests: tests/quantization/test_fractional_q4*.py, tests/models/test_dflash2_fractional_q4.py,
+tests/v1/attention/test_q4_gs32_zpf16.py, tests/test_glimmer15_launcher.py,
+tests/utils_/test_step_timeline.py; battery 4/4. tests/distributed/test_custom_all_*.py
+cannot run here (no ray in the venv). Ledger rows GLIMMER15_*_20261219/20 through
+GLIMMER15_TP_LAYOUT_CAMPAIGN_20261220.
 
 Facts worth keeping that the report states with numbers:
 
@@ -289,26 +291,34 @@ max |d| 0.000000 over 1920 top-5 entries). The norm halves (M=128: 72 ->
 
 Remaining, in order:
 
-1. Optimization toward the targets (none met: W1 C32@44k 248-271 tok/s at
-   NS=3 against 1000; step 0.28-0.31 s; W1 C12 224-249; prefill
-   1364-1566 tok/s). Pieces at C32@44k: GEMMs at M=128 ~78 ms (the tile
-   kernel at 37 TOPS vs 43.6 at M=8192; the earlier plan for it: a
-   bounds-free instantiation for M and N multiples of 128 - serving shapes
-   M=128/2048, N=9984/19968/6656/4992/1024/1280 all qualify, lm_head's
-   50512 does not - and less redundant B in LDS), q4 verify attention ~85
-   ms (a real 10x needs a hand-written MFMA kernel), small kernels now
-   ~12 ms (the norms' per-row halves are torch's: a Triton reduction would
-   not match torch's summation order), drafter 27 ms, verify logits.
-   `VLLM_Q4_ATTN_TILE=64`: 13-15% more on the attention kernel, opt-in
-   (moves outputs by up to 3e-3 of the max). Prefill: about half a chunk
-   outside GEMMs/attention/norms: unattributed.
-   Instrumentation that works: VLLM_STEPPHASE/STEPGPU + VLLM_ATTNTRACE in
-   graph mode ([graphtime] = forward replay, [proftime] = drafter GPU time
-   every 200 steps), VLLM_ATTNTRACE in an eager boot for per-layer
-   attention time; Triton ISA in ~/.triton/cache/*/<kernel>.amdgcn (label
-   .LBB0_N:, tab + opcode). Standalone benches in agents/tmp/glimmer15:
-   attn_v2_bench.py (v1 vs tiled), attn_v2_sweep.py, attn_v2_prefill.py,
-   attn_splits.py, rms_check.py, rsqrt_check.py, rms_time.py.
+1. The 1000 tok/s target is not met: W1 C32@44k 262-311 tok/s at NS=3 (0.26-0.29 s
+   a step). The step is measured in pieces (docs/gfx908_w4a8_gemm_report.md, "The
+   step, timed in pieces"): attention 92 ms (a serial scan per sequence: 7.0 ms a
+   layer-call for one sequence at 44k), GEMM kernels ~70, drafter 35, norms+RoPE 22,
+   quantizers ~14 now, collectives 8. The weight split is not a lever
+   (docs/gfx908_tp_layout_report.md: TP4 kept). Levers, largest first:
+   a. K/V split across programs for the q4 attention below 256 sequences: 7.0 ->
+     0.3-0.5 ms a layer-call for one sequence, 9.3 -> 6.5 ms for 32. Needs the
+        three-number judgement (it rescales the online softmax as TILE 64 does).
+   b. The tile GEMM's stage loop: ~3,690 cycles a stage for 2,048 of MFMA issue;
+        each k-step pays the LDS latency once (an MFMA holds the wavefront 64
+        cycles). A compiler-barrier prefetch is written, untested
+        (agents/tmp/glimmer15/tileisa/w4a8_tile_timed.hip, PREFETCH2; the C++
+        harnesses there time a block's stages in core cycles: var_* binaries).
+   c. The drafter: 35 ms a step (its own graph; not yet looked inside).
+   d. Prefill: 97 ms of a 2048-token chunk are two 26 MiB all-reduces per layer at
+        the fabric's rate; fewer K-sharded linears is the only lever there.
+2. The all-gather and reduce-scatter one-shot kernels are capped at 2 MiB and
+   16 MiB: prefill-shaped calls still go to RCCL (250-550 us a call).
+3. Whole-model replicas (LAYOUT=dp4) exist as a lever and were not measured for
+   this model (each GPU would hold and stream all 16 GiB of weights each step).
+4. `VLLM_Q4_ATTN_TILE=64` is still untested served; the NS=7 column in the docs
+   was not re-measured after the attention kernel, the norm, the joined
+   projection and the quantizer.
+   Standalone GPU work: PYTHONPATH=$PWD/python_startup:$PWD:$PWD/../int8-aiter
+   LD_LIBRARY_PATH=/opt/rocm/lib; collectives need torchrun with plain process
+   groups (CustomAllreduce(dist.new_group(backend="gloo"), device=rank)); never
+   put collectives under `if rank == 0` (it deadlocks on the barriers).
 2. The all-gather row-amax exchange degraded TP4 outputs and is kept only
    as the A/B switch (VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1); not
    root-caused. Other tensor_model_parallel_all_gather uses on this stack

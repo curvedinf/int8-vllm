@@ -60,32 +60,109 @@ void w4a8_quant_launch(const W4A8QuantParams &p, int wpr, hipStream_t stream);
 void w4a8_quant_fused_launch(const W4A8QuantParams &p, hipStream_t stream);
 
 #ifndef W4A8_DECLARATIONS_ONLY
-
 __device__ __forceinline__ uint32_t bits_from_f32(float f) { return __builtin_bit_cast(uint32_t, f); }
-__device__ __forceinline__ float nan_max(float a, float b) {   // max with NaN winning
-  return (a != a) ? a : (b != b ? b : (a > b ? a : b));
+__device__ __forceinline__ uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }   // v_max_u32
+
+// The amax of non-negative values is kept on their bit patterns: as unsigned integers they
+// order like the values, and a NaN (0x7F800001 and up) sorts above every finite value and
+// +inf, so the unsigned maximum is a maximum in which NaN wins -- pass 1 already combines
+// wavefronts' amaxes that way. Among several NaNs of one wavefront the largest payload is
+// kept (the first kernels kept the first). No branches: as float ternaries the compiler
+// emitted two per element (s_and_saveexec + s_cbranch_execz), 128 per lane.
+__device__ __forceinline__ uint32_t nan_max(float a, uint32_t am) {
+  return umax(am, bits_from_f32(fabsf(a)));
 }
+// The scale: the row's amax times FP32(1/127), at least 2^-24 (a NaN amax stays NaN), rounded
+// to FP16.
+__device__ __forceinline__ __half scale16(float am) {
+  return __float2half_rn(__builtin_bit_cast(float, umax(bits_from_f32(__fmul_rn(am, INV127)), bits_from_f32(0x1p-24f))));
+}
+
+// A row reaches a wavefront's registers in one burst: 16-byte pieces, 16 per lane, so up to
+// 8192 columns per round of loads (a longer slice takes several rounds). The first kernels
+// walked the row in strided loops of one piece per lane and waited on each load: about 1.5 us
+// per round trip on this machine, twice per row (63 us for 128 x 6656). The per-element
+// arithmetic is unchanged, in the same order. Group sums go through shared or global atomics
+// (exact in any order): a [64][128] partial-sum array in LDS made the kernel 1.8x slower.
+#define MAXP 16
+
+__device__ __forceinline__ uint32_t amax8(const v4i v, uint32_t am) {
+  const __hip_bfloat16 *h = (const __hip_bfloat16 *)&v;
+#pragma unroll
+  for (int b = 0; b < 8; ++b) am = nan_max(__bfloat162float(h[b]), am);
+  return am;
+}
+
+// Eight codes of one 16-byte piece as the 8 bytes the first kernels stored; their integer sum.
+__device__ __forceinline__ int2 quant8(const v4i v, const float sc, int *sum) {
+  const __hip_bfloat16 *h = (const __hip_bfloat16 *)&v;
+  int8_t q[8];
+  int s = 0;
+#pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    const float xv = __bfloat162float(h[b]);
+    float qf = xv / sc;                                   // IEEE round-to-nearest division
+    qf = rintf(qf);                                       // round half to even
+    qf = (qf != qf) ? 0.f : qf;                           // NaN -> 0
+    qf = fminf(fmaxf(qf, -127.f), 127.f);
+    q[b] = (int8_t)qf;
+    s += q[b];
+  }
+  *sum = s;
+  return *(const int2 *)q;
+}
+
+// One round of loads for lane l of a wavefront that serves piece i0 and every STRIDE-th
+// piece after it; pieces past the slice's end read as zeros (their codes are never stored).
+__device__ __forceinline__ void load_round(const __hip_bfloat16 *row, int np, int i0, int stride, v4i *d) {
+#pragma unroll
+  for (int t = 0; t < MAXP; ++t) {
+    const int i = i0 + stride * t;
+    const v4i v = *(const v4i *)(row + 8 * (int64_t)(i < np ? i : 0));   // every load is issued: no branch around it
+    const int z = i < np ? ~0 : 0;
+    d[t] = (v4i){v.x & z, v.y & z, v.z & z, v.w & z};                    // past the slice: zeros
+  }
+}
+
+// Store the codes of piece i: natural order as one 8-byte word; in the MFMA A-operand order
+// of w4a8_stream.hip as two words (byte hb*128 + kg*32 + s*4 + b holds code hb*128 + s*16 +
+// kg*4 + b: the piece's first four codes share one kg, the last four the next).
+__device__ __forceinline__ void store_codes(int8_t *codes, int8_t *codes_t, int64_t row_base, int i, const int2 w8) {
+  *(int2 *)(codes + row_base + 8 * (int64_t)i) = w8;
+  const int j = i & 15, kg = 2 * (j & 1), sg = j >> 1;   // in words: kg * 32 bytes, s * 4 bytes
+  int *t = (int *)(codes_t + row_base + (i >> 4) * 128);
+  const int *ww = (const int *)&w8;
+  t[kg * 8 + sg] = ww[0];
+  t[(kg + 1) * 8 + sg] = ww[1];
+}
+
+// The amax bits of a wavefront, through 64 shared words (every lane ends with the same value).
+__device__ __forceinline__ uint32_t wave_amax(uint32_t am, uint32_t *red, int l) {
+  red[l] = am;
+  __syncthreads();
+  uint32_t a = 0u;
+  for (int j = 0; j < 64; ++j) a = umax(a, red[j]);
+  return a;
+}
+
 // Pass 1: the slice's amax per row (the row's local part under tensor parallelism) and the
 // zeroing of the group sums. WPR wavefronts per row; each reduces its own pieces and combines
 // with an atomic maximum on the bit pattern (exact for non-negative floats, NaN included).
 __global__ void __launch_bounds__(64) w4a8_quant_amax_kernel(const W4A8QuantParams p, int wpr) {
   const int m = blockIdx.x / wpr, w = blockIdx.x % wpr, l = threadIdx.x;
   const __hip_bfloat16 *row = p.x + (int64_t)m * p.sx;   // x: the slice's first column
-  const int np = p.L / 8;                       // 16-byte pieces (8 bf16) in the slice
-  float amax = 0.f;
-  for (int i = w * 64 + l; i < np; i += 64 * wpr) {
-    const v4i v = *(const v4i *)(row + 8 * (int64_t)i);
+  const int np = p.L / 8;                        // 16-byte pieces (8 bf16) in the slice
+  const int stride = 64 * wpr;
+  uint32_t am = 0u;
+  v4i d[MAXP];
+  for (int i0 = w * 64 + l; i0 < np; i0 += stride * MAXP) {
+    load_round(row, np, i0, stride, d);
 #pragma unroll
-    for (int b = 0; b < 8; ++b) amax = nan_max(amax, fabsf(__bfloat162float(((const __hip_bfloat16 *)&v)[b])));
+    for (int t = 0; t < MAXP; ++t) am = amax8(d[t], am);
   }
-  __shared__ float red[64];
-  red[l] = amax;
-  __syncthreads();
-  if (l == 0) {
-    float a = 0.f;
-    for (int j = 0; j < 64; ++j) a = nan_max(a, red[j]);
-    atomicMax((unsigned int *)&p.amax_out[m], bits_from_f32(a));
-  }
+  __shared__ uint32_t red[64];
+  am = wave_amax(am, red, l);
+  if (l == 0) atomicMax((unsigned int *)&p.amax_out[m], am);
   // the group sums (all touched groups, all padded rows) start from zero
   const int G = (p.L / 256) + (((p.k0 & 255) != 0) ? 1 : 0);
   if (blockIdx.x == 0)
@@ -99,98 +176,65 @@ __global__ void __launch_bounds__(64) w4a8_quant_kernel(const W4A8QuantParams p,
   const int m = blockIdx.x / wpr, w = blockIdx.x % wpr, l = threadIdx.x;
   const __hip_bfloat16 *row = p.x + (int64_t)m * p.sx;   // x: the slice's first column
   const int np = p.L / 8;
+  const int stride = 64 * wpr;
   const int g0 = p.k0 / 256;                                 // the row's first touched group
-  const float am = p.amax_in[m];
-  const float s = nan_max(__fmul_rn(am, INV127), 0x1p-24f);
-  const __half s16 = __float2half_rn(s);
+  const __half s16 = scale16(p.amax_in[m]);
   if (l == 0 && w == 0 && p.scale) p.scale[m] = s16;
   const float sc = __half2float(s16);
-
-  for (int i = w * 64 + l; i < np; i += 64 * wpr) {
-    const int k = 8 * i;                                    // first column of the piece in the slice
-    const v4i v = *(const v4i *)(row + 8 * (int64_t)i);
-    int8_t q[8];
-    int sum = 0;
+  v4i d[MAXP];
+  for (int i0 = w * 64 + l; i0 < np; i0 += stride * MAXP) {
+    load_round(row, np, i0, stride, d);
 #pragma unroll
-    for (int b = 0; b < 8; ++b) {
-      const float xv = __bfloat162float(((const __hip_bfloat16 *)&v)[b]);
-      float qf = xv / sc;                                   // IEEE round-to-nearest division
-      qf = rintf(qf);                                       // round half to even
-      qf = (qf != qf) ? 0.f : qf;                           // NaN -> 0
-      qf = fminf(fmaxf(qf, -127.f), 127.f);
-      q[b] = (int8_t)qf;
-      sum += q[b];
+    for (int t = 0; t < MAXP; ++t) {
+      const int i = i0 + stride * t;
+      if (i < np) {
+        int sum;
+        store_codes(p.codes, p.codes_t, (size_t)m * p.L, i, quant8(d[t], sc, &sum));
+        // a piece's 8 columns lie in one group (k0 and the piece start are multiples of 8)
+        atomicAdd(&p.gsum[(size_t)((p.k0 + 8 * i) / 256 - g0) * p.mt_rows + m], sum);
+      }
     }
-    *(int2 *)(p.codes + (int64_t)m * p.L + k) = *(const int2 *)q;   // 8 bytes
-#pragma unroll
-    for (int b = 0; b < 8; ++b) {
-      const int kk = k + b, hb = kk >> 7, r = kk & 127, s = r >> 4, kg = (r & 15) >> 2, bb = kk & 3;
-      p.codes_t[(size_t)m * p.L + hb * 128 + kg * 32 + s * 4 + bb] = q[b];
-    }
-    // a piece's 8 columns lie in one group (k0 + k is a multiple of 8 and 256 % 8 == 0)
-    atomicAdd(&p.gsum[(size_t)((p.k0 + k) / 256 - g0) * p.mt_rows + m], sum);
   }
 }
 
-// Fused single pass for large M (one wavefront per row; no atomics): the same arithmetic
-// with the row's local amax, LDS partial sums and one store per group.
+// Fused single pass for large M (one wavefront per row): the same arithmetic with the row's
+// local amax. The row (at most 8192 columns: one round) stays in registers between its amax
+// and its codes; its group sums accumulate in shared memory. A longer slice takes the
+// two-kernel path.
 __global__ void __launch_bounds__(64) w4a8_quant_fused_kernel(const W4A8QuantParams p) {
   const int m = blockIdx.x, l = threadIdx.x;
   const __hip_bfloat16 *row = p.x + (int64_t)m * p.sx;   // x: the slice's first column
   const int np = p.L / 8;
   const int g0 = p.k0 / 256;
   const int G = (p.L / 256) + (((p.k0 & 255) != 0) ? 1 : 0);
-  float am = 0.f;
-  for (int i = l; i < np; i += 64) {
-    const v4i v = *(const v4i *)(row + 8 * (int64_t)i);
+  __shared__ uint32_t red[64];
+  __shared__ int gs[MAXG];
+  for (int g = l; g < G; g += 64) gs[g] = 0;
+  v4i d[MAXP];
+  load_round(row, np, l, 64, d);
+  uint32_t am = 0u;
 #pragma unroll
-    for (int b = 0; b < 8; ++b) am = nan_max(am, fabsf(__bfloat162float(((const __hip_bfloat16 *)&v)[b])));
-  }
-  __shared__ float red[64];
-  red[l] = am;
-  __syncthreads();
-  am = 0.f;
-  for (int j = 0; j < 64; ++j) am = nan_max(am, red[j]);
-  const float s = nan_max(__fmul_rn(am, INV127), 0x1p-24f);
-  const __half s16 = __float2half_rn(s);
+  for (int t = 0; t < MAXP; ++t) am = amax8(d[t], am);
+  am = wave_amax(am, red, l);
+  const __half s16 = scale16(__builtin_bit_cast(float, am));
   if (l == 0 && p.scale) p.scale[m] = s16;
   const float sc = __half2float(s16);
-
-  __shared__ int partials[64][MAXG];
-  for (int g = 0; g < G; ++g) partials[l][g] = 0;   // lane l's partial per touched group
-  for (int i = l; i < np; i += 64) {
-    const int k = 8 * i;
-    const v4i v = *(const v4i *)(row + 8 * (int64_t)i);
-    int8_t q[8];
-    int sum = 0;
 #pragma unroll
-    for (int b = 0; b < 8; ++b) {
-      const float xv = __bfloat162float(((const __hip_bfloat16 *)&v)[b]);
-      float qf = xv / sc;
-      qf = rintf(qf);
-      qf = (qf != qf) ? 0.f : qf;
-      qf = fminf(fmaxf(qf, -127.f), 127.f);
-      q[b] = (int8_t)qf;
-      sum += q[b];
+  for (int t = 0; t < MAXP; ++t) {
+    const int i = l + 64 * t;
+    if (i < np) {
+      int sum;
+      store_codes(p.codes, p.codes_t, (size_t)m * p.L, i, quant8(d[t], sc, &sum));
+      atomicAdd(&gs[(p.k0 + 8 * i) / 256 - g0], sum);   // a piece's 8 columns lie in one group
     }
-    *(int2 *)(p.codes + (int64_t)m * p.L + k) = *(const int2 *)q;
-#pragma unroll
-    for (int b = 0; b < 8; ++b) {
-      const int kk = k + b, hb = kk >> 7, r = kk & 127, s = r >> 4, kg = (r & 15) >> 2, bb = kk & 3;
-      p.codes_t[(size_t)m * p.L + hb * 128 + kg * 32 + s * 4 + bb] = q[b];
-    }
-    partials[l][(p.k0 + k) / 256 - g0] = sum;
   }
   __syncthreads();
-  for (int g = l; g < G; g += 64) {            // this row's group sums
-    int s32 = 0;
-    for (int j = 0; j < 64; ++j) s32 += partials[j][g];
-    p.gsum[(size_t)g * p.mt_rows + m] = s32;
-  }
+  for (int g = l; g < G; g += 64) p.gsum[(size_t)g * p.mt_rows + m] = gs[g];
   const int pad = p.mt_rows - p.M;             // padded rows: zero, written once
   if (blockIdx.x == 0)
     for (int idx = l; idx < G * pad; idx += 64) p.gsum[(size_t)(idx / pad) * p.mt_rows + p.M + idx % pad] = 0;
 }
+
 // Pass 1 for `wpr` wavefronts per row: the slice's amax per row (the buffer must be zeroed by
 // the caller: non-negative floats combine with an atomic maximum on their bit pattern) and the
 // zeroing of the group sums. `mt_rows` is the padded row count of gsum.

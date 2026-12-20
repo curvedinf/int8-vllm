@@ -37,6 +37,7 @@ from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils import step_timeline as _step_timeline
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.hisparse.binding import release_hisparse_profiling_cache
@@ -501,12 +502,14 @@ class CudaGraphManager:
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
                             capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
+                            # stock torch.cuda.graph, or VLLM_STEP_TIMELINE pieces
+                            _step_timeline.capture_context(
                                 graph,
                                 pool,
-                                stream=self._capture_stream(desc),
-                                capture_error_mode=self.capture_error_mode,
-                            ),
+                                self._capture_stream(desc),
+                                self.capture_error_mode,
+                                f"tokens{desc.num_tokens}",
+                            ) as captured,
                         ):
                             forward_fn(CUDAGraphMode.NONE)
                             # Join offloader's copy stream after forward to avoid
@@ -518,7 +521,7 @@ class CudaGraphManager:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]
                             self._capture_mem_samples.append(free_before - free_after)
-                        self.graphs[desc] = graph
+                        self.graphs[desc] = graph if captured is None else captured
                         compilation_counter.num_cudagraph_captured += 1
 
         self._graphs_captured = True
@@ -579,15 +582,19 @@ class CudaGraphManager:
         # with hipErrorInvalidHandle on cross-replay query, measured).
         import os as _os
         _gtrace = _os.environ.get("VLLM_ATTNTRACE") == "1"
-        if _gtrace:
+        if _gtrace or _step_timeline.enabled():
+            # events around the replay: true device wall of this graph
             _e0 = torch.cuda.Event(enable_timing=True)
             _e0.record()
             self.graphs[desc].replay()
             _e1 = torch.cuda.Event(enable_timing=True)
             _e1.record()
-            # Stash on the manager; runner reads post-step without sync.
-            self._gtrace_pairs = getattr(self, "_gtrace_pairs", [])
-            self._gtrace_pairs.append((_e0, _e1))
+            if _gtrace:
+                # Stash on the manager; runner reads post-step without sync.
+                self._gtrace_pairs = getattr(self, "_gtrace_pairs", [])
+                self._gtrace_pairs.append((_e0, _e1))
+            else:
+                _step_timeline.note_replay(_e0, _e1)
         else:
             self.graphs[desc].replay()
 

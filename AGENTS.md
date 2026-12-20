@@ -312,6 +312,15 @@ flow, and the A/B-ledger doctrine stands unchanged.
 | deploy, migrate, resume job | [operate-workflow](agents/skills/activated/operate-workflow/SKILL.md) |
 | FlyDSL, flyc.kernel, flydsl.expr, port a HIP/Triton kernel to FlyDSL, scf/MLIR kernel, shared-memory race | [write-flydsl-kernel](agents/skills/activated/write-flydsl-kernel/SKILL.md) |
 
+### Splitting a model over the four GPUs
+
+For any question of how a model's tensors should be split over XGMI (tensor-parallel
+versus data-parallel, all-reduce latency, a layer that should keep its own rows), read
+[docs/gfx908_tp_layout_report.md](docs/gfx908_tp_layout_report.md) first: the measured
+price of each collective at a decode and a prefill shape, what each split costs, the rules
+for a new model, and the tools (`VLLM_STEP_TIMELINE`, `benchmarks/parallel_layout/`,
+`scripts/tp-layout.sh`).
+
 ### Scratch space
 
 **Fresh-session startup:** on the first project-context load after the initial

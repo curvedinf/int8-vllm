@@ -152,6 +152,25 @@ def touched_groups(k0: int, length: int) -> int:
 _NO_SPLIT = os.environ.get("VLLM_GLMIMMER_NO_SPLIT_K", "0") == "1"
 
 
+# The fused quantizer holds a row's pieces in registers between its amax and its codes:
+# 64 lanes x 16 pieces of 8 columns.
+_FUSED_MAX_COLUMNS = 8192
+# Pieces (8 columns) a wavefront holds in one round of loads.
+_ROUND_PIECES = 1024
+
+
+def _wavefronts_per_row(m: int, length: int) -> int:
+    """Wavefronts per row in the two-kernel quantizer. A wavefront loads a
+    whole round (1024 pieces of 8 columns) whatever it will use, so a row is
+    split only when M is too small to fill the card by itself (each wavefront
+    then strides the row); from 64 rows on, one wavefront per row."""
+    pieces = -(-length // 8)
+    rounds = -(-pieces // _ROUND_PIECES)
+    if m >= 64:
+        return rounds
+    return max(rounds, min(16, 1024 // max(m, 1)))
+
+
 def split_k(n: int, length: int, k0: int) -> int:
     """Meta's SPLIT_K choice for this shape: 1 unless the column blocks would
     leave most of the card idle, then the smallest candidate that spreads them."""
@@ -180,7 +199,7 @@ def quantize_amax(
     gsum = torch.empty(
         (touched_groups(k0, length), rows), dtype=torch.int32, device=x2.device
     )
-    ext.act_quant_amax(x2, k0, length, amax, gsum, rows, max(1, min(16, 1024 // m)))
+    ext.act_quant_amax(x2, k0, length, amax, gsum, rows, _wavefronts_per_row(m, length))
     return amax, gsum
 
 
@@ -217,7 +236,7 @@ def quantize_with(
         scale,
         gsum,
         rows,
-        max(1, min(16, 1024 // m)),
+        _wavefronts_per_row(m, length),
     )
     return codes, codes_t, scale, gsum
 
@@ -235,7 +254,7 @@ def quantize(x2: torch.Tensor, k0: int, length: int, mt: int):
     codes_t = torch.empty((m, length), dtype=torch.int8, device=x2.device)
     scale = torch.empty((m,), dtype=torch.float16, device=x2.device)
     gsum = torch.empty((groups, rows), dtype=torch.int32, device=x2.device)
-    if m >= 128:
+    if m >= 128 and length <= _FUSED_MAX_COLUMNS:
         ext.act_quant_fused(x2, k0, length, codes, codes_t, scale, gsum, rows)
     else:
         amax, gsum = quantize_amax(x2, k0, length, mt)

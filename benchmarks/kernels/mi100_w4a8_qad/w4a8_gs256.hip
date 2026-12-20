@@ -244,6 +244,41 @@ int main(int argc, char **argv) {
       }
     printf("correctness: PASS\n");
   }
+  if (mode == 8) {   // the per-rank serving shapes of the target at TP4: M = 128 (C32 x NS=3 verify),
+    // 256 (NS=7) and 2048 (a prefill chunk). qkv, attn_gate (the attention output gate),
+    // o, gate_up and down are the five layer GEMMs; lm_head is once per forward. Kshard is
+    // the rank's K slice of a row-parallel GEMM.
+    bool tel = rsmi_init(0) == RSMI_STATUS_SUCCESS;
+    uint32_t nd = 0; if (tel) rsmi_num_monitor_devices(&nd);
+    char bus[64]; hipDeviceGetPCIBusId(bus, sizeof bus, 0);
+    uint32_t dv = (uint32_t)gpu;
+    if (tel) for (uint32_t i = 0; i < nd; ++i) { uint64_t b = 0; rsmi_dev_pci_id_get(i, &b); if (((b >> 8) & 0xFF) == (unsigned)strtoul(bus + 5, nullptr, 16)) { dv = i; break; } }
+    std::thread samp;
+    if (tel) { samp = std::thread(sampler, dv); std::this_thread::sleep_for(std::chrono::seconds(1)); }
+    printf("%4s %6s %7s %6s %6s | %9s | %7s %6s %5s %4s | %6s\n", "M", "N", "K", "Kshard", "layers", "ms", "TOPS", "MFMA%", "MHz", "W", "blocks");
+    double sums[3] = {0, 0, 0}, lm[3] = {0, 0, 0}, gf[3] = {0, 0, 0};
+    int mi = 0;
+    for (int M : {128, 256, 2048}) {
+      for (auto s : {std::vector<int>{1280, 6656, 0, 52}, {1024, 6656, 0, 52}, {6656, 1024, 0, 52}, {9984, 6656, 0, 52}, {6656, 19968, 4992, 52},
+                     {50512, 6656, 0, 1}}) {
+        Problem p = make_problem(M, s[0], s[1]);
+        if (s[2]) set_shard(p, 0, s[2]);
+        Timed t = time_kernel(p);
+        const double flops = 2.0 * p.M * p.N * (s[2] ? s[2] : s[1]);
+        const double mcy = flops / 2 / (t.ms / 1e3) / (t.mhz * 1e6) / prop.multiProcessorCount;
+        const int blocks = ((p.N + TILE_N - 1) / TILE_N) * ((p.M + TILE_M - 1) / TILE_M);
+        printf("%4d %6d %7d %6d %6d | %9.4f | %7.2f %6.1f %5.0f %4.0f | %6d\n", p.M, p.N, s[1], s[2] ? s[2] : s[1], s[3], t.ms,
+               flops / (t.ms / 1e3) / 1e12, 100.0 * mcy / 512.0, t.mhz, t.w, blocks);
+        if (s[3] > 1) { sums[mi] += s[3] * t.ms; gf[mi] += s[3] * flops; } else { lm[mi] += t.ms; gf[mi] += flops; }
+      }
+      mi++;
+    }
+    for (int i = 0; i < 3; ++i)
+      printf("  M=%d: five layer GEMMs x52 = %.1f ms + lm_head %.2f ms = %.1f ms per forward (%.1f TOPS over %.2f TFLOP)\n",
+             (int[]){128, 256, 2048}[i], sums[i], lm[i], sums[i] + lm[i], gf[i] / (sums[i] + lm[i]) / 1e9, gf[i] / 1e12);
+    g_stop = true; if (samp.joinable()) samp.join(); if (tel) rsmi_shut_down();
+    return 0;
+  }
   if (mode == 7) {   // one shape a few times, for the profiler: argv[2] = M (default 512)
     const int m = argc > 2 ? atoi(argv[2]) : 512;
     Problem q = make_problem(m, 9984, 6656);

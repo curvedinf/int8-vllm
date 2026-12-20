@@ -22,7 +22,18 @@ _glimmer15_lever_on() {
 }
 
 serve() {
-  local tp="${TPS:-4}" pp="${MI100_PP_SIZE:-1}" load="${LOAD_FORMAT:-ais}"
+  local tp="${TPS:-4}" pp="${MI100_PP_SIZE:-1}" load="${LOAD_FORMAT:-ais}" dps="${DPS:-1}"
+  # LAYOUT names the two sizes (scripts/tp-layout.sh). tp4 (the default): every
+  # layer's weights split four ways over XGMI, two all-reduces per row-parallel
+  # layer. dp4: four whole-model replicas, no collective. tp2dp2: two replicas
+  # of two-way TP. docs/gfx908_tp_layout_report.md has what each costs here
+  # and why this recipe keeps tp4.
+  if [[ -n "${LAYOUT:-}" ]]; then
+    if ! read -r tp dps < <(source "$root/scripts/tp-layout.sh" && tp_layout_sizes "$LAYOUT"); then
+      echo "glimmer15: LAYOUT=$LAYOUT is not one of $(source "$root/scripts/tp-layout.sh" && tp_layout_names)" >&2
+      return 2
+    fi
+  fi
   local devices="${MI100_DEVICES:-0,1,2,3}" default_ar=1 lever
   if [[ "${MI100_XGMI:-on}" == off ]]; then
     default_ar=0
@@ -82,14 +93,14 @@ serve() {
   else
     export VLLM_API_KEY
   fi
-  echo "glimmer15 numeric contract: fractional_q4_w4a8 target (packed uint4 + FP16 scale/offset, per-token INT8 activation fake quant, BF16 GEMM); fractional_q4 W4A16 draft; KV q4_gs32_zpf16 on the 13 global layers and BF16 on the 39 sliding-window layers and the draft; packed Q4_1/Q8_0 vision; no gfx908 INT8 lever; TP=$tp PP=$pp XGMI=${MI100_XGMI:-on}" >&2
+  echo "glimmer15 numeric contract: fractional_q4_w4a8 target (packed uint4 + FP16 scale/offset, per-token INT8 activation fake quant, BF16 GEMM); fractional_q4 W4A16 draft; KV q4_gs32_zpf16 on the 13 global layers and BF16 on the 39 sliding-window layers and the draft; packed Q4_1/Q8_0 vision; no gfx908 INT8 lever; TP=$tp DP=$dps PP=$pp XGMI=${MI100_XGMI:-on}" >&2
   source "$root/scripts/mi100-cpu-map.sh"
   local mm_limit='{"image":4,"video":0}' spec
   local -a args=(
     -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name"
     "${cpu_bind_args[@]}"
     --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}"
-    --tensor-parallel-size "$tp" --pipeline-parallel-size "$pp"
+    --tensor-parallel-size "$tp" --pipeline-parallel-size "$pp" --data-parallel-size "$dps"
     --dtype bfloat16 --load-format "$load"
     --kv-cache-dtype q4_gs32_zpf16 --kv-cache-dtype-skip-layers sliding_window
     --max-model-len "${MAXLEN:-1048576}" --max-num-seqs "${C:-32}"

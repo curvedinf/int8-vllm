@@ -218,6 +218,117 @@ def test_tile_gemm_within_metas_bound(m: int, n: int, k: int, k0: int, length: i
     assert bad == 0, f"{bad} outputs outside Meta's bound"
 
 
+def _kernel_layer(weight_packed: torch.Tensor, so: torch.Tensor, parts=None):
+    """What ``_kernel_linear`` reads from a full-row layer at TP1."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        fq4_k_offset=0,
+        fq4_row_parallel=False,
+        weight_packed=weight_packed,
+        fq4_so=so,
+        fq4_stream_parts=parts,
+    )
+
+
+@pytest.mark.parametrize("m", [16, 64, 128, 2048])
+def test_fused_columns_are_the_separate_gemms_bit_for_bit(m: int):
+    """The attention's qkv projection (N = 1280) and output gate (N = 1024 at
+    TP4) share one GEMM. Above M = 64 the tile GEMM takes both weight blocks
+    and a column's arithmetic does not depend on the other columns of its
+    GEMM. At M <= 64 the weight-streaming GEMM's split count depends on N
+    (Meta's choice), so the joined layer streams each part with the split of
+    its own N, as the two layers did."""
+    from vllm.model_executor.layers.quantization.fractional_q4 import methods
+
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(5)
+    k = 6656
+    layers = []
+    for n in (1280, 1024):
+        packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda")
+        ws = (torch.rand(n, k // 256, device="cuda") * 0.08 + 0.004).half()
+        wo = (torch.rand(n, k // 256, device="cuda") * 2 - 1).half()
+        layers.append(
+            _kernel_layer(w4a8.pack_linear_layout(packed), w4a8.pack_scales(ws, wo))
+        )
+    x = (
+        torch.randn(m, k, device="cuda")
+        * 10 ** torch.empty(m, 1, device="cuda").uniform_(-2, 3)
+    ).bfloat16()
+    separate = torch.cat(
+        [methods._kernel_linear(x, layer, None) for layer in layers], dim=-1
+    )
+    w = torch.cat([layer.weight_packed for layer in layers]).contiguous()
+    so = torch.cat([layer.fq4_so for layer in layers], dim=1).contiguous()
+    fused = _kernel_layer(
+        w,
+        so,
+        parts=[
+            (w[:1280], so[:, :1280].contiguous()),
+            (w[1280:], so[:, 1280:].contiguous()),
+        ],
+    )
+    joined = methods._kernel_linear(x, fused, None)
+    assert torch.equal(joined.view(torch.uint16), separate.view(torch.uint16))
+    # the tile GEMM alone (M > 64): both blocks in one launch
+    if m > 64:
+        codes, _, scale, _ = w4a8.quantize(x, 0, k, (m + 15) // 16)
+        one = w4a8.gemm_tile(codes, scale, w, so, 0)
+        assert torch.equal(one.view(torch.uint16), separate.view(torch.uint16))
+
+
+def test_fuse_columns_joins_two_processed_layers():
+    """``_fuse_columns`` runs in the second layer's post-load step: the first
+    layer gets both packed weights, the row range of the second's, and the
+    two parts the weight-streaming GEMM runs."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.quantization.fractional_q4 import methods
+
+    first = SimpleNamespace(
+        weight_packed=torch.arange(6, dtype=torch.uint8).view(2, 3),
+        fq4_so=torch.arange(8, dtype=torch.int32).view(2, 4),
+        weight_scale=torch.zeros(2, 2),
+        weight_offset=torch.zeros(2, 2),
+    )
+    second = SimpleNamespace(
+        weight_packed=10 + torch.arange(9, dtype=torch.uint8).view(3, 3),
+        fq4_so=100 + torch.arange(8, dtype=torch.int32).view(2, 4),
+        weight_scale=torch.zeros(3, 2),
+        weight_offset=torch.zeros(3, 2),
+        fq4_format="fractional",
+        fq4_fuse_with=first,
+    )
+    methods._fuse_columns(second)
+    assert second.fq4_fuse_with is None
+    assert first.fq4_fused_rows == (2, 5)
+    assert torch.equal(
+        first.weight_packed.data,
+        torch.tensor(
+            [[0, 1, 2], [3, 4, 5], [10, 11, 12], [13, 14, 15], [16, 17, 18]],
+            dtype=torch.uint8,
+        ),
+    )
+    assert first.fq4_so.shape == (2, 8)
+    assert first.fq4_so[0, 7] == 103 and first.fq4_so[1, 7] == 107
+    (w1, so1), (w2, so2) = first.fq4_stream_parts
+    assert w1.shape == (2, 3) and w2.shape == (3, 3) and so1.is_contiguous()
+    assert so2.is_contiguous() and so2.tolist() == [
+        [2, 3, 100, 101, 102, 103],
+        [6, 7, 104, 105, 106, 107],
+    ]
+    for name in ("weight_packed", "fq4_so", "weight_scale", "weight_offset"):
+        assert not hasattr(second, name)
+    # without the kernels' packed state the two layers stay as they are
+    third = SimpleNamespace(weight_packed=torch.ones(1, 3), fq4_fuse_with=first)
+    methods._fuse_columns(third)
+    assert third.fq4_fuse_with is None
+    assert torch.equal(third.weight_packed, torch.ones(1, 3))
+    assert first.fq4_fused_rows == (2, 5)
+
+
 @pytest.mark.parametrize("scale", [0.01, 1.0, 30.0])
 def test_silu_mul_is_the_eager_order(scale: float):
     """Meta's default gate/up epilogue is ``F.silu(gate) * up``: SiLU rounded

@@ -179,6 +179,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
+from vllm.utils import step_timeline as _step_timeline
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
@@ -3063,6 +3064,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     _mgr._gtrace_pairs = []
             except Exception as _ex:
                 print(f"[graphtime] failed: {_ex!r}", flush=True)
+        if _step_timeline.enabled():
+            # VLLM_STEP_TIMELINE: the pieces of the graphs replayed since the
+            # last report (every VLLM_STEP_TIMELINE_EVERY steps).
+            try:
+                _step_timeline.maybe_report()
+            except Exception as _ex:
+                print(f"[steptime] failed: {_ex!r}", flush=True)
         return async_output
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:

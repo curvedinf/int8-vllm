@@ -223,21 +223,67 @@ def _kernel_linear(
     else:
         codes, codes_t, scale, gsum = w4a8.quantize(x2, k0, length, mt)
     if m <= 64:
-        y = w4a8.gemm_stream(
-            codes_t,
-            scale,
-            gsum,
-            layer.weight_packed,
-            layer.fq4_so,
-            k0,
-            w4a8.split_k(layer.fq4_so.shape[1], length, k0),
-            mt,
-        )
+        # Meta's split count depends on N, so a layer that joined another's
+        # columns (_fuse_columns) streams as the two layers it replaced.
+        parts = getattr(layer, "fq4_stream_parts", None)
+        if parts is None:
+            parts = [(layer.weight_packed, layer.fq4_so)]
+        ys = [
+            w4a8.gemm_stream(
+                codes_t,
+                scale,
+                gsum,
+                w,
+                so,
+                k0,
+                w4a8.split_k(so.shape[1], length, k0),
+                mt,
+            )
+            for w, so in parts
+        ]
+        y = ys[0] if len(ys) == 1 else torch.cat(ys, dim=-1)
     else:
         y = w4a8.gemm_tile(codes, scale, layer.weight_packed, layer.fq4_so, k0)
     if bias is not None:
         y = y + bias
     return y
+
+
+def _fuse_columns(layer: torch.nn.Module) -> None:
+    """``layer.fq4_fuse_with`` names another column-parallel layer on the same
+    input (the model sets it). With the kernels serving both, the packed rows
+    of ``layer`` follow the other's in one GEMM: one launch over every column
+    instead of two. A column's arithmetic does not depend on which other
+    columns share its GEMM (both kernels reduce along K per column), so the
+    outputs are the separate GEMMs' values. Without the kernels (or with
+    weights that were processed before loading) the layers stay separate and
+    the model's forward calls both."""
+    first = getattr(layer, "fq4_fuse_with", None)
+    if first is None:
+        return
+    layer.fq4_fuse_with = None
+    if not (hasattr(layer, "fq4_so") and hasattr(first, "fq4_so")):
+        return
+    n1 = first.weight_packed.shape[0]
+    n2 = layer.weight_packed.shape[0]
+    first.weight_packed = Parameter(
+        torch.cat([first.weight_packed.data, layer.weight_packed.data]),
+        requires_grad=False,
+    )
+    first.fq4_so = torch.cat([first.fq4_so, layer.fq4_so], dim=1).contiguous()
+    first.fq4_fused_rows = (n1, n1 + n2)
+    # the tile GEMM (M > 64) takes both; the weight-streaming GEMM takes each
+    # part with the split count of its own N
+    first.fq4_stream_parts = [
+        (first.weight_packed.data[:n1], first.fq4_so[:, :n1].contiguous()),
+        (first.weight_packed.data[n1:], first.fq4_so[:, n1:].contiguous()),
+    ]
+    fmt = getattr(layer, "fq4_format", None) or getattr(
+        first, "fq4_format", "fractional"
+    )
+    for name in ("weight_packed", "fq4_so", *FORMATS[fmt][1:]):
+        if hasattr(layer, name):
+            delattr(layer, name)
 
 
 class FractionalQ4LinearMethod(LinearMethodBase):
@@ -324,6 +370,10 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self._process_layer(layer)
+        _fuse_columns(layer)
+
+    def _process_layer(self, layer: torch.nn.Module) -> None:
         group = self.group_size
         if not layer.fq4_row_parallel:
             layer.fq4_k_offset = 0
