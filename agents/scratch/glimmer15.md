@@ -440,7 +440,27 @@ W2 unchanged; probe 8/8 continuations, max |d| 0.000000. Where the step is now
 GEMM at M=128: qkv's 10 column tiles leave 110 of 120 CUs idle; the streaming kernel
 at M=32 does qkv in 35 us against the tile kernel's 486 (o_proj 22 against 360).
 agents/tmp/glimmer15/tile_vs_stream.py measures the two at M=128 (only gate_up was
-recorded: stream halves 873 vs tile 477 us, no); the narrow shapes are the open one.
+recorded: stream halves 873 vs tile 477 us, no); measured 2026-12-20: the streaming
+halves only match the tile kernel on qkv (288 vs 306 us) and lose elsewhere -- closed.
+Tile GEMM split-K (GLIMMER15_TILE_GEMM_SPLITK_20261220, kernels/w4a8_tile.hip
+w4a8_tile_split_launch + w4a8_stream.hip's reduction, w4a8.tile_split, methods
+_kernel_linear): one launch, block z the split (as separate launches the kernels
+serialize and every shape got slower); standalone M=128 qkv+gate 303 -> 121-125 us
+(split 6), down 287 -> 219 (2), o_proj 63 -> 56 (2), gate_up unsplit (78 tiles: any
+split is a second wave); served W1 C32 199.2/210.3/222.9 ms against 205.2/221.0/229.1
+(397/379/357 tok/s). Oracle bit for bit over 4 shapes x 7 splits; against unsplit
+0.004-0.011% of outputs one BF16 ulp. The split's candidates stop at six (the parts
+qkv 10 tiles and gate 8 tiles then agree with the joined 18). VLLM_FRACTIONAL_Q4_TILE_SPLIT=0.
+The fine timeline (VLLM_STEP_TIMELINE marks q.amax/q.xchg/q.quant/q.gemm in
+_kernel_linear; tl/w1c32.* records with pieces 1250) of the FlyDSL boot: verify graph
+182 ms = GEMM kernels 69 + attention 47 + norms/gate/act 26.6 + quantizer launches
+16.6 + amax exchanges 5.7 + bias & all-reduce after o_proj/down 16 + rest of the
+linear sections 11. The drafter's graph in the C32 step is the 77-piece tokens32
+capture (~19 ms), not the 48 ms tokens4 one (that is the target at one sequence).
+Next, in order: the fp32 all-reduce mode (gather: upcast, 3.4 MB 2-stage CAR, downcast
+~150 us x 2 a layer; car1 is the fork's bitwise-equal bf16 1-stage path, an env A/B:
+VLLM_TP_AR_FP32=car1 VLLM_CUSTOM_ALLREDUCE_ALGO=1stage), the small kernels (qknorm
+~7 launches, 160 us a layer), the V^T staging in the attention, the drafter graph.
 
 Traps: the LDS offsets are bf16 units but S_PLANE counts floats (P and alpha once
 overlapped the plane); FlyDSL's compile cache keys (nseg, qpk, mode) only -- a new

@@ -34,12 +34,19 @@
 //   - two register sets alternate every stage in front of a three-deep LDS ring, so each stage's
 //     global loads are in flight for two whole stages before they are waited on;
 //   - grid is column-tile fastest, so concurrently running blocks share activation rows in L2.
+//
+// Split-K (w4a8_tile_split_launch): Meta's small-M design applied to a narrow layer at a
+// small M, where the column tiles alone leave most of the card idle (q/k/v at M = 128 is 18
+// blocks): SPLIT_K consecutive ranges of whole 256-groups, each run as its own slice by the
+// same kernel, its FP32 group sum multiplied by a_scale and stored as a partial
+// [split][M][N]; w4a8_splitk_reduce_kernel sums them in split order into BF16.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 
 // __attribute__((ext_vector_type))
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
@@ -71,14 +78,25 @@ struct W4A8TileParams {
   int M, N, K;      // K: slice length, a multiple of 128
   int K0;           // slice start in the row, a multiple of 128
   int Wstride;      // >= K / 2
+  int Xstride = 0;  // row stride of X; 0: K (the slice is all of X)
+  int SPLITS = 0;   // split-K: the number of splits (blockIdx.z picks one); 0: none
+  int gps = 0;      // groups a split
+  float *PART = nullptr;  // with SPLITS: the splits' partials, fp32 [SPLITS][M][N]; else unused
 };
 
-// Launcher declaration (the bindings include this header with W4A8_DECLARATIONS_ONLY).
+// Launcher declarations (the bindings include this header with W4A8_DECLARATIONS_ONLY).
 void w4a8_tile_launch(const W4A8TileParams &p, hipStream_t stream);
+// Split-K: one launch of ``splits`` x the tile grid, block z being the split: consecutive
+// ranges of ``gps`` whole 256-groups of the slice, each block writing an FP32 partial
+// [split][M][N] (the group sum times the token scale), then w4a8_splitk_reduce_kernel
+// (w4a8_stream.hip) sums them in split order into Y. An empty split's block returns at once;
+// the caller has zeroed its partial.
+void w4a8_tile_split_launch(const W4A8TileParams &p, int gps, int splits, float *part, hipStream_t stream);
+void w4a8_splitk_reduce_launch(const float *part, __hip_bfloat16 *y, int64_t mn, int splits, hipStream_t stream);
 
 #ifndef W4A8_DECLARATIONS_ONLY
 
-__global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams p) {
+__global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(W4A8TileParams p) {
   __shared__ __align__(16) uint32_t As[NBUF][2][SK][TILE_M];        // [buf][half l/32][k-step][row]: activation word
   __shared__ __align__(16) uint32_t Bs[NBUF][SK][2][TILE_N / 4][4]; // [buf][k-step][half][lrow][c']: packed weight word
   __shared__ __align__(16) uint32_t Sc[2][TILE_N / 4][4];           // [group parity][lrow][c']: scale|offset
@@ -87,6 +105,23 @@ __global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams 
   const int t = threadIdx.x, wave = t >> 6, lane = t & 63;
   const int lrow = lane & 31, lh = lane >> 5;
   const int n0 = blockIdx.x * TILE_N, m0 = blockIdx.y * TILE_M;   // column tile fastest
+  if (p.SPLITS) {
+    // this block's split of the slice: whole 256-groups from the row's group grid. A split
+    // that does not begin the slice starts on a group boundary; one that begins a slice that
+    // starts inside a group (TP4 down_proj, odd ranks) keeps the slice's own start; the last
+    // ends at the slice's end. Weight rows move by whole 128-byte blocks, scales by groups.
+    const int s = blockIdx.z;
+    const int g_first = p.K0 / GS, end = p.K0 + p.K;
+    const int lo = std::max(p.K0, GS * (g_first + s * p.gps));
+    const int hi = std::min(end, GS * (g_first + (s + 1) * p.gps));
+    if (hi <= lo) return;
+    p.X += lo - p.K0;
+    p.W += ((lo >> 8) - (p.K0 >> 8)) * 128;
+    p.SO += (lo / GS - g_first) * p.N;
+    p.K = hi - lo;
+    p.K0 = lo;
+    p.PART += (int64_t)s * p.M * p.N;
+  }
   const int K = p.K, N = p.N, M = p.M, nst = K / 64;   // one stage per 64 codes of the slice
   // Stage st covers the slice's codes [64 st, 64 st + 64): half-block h0 + (st >> 1) of the
   // row (its 64-byte half is st & 1; its nibble side hi0 ^ (st >> 1)) and belongs to the
@@ -115,7 +150,8 @@ __global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams 
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int m = m0 + wave * 32 + i * 16 + lsel;
-      r.a[i] = (m < M) ? *(const v4i *)(p.X + (int64_t)m * K + k0 + lpiece * 16) : (v4i){0, 0, 0, 0};
+      r.a[i] = (m < M) ? *(const v4i *)(p.X + (int64_t)m * (p.Xstride ? p.Xstride : K) + k0 + lpiece * 16)
+                       : (v4i){0, 0, 0, 0};
     }
     // weights: wave w, pieces i = 0,1 -> columns n0 + 32w + 16i + lsel
 #pragma unroll
@@ -254,7 +290,10 @@ __global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams 
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       const int n = n0 + 32 * c + lrow;
-      if (n < N) p.Y[(int64_t)m * N + n] = __float2bfloat16(out[c][j] * as);
+      if (n >= N) continue;
+      const float v = out[c][j] * as;
+      if (p.PART) p.PART[(int64_t)m * N + n] = v;
+      else p.Y[(int64_t)m * N + n] = __float2bfloat16(v);
     }
   }
 }
@@ -262,5 +301,16 @@ __global__ void __launch_bounds__(256, 1) w4a8_tile_kernel(const W4A8TileParams 
 void w4a8_tile_launch(const W4A8TileParams &p, hipStream_t stream) {
   const dim3 grid((p.N + TILE_N - 1) / TILE_N, (p.M + TILE_M - 1) / TILE_M);  // column tile fastest: L2 reuse
   hipLaunchKernelGGL(w4a8_tile_kernel, grid, dim3(256), 0, stream, p);
+}
+
+void w4a8_tile_split_launch(const W4A8TileParams &p, int gps, int splits, float *part, hipStream_t stream) {
+  W4A8TileParams q = p;
+  q.Xstride = p.K;   // the codes are the whole slice; a split reads a column range of it
+  q.SPLITS = splits;
+  q.gps = gps;
+  q.PART = part;
+  const dim3 grid((p.N + TILE_N - 1) / TILE_N, (p.M + TILE_M - 1) / TILE_M, splits);
+  hipLaunchKernelGGL(w4a8_tile_kernel, grid, dim3(256), 0, stream, q);
+  w4a8_splitk_reduce_launch(part, p.Y, (int64_t)p.M * p.N, splits, stream);
 }
 #endif  // W4A8_DECLARATIONS_ONLY

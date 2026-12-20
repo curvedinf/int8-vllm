@@ -235,10 +235,11 @@ def _kernel_layer(weight_packed: torch.Tensor, so: torch.Tensor, parts=None):
 def test_fused_columns_are_the_separate_gemms_bit_for_bit(m: int):
     """The attention's qkv projection (N = 1280) and output gate (N = 1024 at
     TP4) share one GEMM. Above M = 64 the tile GEMM takes both weight blocks
-    and a column's arithmetic does not depend on the other columns of its
-    GEMM. At M <= 64 the weight-streaming GEMM's split count depends on N
-    (Meta's choice), so the joined layer streams each part with the split of
-    its own N, as the two layers did."""
+    with the split count its parts agree on (none at M = 2048, where the tiles
+    fill the card; 12 at M = 128), and a column's arithmetic does not depend
+    on the other columns of its GEMM. At M <= 64 the weight-streaming GEMM's
+    split count depends on N (Meta's choice), so the joined layer streams each
+    part with the split of its own N, as the two layers did."""
     from vllm.model_executor.layers.quantization.fractional_q4 import methods
 
     if not w4a8.available():
@@ -272,10 +273,12 @@ def test_fused_columns_are_the_separate_gemms_bit_for_bit(m: int):
     )
     joined = methods._kernel_linear(x, fused, None)
     assert torch.equal(joined.view(torch.uint16), separate.view(torch.uint16))
-    # the tile GEMM alone (M > 64): both blocks in one launch
+    # the tile GEMM alone (M > 64): both blocks in one launch, the parts' split
     if m > 64:
         codes, _, scale, _ = w4a8.quantize(x, 0, k, (m + 15) // 16)
-        one = w4a8.gemm_tile(codes, scale, w, so, 0)
+        splits = {w4a8.tile_split(m, n_, k, 0) for n_ in (1280, 1024)}
+        assert len(splits) == 1
+        one = w4a8.gemm_tile(codes, scale, w, so, 0, splits.pop())
         assert torch.equal(one.view(torch.uint16), separate.view(torch.uint16))
 
 
@@ -354,6 +357,15 @@ def test_silu_mul_is_the_eager_order(scale: float):
         (200, 300, 19968, 4992, 4992),
         (512, 384, 6656, 0, 6656),
         (17, 384, 6656, 0, 6656),  # narrow: every SPLIT_K round order
+        (
+            128,
+            1280,
+            6656,
+            0,
+            6656,
+        ),  # q/k/v at the verify shape; split 12 has empty splits
+        (128, 6656, 1024, 0, 1024),  # o_proj at the verify shape
+        (128, 6656, 19968, 4992, 4992),  # down_proj at the verify shape, odd rank
     ],
 )
 def test_kernels_equal_the_inference_oracle_bit_for_bit(
@@ -366,8 +378,6 @@ def test_kernels_equal_the_inference_oracle_bit_for_bit(
     the same BF16 value."""
     if not w4a8.available():
         pytest.skip(f"kernels not built: {w4a8.last_error()}")
-    if m > 64 and split != 1:
-        pytest.skip("the tile GEMM has no split-K: its order is the unsplit one")
     torch.manual_seed(11)
     packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda")
     ws = (torch.rand(n, k // 256, device="cuda") * 0.08 + 0.004).half()
@@ -385,5 +395,5 @@ def test_kernels_equal_the_inference_oracle_bit_for_bit(
     if m <= 64:
         y = w4a8.gemm_stream(codes_t, scale, gsum, qk, so, k0, split, mt)
     else:
-        y = w4a8.gemm_tile(codes, scale, qk, so, k0)
+        y = w4a8.gemm_tile(codes, scale, qk, so, k0, split)
     assert torch.equal(y.view(torch.uint16), want.view(torch.uint16))

@@ -55,6 +55,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBa
 from vllm.model_executor.layers.quantization.fractional_q4 import reference as ref
 from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils import step_timeline as _step_timeline
 
 logger = init_logger(__name__)
 
@@ -282,14 +283,24 @@ def _kernel_linear(
     # rows per group-sum entry: the streaming kernel's row tile, or M rounded
     # up to 16 for the tile kernel (which forms its own group sums)
     mt = (1 if m <= 16 else 2 if m <= 32 else 4) if m <= 64 else (m + 15) // 16
+    # VLLM_STEP_TIMELINE: the quantizer's passes, the amax exchange and the GEMM
+    # as separate pieces (a diagnostic; nothing runs when it is off)
+    tl = _step_timeline.enabled()
+    shape = f"{layer.weight_packed.shape[0]}x{length}"
     if layer.fq4_row_parallel:
         # The reference scale is the full-row amax: pass 1 on this shard, take
         # the maximum over the ranks, then pass 2 with it.
         amax, gsum = w4a8.quantize_amax(x2, k0, length, mt)
+        if tl:
+            _step_timeline.mark(f"q.amax {shape}")
         amax = _full_row_amax(amax)
+        if tl:
+            _step_timeline.mark(f"q.xchg {shape}")
         codes, codes_t, scale, gsum = w4a8.quantize_with(x2, k0, length, mt, amax, gsum)
     else:
         codes, codes_t, scale, gsum = w4a8.quantize(x2, k0, length, mt)
+    if tl:
+        _step_timeline.mark(f"q.quant {shape}")
     if m <= 64:
         # Meta's split count depends on N, so a layer that joined another's
         # columns (_fuse_columns) streams as the two layers it replaced.
@@ -311,7 +322,39 @@ def _kernel_linear(
         ]
         y = ys[0] if len(ys) == 1 else torch.cat(ys, dim=-1)
     else:
-        y = w4a8.gemm_tile(codes, scale, layer.weight_packed, layer.fq4_so, k0)
+        # A joined layer (fq4_stream_parts) keeps a column's arithmetic free of
+        # the other columns of its GEMM: one launch with the split count its
+        # parts agree on, else the parts as the separate layers ran.
+        parts = getattr(layer, "fq4_stream_parts", None)
+        splits = (
+            {w4a8.tile_split(m, w.shape[0], length, k0) for w, _ in parts}
+            if parts is not None
+            else set()
+        )
+        if parts is not None and len(splits) != 1:
+            ys = [
+                w4a8.gemm_tile(
+                    codes,
+                    scale,
+                    w,
+                    so_p,
+                    k0,
+                    w4a8.tile_split(m, w.shape[0], length, k0),
+                )
+                for w, so_p in parts
+            ]
+            y = ys[0] if len(ys) == 1 else torch.cat(ys, dim=-1)
+        else:
+            split = (
+                splits.pop()
+                if splits
+                else w4a8.tile_split(m, layer.weight_packed.shape[0], length, k0)
+            )
+            y = w4a8.gemm_tile(
+                codes, scale, layer.weight_packed, layer.fq4_so, k0, split
+            )
+    if tl:
+        _step_timeline.mark(f"q.gemm {shape}")
     if bias is not None:
         y = y + bias
     return y

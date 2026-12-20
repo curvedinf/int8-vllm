@@ -85,6 +85,8 @@ struct W4A8StreamParams {
 // mt: row-tile count 1, 2 or 4; used: non-empty splits (Meta's layout, groups_per_split =
 // cdiv(G, SPLIT_K): the caller sets gps and PART); the FP32 partials are reduced in split order.
 void w4a8_stream_launch(const W4A8StreamParams &p, int mt, int used, hipStream_t stream);
+// Sums FP32 split partials [splits][mn] in split order into BF16 [mn] (the tile GEMM's split-K too).
+void w4a8_splitk_reduce_launch(const float *part, __hip_bfloat16 *y, int64_t mn, int splits, hipStream_t stream);
 
 #ifndef W4A8_DECLARATIONS_ONLY
 
@@ -282,22 +284,49 @@ _Pragma("unroll")                                                               
       }
 }
 
-// Sums the FP32 partials of the splits in split order (Meta's splitk_reduce) into BF16.
+// Sums the FP32 partials of the splits in split order (Meta's splitk_reduce) into BF16:
+// acc = 0 + part[0] + part[1] + ... per output, the same FP32 operations whatever the
+// thread's share. Four outputs a thread (float4 loads, an 8-byte BF16 store) and as many
+// blocks as the outputs allow: with a few blocks of dependent scalar loads this was 60 us for
+// 8.5 MB (the tile GEMM's split-K at M = 128), latency, not bandwidth.
 __global__ void __launch_bounds__(256) w4a8_splitk_reduce_kernel(const float *__restrict__ part, __hip_bfloat16 *__restrict__ y,
                                                           int64_t mn, int splits) {
-  for (int64_t idx = (int64_t)blockIdx.x * 256 + threadIdx.x; idx < mn; idx += (int64_t)gridDim.x * 256) {
+  // the vector path needs every split's partial 16-byte aligned: mn a multiple of 4
+  const int64_t n4 = (mn & 3) ? 0 : mn >> 2, stride = (int64_t)gridDim.x * 256;
+  for (int64_t v = (int64_t)blockIdx.x * 256 + threadIdx.x; v < n4; v += stride) {
+    float4 acc = {0.f, 0.f, 0.f, 0.f};
+    for (int s = 0; s < splits; ++s) {
+      const float4 p = *(const float4 *)(part + s * mn + 4 * v);
+      acc.x += p.x;
+      acc.y += p.y;
+      acc.z += p.z;
+      acc.w += p.w;
+    }
+    const unsigned int b0 = __builtin_bit_cast(unsigned short, __float2bfloat16(acc.x));
+    const unsigned int b1 = __builtin_bit_cast(unsigned short, __float2bfloat16(acc.y));
+    const unsigned int b2 = __builtin_bit_cast(unsigned short, __float2bfloat16(acc.z));
+    const unsigned int b3 = __builtin_bit_cast(unsigned short, __float2bfloat16(acc.w));
+    *(uint2 *)(y + 4 * v) = uint2{b0 | (b1 << 16), b2 | (b3 << 16)};
+  }
+  for (int64_t idx = 4 * n4 + (int64_t)blockIdx.x * 256 + threadIdx.x; idx < mn; idx += stride) {
     float acc = 0.f;
     for (int s = 0; s < splits; ++s) acc += part[s * mn + idx];
     y[idx] = __float2bfloat16(acc);
   }
 }
+void w4a8_splitk_reduce_launch(const float *part, __hip_bfloat16 *y, int64_t mn, int splits, hipStream_t stream) {
+  const int64_t n4 = (mn & 3) ? 0 : mn >> 2;
+  const unsigned vec_blocks = static_cast<unsigned>(std::min<int64_t>(2048, (n4 + 255) / 256));
+  const unsigned tail_blocks = static_cast<unsigned>(std::min<int64_t>(64, (mn - 4 * n4 + 255) / 256));
+  const unsigned blocks = std::max(vec_blocks, std::max(tail_blocks, 1u));
+  hipLaunchKernelGGL(w4a8_splitk_reduce_kernel, dim3(blocks), dim3(256), 0, stream, part, y, mn, splits);
+}
+
 void w4a8_stream_launch(const W4A8StreamParams &p, int mt, int used, hipStream_t stream) {
   const dim3 grid((p.N + COLS_PER_BLOCK - 1) / COLS_PER_BLOCK, used);
   if (mt == 4) hipLaunchKernelGGL((w4a8_stream_kernel<4>), grid, dim3(256), 0, stream, p);
   else if (mt == 2) hipLaunchKernelGGL((w4a8_stream_kernel<2>), grid, dim3(256), 0, stream, p);
   else hipLaunchKernelGGL((w4a8_stream_kernel<1>), grid, dim3(256), 0, stream, p);
-  if (p.PART)
-    hipLaunchKernelGGL(w4a8_splitk_reduce_kernel, dim3((unsigned)std::min<int64_t>(64, ((int64_t)p.M * p.N + 255) / 256)),
-                       dim3(256), 0, stream, p.PART, p.Y, (int64_t)p.M * p.N, used);
+  if (p.PART) w4a8_splitk_reduce_launch(p.PART, p.Y, (int64_t)p.M * p.N, used, stream);
 }
 #endif  // W4A8_DECLARATIONS_ONLY

@@ -150,6 +150,10 @@ def touched_groups(k0: int, length: int) -> int:
 # Forces SPLIT_K 1 (tests): the unsplit order is what the oracle computes
 # unless it is told the split.
 _NO_SPLIT = os.environ.get("VLLM_GLMIMMER_NO_SPLIT_K", "0") == "1"
+_TILE_CUS = 120  # CUs a card has: one wave of tile-GEMM blocks
+# VLLM_FRACTIONAL_Q4_TILE_SPLIT=0 keeps the tile GEMM unsplit (the A/B switch; the
+# streaming GEMM's split is Meta's and stays)
+_TILE_SPLIT = os.environ.get("VLLM_FRACTIONAL_Q4_TILE_SPLIT", "1") != "0"
 
 
 # The fused quantizer holds a row's pieces in registers between its amax and its codes:
@@ -278,17 +282,44 @@ def gemm_stream(
     return ext.gemm_stream(codes_t, scale, gsum, weight_packed, so, k0, split, mt)
 
 
+def tile_split(m: int, n: int, length: int, k0: int) -> int:
+    """SPLIT_K for the tile GEMM (128 x 128 tiles): 1 while the tiles fill the
+    card by themselves (a prefill batch); for a narrow layer at a small M,
+    where the column tiles leave most of the 120 CUs idle (q/k/v at M = 128 is
+    18 tiles), the most splits whose tiles still fit one wave, which makes
+    every block's chain of stages shortest. Splits are ranges of whole
+    256-groups, reduced in Meta's small-M order (FP32 partials times the token
+    scale, summed). The count depends on M and the K slice, never on the other
+    columns of the GEMM beyond its tile count."""
+    if _NO_SPLIT or not _TILE_SPLIT:
+        return 1
+    tiles = ((n + 127) // 128) * ((m + 127) // 128)
+    if tiles * 2 > _TILE_CUS:
+        return 1
+    groups = touched_groups(k0, length)
+    split = 1
+    # six at most: a tile's K slice has 26 groups here, and beyond six the
+    # second wave of blocks costs more than the shorter chain saves
+    for s in (2, 3, 4, 5, 6):
+        if tiles * s > _TILE_CUS or s > groups:
+            break
+        split = s
+    return split
+
+
 def gemm_tile(
     codes: torch.Tensor,
     scale: torch.Tensor,
     weight_packed: torch.Tensor,
     so: torch.Tensor,
     k0: int,
+    split: int = 1,
 ) -> torch.Tensor:
-    """BF16 [M, N]: the tile GEMM over the slice [k0, k0 + L)."""
+    """BF16 [M, N]: the tile GEMM over the slice [k0, k0 + L); ``split`` > 1
+    runs it as that many ranges of whole 256-groups and reduces them in order."""
     ext = _ext()
     assert ext is not None
-    return ext.gemm_tile(codes, scale, weight_packed, so, k0)
+    return ext.gemm_tile(codes, scale, weight_packed, so, k0, split)
 
 
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:

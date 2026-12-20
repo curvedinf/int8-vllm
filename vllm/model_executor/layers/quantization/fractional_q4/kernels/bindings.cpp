@@ -9,6 +9,7 @@
 
 #include <torch/extension.h>
 
+#include <algorithm>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 
@@ -187,9 +188,11 @@ torch::Tensor w4a8_gemm_stream(torch::Tensor codes_t, torch::Tensor scale, torch
 
 // The tile GEMM for M > 64 over the K slice [k0, k0 + L): codes [M, L] INT8 in natural
 // order, weight_packed [N, >= L / 2] UINT8 in the linear kernel layout starting at the first
-// byte of the slice's first 256-code block, so [G][N] INT32 for the touched groups.
+// byte of the slice's first 256-code block, so [G][N] INT32 for the touched groups. split > 1
+// (a narrow layer): SPLIT_K consecutive ranges of whole 256-groups, FP32 partials times the
+// token scale summed in split order (Meta's small-M design, as the streaming GEMM does).
 torch::Tensor w4a8_gemm_tile(torch::Tensor codes, torch::Tensor scale, torch::Tensor weight_packed, torch::Tensor so,
-                             int64_t k0) {
+                             int64_t k0, int64_t split) {
   const c10::cuda::CUDAGuard guard(codes.device());
   const auto dev = codes.device();
   const int64_t M = codes.size(0), L = codes.size(1), N = weight_packed.size(0);
@@ -216,7 +219,17 @@ torch::Tensor w4a8_gemm_tile(torch::Tensor codes, torch::Tensor scale, torch::Te
   p.K = static_cast<int>(L);
   p.K0 = static_cast<int>(k0);
   p.Wstride = static_cast<int>(weight_packed.size(1));
-  w4a8_tile_launch(p, current_stream());
+  const int64_t s = std::min<int64_t>(std::max<int64_t>(split, 1), groups);
+  if (s > 1) {
+    const int64_t gps = (groups + s - 1) / s;         // groups a split
+    const int64_t used = (groups + gps - 1) / gps;    // non-empty splits
+    const bool empty = used < s;                      // Meta's layout keeps empty splits: zero terms
+    torch::Tensor part = empty ? torch::zeros({s, M, N}, torch::TensorOptions().dtype(torch::kFloat32).device(dev))
+                               : torch::empty({used, M, N}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    w4a8_tile_split_launch(p, static_cast<int>(gps), static_cast<int>(s), ptr<float>(part), current_stream());
+  } else {
+    w4a8_tile_launch(p, current_stream());
+  }
   return y;
 }
 
@@ -239,6 +252,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("act_quant", &w4a8_act_quant, "pass 2 of the per-token INT8 quantizer (codes, scale, group sums)");
   m.def("act_quant_fused", &w4a8_act_quant_fused, "the fused per-token INT8 quantizer (large M)");
   m.def("gemm_stream", &w4a8_gemm_stream, "QAD W4A8 weight-streaming GEMM for M <= 64");
-  m.def("gemm_tile", &w4a8_gemm_tile, "QAD W4A8 tile GEMM for M > 64 over a K slice");
+  m.def("gemm_tile", &w4a8_gemm_tile, "QAD W4A8 tile GEMM for M > 64 over a K slice (split: whole 256-group splits)");
   m.def("silu_mul", &silu_mul, "silu(gate) * up in the eager BF16 order");
 }

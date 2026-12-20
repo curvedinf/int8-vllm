@@ -248,6 +248,37 @@ within 2x of what the card sustains (below).
   for narrow ones (1280 columns: 20 blocks leave the card idle; SPLIT_K 4 takes q/k/v from 70
   to 35 us).
 
+**Split-K in the tile GEMM (2026-12-20).** At the verify shape (M = 128: 32 sequences x 4
+tokens) the tile kernel's 128-column tiles leave the card idle on the narrow shards (the
+joined q/k/v + gate projection, 2304 columns, is 18 blocks on 120 CUs), and with one
+wavefront an SIMD a block's time is its number of stages times the stage's chain:
+104 stages took 303 us. `w4a8_tile_split_launch` runs SPLIT_K ranges of whole 256-groups
+as one launch (block z is the split), each block an ordinary run of the kernel over its
+slice (a split that begins the slice keeps a mid-group start, the others start on group
+boundaries) that writes the FP32 partial times the token scale; the streaming GEMM's
+reduction sums the partials in split order, Meta's small-M design. `w4a8.tile_split` takes
+the most splits whose tiles still fit one wave, six at most; a joined layer uses the split
+its parts agree on, else runs its parts, so a column's arithmetic never depends on the
+other columns of its GEMM. Measured at M = 128 on GPU 1 in a graph
+(`agents/tmp/glimmer15/split_sweep.py`): q/k/v + gate 303 -> 121-125 us (split 6), down
+287 -> 219 (split 2), o_proj 63 -> 56 (split 2); gate_up (78 tiles) gains nothing, every
+split is a second wave. One launch matters: as SPLIT_K launches on one stream the splits
+serialize and every shape got slower. Every output equals the float64 oracle told the
+split bit for bit (`test_kernels_equal_the_inference_oracle_bit_for_bit`: 4 shapes x 7
+splits, empty splits and the odd-rank shard included); against the unsplit kernel
+0.004-0.011% of outputs move by one BF16 ulp, the rounding Meta's split design carries.
+The reduction itself was 60 us for 8.5 MB (64 blocks of dependent scalar loads: latency,
+not bandwidth); four outputs a thread and as many blocks as the outputs allow made it
+about 15 us. `VLLM_FRACTIONAL_Q4_TILE_SPLIT=0` keeps the tile GEMM unsplit.
+
+Served (ledger `GLIMMER15_TILE_GEMM_SPLITK_20261220`, on the FlyDSL-attention boot):
+W1 C32 44k 199.2/210.3/222.9 ms a step against 205.2/221.0/229.1 (397.3/379.3/356.5
+tok/s against 373.5/342.9/352.6), every repeat pair; the C12 workloads, whose decode
+batches take the streaming GEMM, unchanged. Less than the kernel numbers promise (the
+three shards 354 us a layer faster standalone, 18 ms a step): with the narrow shards on
+every CU the card draws more power under the 105 W cap and the rest of the step runs
+at a lower clock for it.
+
 **In vLLM.** `FractionalQ4LinearMethod` sends every quantized fractional linear through the
 kernels for every M and every shard (the streaming GEMM for M <= 64, the tile GEMM above):
  54 tests in `tests/quantization/` cover both kernels on full rows and the TP4 shards, the
