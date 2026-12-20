@@ -520,6 +520,47 @@ def test_full_row_amax_exchange_matches_the_gathered_maximum(monkeypatch):
     assert M._full_row_amax(pieces[0]) is pieces[0]
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 128),
+        (7, 128),
+        (33, 6656),
+        (128, 6656),
+        (2048, 6656),
+        (5, 1023),
+        (2, 16, 6656),
+    ],
+)
+@pytest.mark.parametrize("with_scale", [False, True])
+def test_muse_glimmer_rms_norm_is_the_eager_chain_bit_for_bit(shape, with_scale):
+    """``MuseGlimmerRMSNorm`` keeps torch's per-row reduction and ``rsqrt``
+    and does the five elementwise ops in one kernel; the result is the eager
+    ``(x.float() * rsqrt(mean(x.float()^2) + eps)) * (w.float() + 1)`` cast
+    to BF16, value for value."""
+    from vllm.model_executor.models.muse_glimmer import MuseGlimmerRMSNorm
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs one GPU")
+    torch.manual_seed(3)
+    norm = MuseGlimmerRMSNorm(shape[-1], eps=1e-6, weight_offset=1).cuda()
+    if with_scale:
+        norm.weight.data.copy_(torch.randn(shape[-1], device="cuda").to(torch.bfloat16))
+    x = (
+        torch.randn(*shape, device="cuda") * 10 ** torch.randint(-3, 4, (1,)).item()
+    ).to(torch.bfloat16)
+    if len(shape) == 2:
+        x[0] = 0.0  # a zero row: rsqrt(eps)
+        x[-1, -1] = 3.0e38
+    out = norm(x)
+    ref = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + norm.eps)
+    if with_scale:
+        ref = ref * (norm.weight.float() + 1)
+    ref = ref.type_as(x)
+    assert out.shape == x.shape
+    assert torch.equal(out.view(torch.uint16), ref.view(torch.uint16))
+
+
 def test_drafter_conv_projection_takes_no_quant_method():
     """The assistant stores ``attention_conv.kernel_projection`` and
     ``mlp_conv.kernel_projection`` as plain BF16 weights. The config routes no

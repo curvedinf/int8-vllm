@@ -419,6 +419,26 @@ positions, keeps 7 of 8 continuations and moves shared-prefix token logprobs by 
 reference design, moves them by a mean of 0.023 (max 0.45) and diverges 4 of 8 continuations.
 Served, W1 C32 at 44k went from 218-238 to 252-284 tok/s.
 
+**The RMSNorm.** Four per layer, each ten eager kernels in a graph:
+`x.float()`, `pow`, `mean`, `+eps`, `rsqrt`, the broadcast multiply, `weight.float()`,
+`+offset`, the scale multiply and the cast; with the two weightless QK norms that is about
+2,080 of the ~5,000 small kernels of a forward. The per-row half (`float`, `pow`, `mean`,
+`rsqrt`) has to stay torch's: the sum's order defines the result, and on ROCm torch's `rsqrt`
+is the correctly rounded reciprocal square root, which no Triton expression reproduces
+(`tl.rsqrt` differs by one unit on 11% of inputs, `1/sqrt` on 27%). The other five ops are
+now one Triton kernel (`vllm/model_executor/layers/rmsnorm_apply.py`), with the same two
+FP32 multiplies in the eager order and one round to BF16: bit-identical on 200 standalone
+cases and in its tests (extreme magnitudes, zero rows, 3-D inputs), and it halves the norm:
+
+| rows | eager, per norm | fused, per norm | 208 norms per forward |
+|---|---|---|---|
+| 128 (the C32, NS=3 verify batch) | 72 us | 37 us | 15.0 -> 7.7 ms |
+| 512 | 325 us | 152 us | 68 -> 32 ms |
+| 2048 (a prefill chunk) | 1,342 us | 645 us | 279 -> 134 ms |
+
+Served, outputs identical to the previous server: prefill of one request 1364-1566 tok/s
+(was 1253-1435); the step at C32 and 44k 0.28-0.31 s (was 0.29-0.32), at C12 and 22k 0.14-0.16 s.
+
 ## What this means for the targets
 
 The targets were decode above 1000 tok/s aggregate at 40k context and C32, and prefill above
@@ -427,17 +447,19 @@ The targets were decode above 1000 tok/s aggregate at 40k context and C32, and p
 Served, TP4, recipe sampling (temperature 1.0, top-p 0.95, top-k 20), three repeats per boot,
 with the checkpoint's K/V (13 global layers q4, 39 sliding-window layers BF16 and windowed;
 `agents/tmp/glimmer15/ns_w1.sh` with `NSV=3` and `NSV=7`; corpus `manifest_c32.json`, sha256
-`44da643d…`; NS=3 re-measured after the attention kernel change):
+`44da643d…`; NS=3 re-measured after the attention kernel and the norm):
 
-| Workload | NS=3 (the default), tiled attention kernel | NS=7 (first attention kernel) |
+| Workload | NS=3 (the default), tiled attention kernel, fused norm | NS=7 (first kernel, eager norm) |
 |---|---|---|
-| W1 C32, shared 44k prefix: decode / step / tokens per step | **252-284 tok/s** / 0.29-0.32 s / 2.5 | 141-170 / 0.55-0.64 s / 2.9 |
-| W1 C32 request time p50 / p95, TTFT p50 | 33-35 / 35-37 s, 2.7-2.8 s | 51-59 / 54-63 s, 3.2-3.5 s |
-| W1 C12, shared 22k prefix: decode / step | **205-225 tok/s** / 0.14-0.16 s | 159-188 / 0.23-0.26 s |
-| W1 C12 request time p50, TTFT p50 | 16-19 s, 1.2-1.3 s | 19-21 s, 1.4-1.6 s |
-| W2 C12, cold 2k prompts: decode / tokens per step | 297-328 tok/s / 3.1 | 330-354 / 4.6 |
+| W1 C32, shared 44k prefix: decode / step / tokens per step | **248-271 tok/s** / 0.28-0.31 s / 2.4 | 141-170 / 0.55-0.64 s / 2.9 |
+| W1 C32 request time p50 / p95, TTFT p50 | 32-35 / 34-37 s, 2.5-2.7 s | 51-59 / 54-63 s, 3.2-3.5 s |
+| W1 C12, shared 22k prefix: decode / step | **224-249 tok/s** / 0.14-0.16 s | 159-188 / 0.23-0.26 s |
+| W1 C12 request time p50, TTFT p50 | 14-15 s, 1.2-1.3 s | 19-21 s, 1.4-1.6 s |
+| W2 C12, cold 2k prompts: decode / tokens per step | 298-331 tok/s / 3.2 | 330-354 / 4.6 |
 
-With the first attention kernel the NS=3 column read 218-238 and 188-207 tok/s and W2 274-300.
+Before the attention kernel the NS=3 column read 218-238 and 188-207 tok/s and W2 274-300;
+with it and the eager norm 252-284 and 205-225. Tokens per step move between boots with the
+sampled outputs; the step times are the comparable figures.
 
 Under sampling the per-position acceptance is `[0.69, 0.47, 0.30, 0.19, 0.14, 0.11, 0.09, …]`
 at every NS: the drafter is the same, and each dropped position mostly removes verify rows from
@@ -445,7 +467,7 @@ the step, so W1 improves as NS falls and cold short prompts with high acceptance
 NS=7. The procedure's acceptance gate (reject if W1 acceptance drops by 0.10) read literally
 flags any NS below 15; it was written for changes that hurt the drafter, which this is not.
 
-- **Decode at 40k x C32 is 252-284 tok/s at NS=3: a 0.3 s step.** With the step profiler on
+- **Decode at 40k x C32 is 248-271 tok/s at NS=3: a 0.3 s step.** With the step profiler on
   before the attention kernel change (W1 C32 at 44k, 1,024 output tokens) the target's forward
   graph replayed in ~280 ms and the drafter's proposal took 27 ms of GPU time; every CPU phase
   was under 2 ms, and the kernels measured at those shapes summed to about the same. The q4
@@ -454,20 +476,23 @@ flags any NS below 15; it was written for changes that hurt the drafter, which t
   wavefront per 32-token tile, 40 of them MFMA, the rest address arithmetic for six gathered
   loads, masked-load selects and layout conversions; KV splits (16-128, all equal) and loop
   pipelining (5-7%) could not touch that. The tiled kernel (below) cuts it to 6.5 ms per
-  layer-call at the default tile; the step is now 0.29-0.32 s. Next there: the GEMMs at M = 128
-  (about 78 ms), small kernels (~18 ms) and the same kernel at a wider tile (opt-in).
+  layer-call at the default tile; the step is now 0.28-0.31 s. Next there: the GEMMs at M = 128
+  (about 78 ms, the tile kernel at 37 TOPS where it reaches 43.6 at M = 8192), what is left
+  of the small kernels (the per-row halves of the norms, the activation quantizer's passes,
+  casts; about 12 ms) and the same attention kernel at a wider tile (opt-in).
 - **Decode at short context is bounded by the step, not by acceptance.** Without the drafter a
   step is 37 ms for one stream and 76 ms at C32 (422 tok/s on predictable text), after the
   row-amax exchange. A 1000 tok/s aggregate at C32 needs a 32 ms step at 1 token per stream, or
   62 ms at 2 tokens: the five GEMMs alone are 23 ms at this power cap (the streaming kernel
   reads 3.2 GB per rank per step at 37-51% of the card's sustained 502 GB/s), and ~5,000 small
   kernels and four collectives per layer take another ~30 ms.
-- **Prefill is 1253-1435 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
+- **Prefill is 1364-1566 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
   GFLOP per token over four cards at the tile kernel's measured 43.6 TOPS each) and a raw
   int8 MFMA ceiling of 7.3k tok/s at the sustained 94 TOPS per card. 10k tok/s is above the
   raw rate. The gap to 3.4k is not yet attributed: after the attention launch fix, the windowed
-  layers and the tiled kernel, both attention kernels are cheap in a chunk (361 + 43 ms of a
-  2048-token chunk at 40k), so most of what remains is outside the GEMMs and the attention.
+  layers, the tiled kernel and the norm, both attention kernels are cheap in a chunk (361 +
+  43 ms of a 2048-token chunk at 40k) and the norms take 134 ms, so about half of a chunk is
+  still outside the GEMMs, the attention and the norms.
 
 The kernels are the fastest known for their shapes on this card and the numerics are Meta's;
 the remaining work is in the step around them: the dequantization-bound q4 attention and its

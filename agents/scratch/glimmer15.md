@@ -210,15 +210,15 @@ Step anatomy at TP4 (2026-12-19, greedy, short context, kernels on):
   the invoking command line.
 
 State (2026-12-19 night): committed and pushed through acdab53201 / 21098d9784;
-the tiled q4 attention kernel (vllm/v1/attention/ops/q4_gs32_zpf16.py,
-`_attn_q4_gs32_tiled` default, `VLLM_Q4_ATTN_KERNEL=v1` = first kernel,
-`VLLM_Q4_ATTN_TILE` default 32, 64 opt-in) with its tests and this note go
-in the next commit. int8-aiter a83b9de7b2 (nothing new). Tests: 28 in
+8492623bb9 (tiled q4 attention kernel: `_attn_q4_gs32_tiled` default,
+`VLLM_Q4_ATTN_KERNEL=v1` = first kernel, `VLLM_Q4_ATTN_TILE` default 32,
+64 opt-in) and the fused RMSNorm commit after it. int8-aiter a83b9de7b2 (nothing new). Tests: 28 in
 tests/v1/attention/test_q4_gs32_zpf16.py + tests/test_glimmer15_launcher.py;
 earlier 105 passed in the quantization/model suites, battery 4/4. Ledger
 rows GLIMMER15_*_20261219: ROW_AMAX_CUSTOM_AR, Q4_PREFILL_BLOCKM128,
 TP4_SERVED_BASELINE, NS_SWEEP, SLIDING_WINDOW_LAYERS_BF16_WINDOW,
-SERVED_ROWS_CORRECTION, NS_SWEEP_AFTER_KV_FIX, Q4_ATTN_TILED_KERNEL.
+SERVED_ROWS_CORRECTION, NS_SWEEP_AFTER_KV_FIX, Q4_ATTN_TILED_KERNEL,
+RMSNORM_APPLY (20261220).
 
 Facts worth keeping that the report states with numbers:
 
@@ -278,32 +278,37 @@ Instrumentation that now works: VLLM_ATTNTRACE=1 in an eager boot prints
 per-layer attention time on every path (`[attntrace] <path> calls N |
 kernel us/call`); in graph mode the drain still finds no boxes.
 
+Fused RMSNorm (2026-12-20): MuseGlimmerRMSNorm keeps torch's float/pow/mean/rsqrt
+(torch's rsqrt on ROCm is the correctly rounded value; Triton's tl.rsqrt
+differs on 11% of inputs, 1/sqrt on 27%) and does the other five ops in one
+Triton kernel (vllm/model_executor/layers/rmsnorm_apply.py): bit-identical
+(200 standalone cases, the model-level test, and served: 8/8 continuations,
+max |d| 0.000000 over 1920 top-5 entries). The norm halves (M=128: 72 ->
+37 us; M=2048: 1342 -> 645 us). Served: prefill 1364-1566 tok/s (was
+1253-1435); W1 C12 224-249 tok/s; W1 C32@44k step 279-308 ms (was 288-318).
+
 Remaining, in order:
 
-1. Optimization toward the targets (none met: W1 C32@44k 252-284 tok/s at
-   NS=3 against 1000; step 0.29-0.32 s; W1 C12 205-225; prefill
-   1253-1435 tok/s). Pieces at C32@44k after the tiled kernel: q4 verify
-   attention 6.5 ms x 13 layers (~85 ms; the first kernel's loop was
-   2,019 instr per wavefront per tile with 40 MFMA - the tiled kernel
-   loads token-major, broadcasts the 4 group values, dequantizes with one
-   fma, skips masks on fully visible tiles; a real 10x needs a
-   hand-written MFMA kernel: dequant alone is ~4.5 instr per element),
-   GEMMs at M=128 ~78 ms (tile kernel; the streaming kernel is
-   weight-bound at ~250 GB/s), windowed layers 12 ms, small kernels ~18,
-   collectives ~8, drafter 27, verify logits the rest.
-   `VLLM_Q4_ATTN_TILE=64` is 13-15% more on the kernel (opt-in: moves
-   attention outputs by up to 3e-3 of the max via online-softmax rescale
-   points). Then: small-kernel fusion (must stay bit-identical to the
-   eager ops), prefill (attention now 361 + 43 ms of a 2048-token chunk
-   at 40k; the rest of the gap to the 3.4k GEMM bound is unattributed).
+1. Optimization toward the targets (none met: W1 C32@44k 248-271 tok/s at
+   NS=3 against 1000; step 0.28-0.31 s; W1 C12 224-249; prefill
+   1364-1566 tok/s). Pieces at C32@44k: GEMMs at M=128 ~78 ms (the tile
+   kernel at 37 TOPS vs 43.6 at M=8192; the earlier plan for it: a
+   bounds-free instantiation for M and N multiples of 128 - serving shapes
+   M=128/2048, N=9984/19968/6656/4992/1024/1280 all qualify, lm_head's
+   50512 does not - and less redundant B in LDS), q4 verify attention ~85
+   ms (a real 10x needs a hand-written MFMA kernel), small kernels now
+   ~12 ms (the norms' per-row halves are torch's: a Triton reduction would
+   not match torch's summation order), drafter 27 ms, verify logits.
+   `VLLM_Q4_ATTN_TILE=64`: 13-15% more on the attention kernel, opt-in
+   (moves outputs by up to 3e-3 of the max). Prefill: about half a chunk
+   outside GEMMs/attention/norms: unattributed.
    Instrumentation that works: VLLM_STEPPHASE/STEPGPU + VLLM_ATTNTRACE in
-   graph mode ([graphtime] = forward replay, [proptime] = drafter GPU time
+   graph mode ([graphtime] = forward replay, [proftime] = drafter GPU time
    every 200 steps), VLLM_ATTNTRACE in an eager boot for per-layer
-   attention time ([attntrace] <path> calls N | kernel us); Triton
-   ISA in ~/.triton/cache/*/<kernel>.amdgcn (label .LBB0_N:, tab +
-   opcode). Standalone benches in agents/tmp/glimmer15: attn_v2_bench.py
-   (v1 vs tiled, bit-identity), attn_v2_sweep.py (tile/warps/BLOCK_M, own
-   launcher), attn_v2_prefill.py, attn_splits.py.
+   attention time; Triton ISA in ~/.triton/cache/*/<kernel>.amdgcn (label
+   .LBB0_N:, tab + opcode). Standalone benches in agents/tmp/glimmer15:
+   attn_v2_bench.py (v1 vs tiled), attn_v2_sweep.py, attn_v2_prefill.py,
+   attn_splits.py, rms_check.py, rsqrt_check.py, rms_time.py.
 2. The all-gather row-amax exchange degraded TP4 outputs and is kept only
    as the A/B switch (VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1); not
    root-caused. Other tensor_model_parallel_all_gather uses on this stack
