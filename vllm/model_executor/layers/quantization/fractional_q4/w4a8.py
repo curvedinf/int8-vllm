@@ -200,11 +200,16 @@ def quantize_amax(
     assert ext is not None
     m, _ = x2.shape
     rows = 16 * mt
+    wpr = _wavefronts_per_row(m, length)
+    # several wavefronts a row combine with an atomic maximum: a zeroed buffer; one
+    # wavefront a row stores its own
     amax = torch.zeros((m,), dtype=torch.float32, device=x2.device)
+    if wpr == 1:
+        amax = torch.empty((m,), dtype=torch.float32, device=x2.device)
     gsum = torch.empty(
         (touched_groups(k0, length), rows), dtype=torch.int32, device=x2.device
     )
-    ext.act_quant_amax(x2, k0, length, amax, gsum, rows, _wavefronts_per_row(m, length))
+    ext.act_quant_amax(x2, k0, length, amax, gsum, rows, wpr)
     return amax, gsum
 
 
@@ -218,7 +223,8 @@ def quantize_with(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pass 2 with the row's amax (the full-row value for a tensor-parallel row
     shard): ``(codes [M, L] INT8, codes_t [M, L] INT8 in MFMA order, scale [M]
-    FP16, gsum [G][16 * mt] INT32)``."""
+    FP16, gsum [G][16 * mt] INT32)``. ``gsum`` is pass 1's, zeroed by it (pass
+    2 adds into it); omitted, one is allocated and zeroed here."""
     ext = _ext()
     assert ext is not None
     m, _ = x2.shape
@@ -227,10 +233,9 @@ def quantize_with(
     codes_t = torch.empty((m, length), dtype=torch.int8, device=x2.device)
     scale = torch.empty((m,), dtype=torch.float16, device=x2.device)
     if gsum is None:
-        gsum = torch.empty(
+        gsum = torch.zeros(
             (touched_groups(k0, length), rows), dtype=torch.int32, device=x2.device
         )
-    gsum.zero_()
     ext.act_quant(
         x2,
         k0,

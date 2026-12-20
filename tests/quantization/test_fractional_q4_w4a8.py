@@ -231,6 +231,83 @@ def _kernel_layer(weight_packed: torch.Tensor, so: torch.Tensor, parts=None):
     )
 
 
+@pytest.mark.parametrize(
+    ("k0", "length"),
+    [
+        (0, 6656),  # a full row: whole groups
+        (0, 4992),  # starts on a group boundary and ends inside one: a half group last
+        (0, 128),
+        (128, 128),  # starts and ends inside groups
+        (384, 128),  # one whole group, not the first
+        (128, 256),  # halves of two groups
+    ],
+)
+def test_quantizer_group_sums_cover_every_touched_group(k0: int, length: int):
+    """Every group of the whole row that the slice touches has its row in the
+    group sums -- the sum of the slice's codes in it, a partial group at
+    either end included -- on both paths:
+
+    - the fused quantizer (M >= 128: one wavefront a row), which writes them;
+    - pass 1 then pass 2, the row-shard path of every batch with M <= 64: pass
+      1 promises a zeroed buffer ready for pass 2 and pass 2 adds into it, so
+      the test hands pass 1 a buffer that holds other numbers.
+
+    The first version counted ``length // 256`` groups and dropped a half
+    group at the end of a slice that began on a group boundary (rank 0's
+    down_proj slice, 4992 columns): the fused path left that row unwritten,
+    and on the two-pass path only a later ``zero_()`` outside the kernels
+    kept it clean."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs one GPU")
+    assert w4a8.available(), str(w4a8.last_error())[-400:]
+    torch.manual_seed(7)
+    groups = w4a8.touched_groups(k0, length)
+    first = k0 // 256  # the whole row's groups are counted from its start
+
+    def check(gsum, codes, m, what):
+        assert gsum.shape == (groups, gsum.shape[1])
+        for j in range(groups):
+            lo = max(k0, 256 * (first + j))
+            hi = min(k0 + length, 256 * (first + j + 1))
+            assert torch.equal(
+                gsum[j, :m], codes[:, lo - k0 : hi - k0].sum(-1, dtype=torch.int32)
+            ), f"{what}: group {j} of the slice [{k0}, {k0 + length})"
+            assert torch.equal(gsum[j, m:], torch.zeros_like(gsum[j, m:])), (
+                f"{what}: the padded rows of group {j}"
+            )
+
+    # the fused path
+    m = 128
+    x = (
+        (torch.randn(m, length) * 10.0 ** torch.empty(m, 1).uniform_(-2.0, 2.0))
+        .to(torch.bfloat16)
+        .cuda()
+    )
+    codes, codes_t, scale, gsum = w4a8.quantize(x, k0, length, m // 16)
+    check(gsum, codes, m, "fused")
+
+    # the two-pass path, on buffers that hold other numbers: one wavefront a row
+    # (M >= 64, the verify shape), then several (a small batch: zeroed by the caller)
+    for m, mt in ((64, 4), (4, 1)):
+        x = x[:m].contiguous()
+        rows = 16 * mt
+        wpr = w4a8._wavefronts_per_row(m, length)
+        amax = torch.full((m,), 777.0, dtype=torch.float32, device=x.device)
+        if wpr > 1:
+            amax.zero_()
+        gsum = torch.full((groups, rows), 12345, dtype=torch.int32, device=x.device)
+        w4a8._ext().act_quant_amax(x, k0, length, amax, gsum, rows, wpr)
+        assert torch.equal(amax, x.float().abs().amax(-1)), (
+            "pass 1: the slice's amax a row"
+        )
+        assert torch.equal(gsum, torch.zeros_like(gsum)), (
+            "pass 1 zeroes every touched group"
+        )
+        codes, codes_t, scale, gsum2 = w4a8.quantize_with(x, k0, length, mt, amax, gsum)
+        assert gsum2 is gsum
+        check(gsum, codes, m, "two-pass")
+
+
 @pytest.mark.parametrize("m", [16, 64, 128, 2048])
 def test_fused_columns_are_the_separate_gemms_bit_for_bit(m: int):
     """The attention's qkv projection (N = 1280) and output gate (N = 1024 at

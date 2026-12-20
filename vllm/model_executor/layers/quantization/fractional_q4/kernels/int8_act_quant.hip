@@ -24,8 +24,9 @@
 //   codes_t  int8 [M][L]      the same codes in the MFMA A-operand order of w4a8_stream.hip:
 //                             byte hb*128 + kg*32 + s*4 + b holds code hb*128 + s*16 + kg*4 + b
 //   scale    fp16 [M]
-//   gsum     int32 [G][mt_rows]   per touched group (first touched group first), per row with
-//                             rows padded to the row tile (zero), the layout w4a8_stream.hip reads
+//   gsum     int32 [G][mt_rows]   per touched group (first touched group first; a partial group
+//                             at either end of the slice is one), per row with rows padded to
+//                             the row tile (zero), the layout w4a8_stream.hip reads
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -51,9 +52,9 @@ struct W4A8QuantParams {
 };
 
 // Launcher declarations (the bindings include this header with W4A8_DECLARATIONS_ONLY).
-// Pass 1 (wpr wavefronts per row): the slice's amax per row -- the buffer must be zeroed by the
-// caller, non-negative floats combine with an atomic maximum on their bit pattern -- and the
-// zeroing of the group sums. Pass 2: codes in both orders and the group sums with the scale from
+// Pass 1 (wpr wavefronts per row): the slice's amax per row -- with several wavefronts a row
+// the buffer must be zeroed by the caller, non-negative floats combining with an atomic maximum
+// on their bit pattern -- and the zeroing of the group sums. Pass 2: codes in both orders and the group sums with the scale from
 // p.amax_in. The fused pass (local amax, no atomics) is for large M; gsum need not be zeroed.
 void w4a8_quant_amax_launch(const W4A8QuantParams &p, int wpr, hipStream_t stream);
 void w4a8_quant_launch(const W4A8QuantParams &p, int wpr, hipStream_t stream);
@@ -162,9 +163,19 @@ __global__ void __launch_bounds__(64) w4a8_quant_amax_kernel(const W4A8QuantPara
   }
   __shared__ uint32_t red[64];
   am = wave_amax(am, red, l);
-  if (l == 0) atomicMax((unsigned int *)&p.amax_out[m], am);
+  // One wavefront a row: its amax is the row's and is stored (the buffer need not be
+  // zeroed). Several: they combine on the bit pattern with an atomic maximum.
+  if (l == 0) {
+    if (wpr == 1)
+      p.amax_out[m] = __builtin_bit_cast(float, am);
+    else
+      atomicMax((unsigned int *)&p.amax_out[m], am);
+  }
   // the group sums (all touched groups, all padded rows) start from zero
-  const int G = (p.L / 256) + (((p.k0 & 255) != 0) ? 1 : 0);
+  // A partial group at either end of the slice is one: a slice that starts on a group
+  // boundary and ends inside one has a half group last. (The first kernels counted
+  // L / 256 and dropped it: the fused path left that row unwritten, pass 1 unzeroed.)
+  const int G = (p.L / 128 + ((p.k0 / 128) & 1) + 1) / 2;  // every group of the row the slice touches
   if (blockIdx.x == 0)
     for (int idx = l; idx < G * p.mt_rows; idx += 64) p.gsum[idx] = 0;
 }
@@ -206,7 +217,7 @@ __global__ void __launch_bounds__(64) w4a8_quant_fused_kernel(const W4A8QuantPar
   const __hip_bfloat16 *row = p.x + (int64_t)m * p.sx;   // x: the slice's first column
   const int np = p.L / 8;
   const int g0 = p.k0 / 256;
-  const int G = (p.L / 256) + (((p.k0 & 255) != 0) ? 1 : 0);
+  const int G = (p.L / 128 + ((p.k0 / 128) & 1) + 1) / 2;  // every group of the row the slice touches
   __shared__ uint32_t red[64];
   __shared__ int gs[MAXG];
   for (int g = l; g < G; g += 64) gs[g] = 0;
