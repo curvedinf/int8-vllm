@@ -306,16 +306,16 @@ Remaining, in order:
         monkeypatched); the full-tile loop is 1,439 instr per wavefront per tile,
         40 MFMA (address arithmetic for per-token gathered loads, nibble unpacking).
         A shared-prefix pass would not cut tile visits (each program already applies
-        a tile to 32 rows). FLOOR: with 16 valid rows the dots are v_mfma_f32_16x16x8bf16
-        (gfx908 has no 16x16x16 bf16; clang has no bf16 MFMA builtins for gfx908 -> inline
-        asm), 2,048 MACs per 64-cycle slot: 64 MFMA a tile visit, 352,000 visits a
-        layer-call at C32/44k = 2.7 ms. Today's 6.5 is 40% of that; a HIP kernel can
-        realistically take ~45 ms off the step, not 65. gfx908 has ONLY this BF16 MFMA (no
-        16x16x16, no 32x32x8 bf16: the assembler rejects them), so BF16 = 128 MACs/cycle/CU
-        = 34.6 TFLOP/s at 1.131 GHz, a quarter of int8; prefill attention floor 2.5 ms a
-        layer-call. The W4A16 linears with their measured tiles run at 26-53% of that, so a
-        HIP W4A16 GEMM is worth under 5 ms a step (low priority). For bit-identity with the Triton
-        kernel the only order-sensitive op is tl.sum(P, axis=1) (the row sum of 32 exp
+        a tile to 32 rows). FLOOR (corrected 2026-12-20: the slot is 32.3 cycles, measured with
+        s_memtime, not the int8 MFMA's 64): with 16 valid rows the dots are
+        v_mfma_f32_16x16x8bf16 (gfx908 has no 16x16x16 bf16), 2,048 MACs a 32-cycle
+        slot = 255 MACs/cycle/CU, half the int8 rate, 69 TFLOP/s at 1.131 GHz: 64
+        MFMA a tile visit, 352,000 visits a layer-call at C32/44k = 1.33 ms. The
+        Triton kernel's 6.5 was 20% of that. Prefill attention floor 1.25 ms a
+        layer-call for a 2048-token chunk at 40k. The W4A16 linears with their
+        measured tiles run at 13-27% of that rate, so a HIP W4A16 GEMM is worth
+        under 5 ms a step (low priority). For bit-identity with the Triton kernel
+        the only order-sensitive op is tl.sum(P, axis=1) (the row sum of 32 exp
         terms); everything else (dequant fma + bf16 round, exp -> v_exp_f32(x*log2e),
         the MFMA chains, L*alpha+l_j) is instruction-for-instruction reproducible.
         USER DIRECTIVE 2026-12-20: the rewrite is to be done in FlyDSL, not HIP
@@ -389,3 +389,64 @@ Remaining, in order:
    (move old runs aside first; a rerun into the same directory silently
    re-reads the old measurement.json).
 
+
+## q4 attention in FlyDSL (2026-12-20)
+
+`../int8-aiter/aiter/ops/flydsl/kernels/gfx908_q4_gs32_attn.py` (int8-aiter main,
+commits faef545716 .. eceb5c59a4): the decode/verify path of `_attn_q4_gs32_tiled`
+operation for operation, behind `VLLM_Q4_ATTN_FLYDSL=1` in `unified_attention_q4_gs32`
+(the split-KV shapes only; prefill chunks keep the Triton prefill kernel). Exactness
+harness `agents/tmp/glimmer15/flydsl_q4_attn_test.py` (10 cases, segment buffers and
+reduced output bit for bit, deterministic); interleaved timing `attn_ab.py`.
+
+What the reference does, each found by a bit comparison (do not re-derive):
+- `.to(tl.bfloat16)` rounds to nearest even (LLVM: bits + 0x7fff + the dropped half's
+  low bit); `fx.BFloat16(x)` does the same; truncation moved maxima by 1e-2.
+- P and alpha reference the RUNNING maximum max(M, tile max).
+- P.V operands are kWidth-4: MFMA step t sums k = 16*(t//2) + 4*lh + 2*(t%2) + {0,1}.
+- The masked tile range starts at safe_hi, not at the segment's first tile.
+- tl.exp is v_exp_f32(x*log2e) with the ldexp path below -126; L*alpha+l_j is one fma.
+- Query lengths may be ragged; the block mapping is cu[i] // block_q + i.
+
+Design (v6): one program per (query block, K/V head, segment), 256 threads, 16 rows.
+Q operand pairs in 16 VGPRs a lane; K double-buffered (68-stride rows), V^T single
+buffer staged by the V threads after P.V, K by the K threads then (the tile after
+next); raw tiles fetched three ahead by unconditional loads (a conditional merge of
+loaded words waits for them: 1500 cycles a tile), block-table entry carried an
+iteration ahead; 64-bit addresses from per-thread bases + uniform strides (fp16
+strides are ELEMENTS: double them to bytes, once); Q.K^T a tile ahead on
+wavefronts 0,1 (one token half each, 16 chained MFMAs, B operands loaded first) in
+two 8-step halves around the softmax's first half, its accumulator written to the
+single score plane after P.V; round-to-nearest in 3 integer instructions (no NaN
+test). LDS 30.0 KB and 118 VGPRs: two workgroups a CU, which is where most of the
+gain came from (one wavefront an SIMD exposed every latency: a softmax step is 917
+cycles alone and did not speed up with fewer instructions). Per-tile wall at two
+workgroups (v5): fetch 812, QK issue 900, softmax 1506, PV 320, plane write 300,
+staging 1452.
+
+Measured, one idle MI100, interleaved, identical outputs: per layer-call at C32 x 4
+tokens @ 44k, Triton 6.65 ms; v1 5.56, +unconditional fetch 5.12, +two workgroups
+4.27, +QK ahead 3.96, +interleave/round/addresses 3.43 (1.95x); decode C32 x 2
+2.21x; 1k context 1.27x. Floors measured on one wavefront: v_exp_f32 ~95 cycles
+latency, nine independent cost as one; ds_bpermute ~32; LDS round trip ~64.
+
+Served (logs/glimmer15-pass/flydslq4, ledger GLIMMER15_Q4_ATTN_FLYDSL_20261220):
+W1 C32 44k 205.2/221.0/229.1 ms a step against 253.5/271.3/283.5 (373.5/342.9/352.6
+tok/s against 323.1/279.5/267.7), W1 C12 125.8/131.5/135.8 against 136.3/143.8/150.5,
+W2 unchanged; probe 8/8 continuations, max |d| 0.000000. Where the step is now
+(timeline of the previous boot, agents/tmp/glimmer15/tl/w1c32.*): verify graph 231 ms
+= attention 101 (13 q4 layers 86 -> 45 with this kernel, 39 windowed ~14) + GEMMs 102
+(down 31.6, gate_up 26.3, qkv 25.3, o 18.7) + norms 15; drafter graph 48 ms. The tile
+GEMM at M=128: qkv's 10 column tiles leave 110 of 120 CUs idle; the streaming kernel
+at M=32 does qkv in 35 us against the tile kernel's 486 (o_proj 22 against 360).
+agents/tmp/glimmer15/tile_vs_stream.py measures the two at M=128 (only gate_up was
+recorded: stream halves 873 vs tile 477 us, no); the narrow shapes are the open one.
+
+Traps: the LDS offsets are bf16 units but S_PLANE counts floats (P and alpha once
+overlapped the plane); FlyDSL's compile cache keys (nseg, qpk, mode) only -- a new
+mode number for every diagnostic; `H.seg_buffers(total_q, qh, fill, nseg)` (the
+nseg is the LAST argument); the epilogue's scalar store needs the row validity.
+Next, in order: the V^T staging (32 two-byte stores a thread -> two tokens x one
+stream a thread, 16 four-byte stores), the softmax chain (alpha's exp earlier is in),
+the drafter's attention call (840 us a layer served vs 360 standalone) and o_proj
+(584, an RCCL all-reduce where the custom one is 65).

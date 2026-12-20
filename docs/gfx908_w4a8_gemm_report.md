@@ -481,14 +481,31 @@ has 16 or 64 splits, and software pipelining of its tile loop (`num_stages` 2, 3
 for the per-token gathered loads and nibble unpacking.
 
 The floor for these dots is higher than it looks. gfx908 has exactly one BF16 MFMA,
-`v_mfma_f32_16x16x8bf16`: 2,048 MACs in the same 64-cycle SIMD slot that the int8 MFMA
-needs for 8,192, a quarter of the int8 rate (128 MACs/cycle/CU; the 32x32x8 BF16 shape
-arrives with gfx90a). A decode program's 16 valid rows cost nothing extra then, but a tile
-visit is 64 such MFMAs, and a layer-call at C32 and 44k is 352,000 visits (32 sequences x
-8 heads x 1,375 K/V tiles): 3.0M cycles per rank, 2.7 ms. The kernel's 6.5 ms is 40% of
-that floor; a kernel near 80% of it would make the 13 global layers about 45 ms of the
-step instead of 92. In prefill the same MFMA puts the floor at 2.5 ms per layer-call for
-a 2048-token chunk at 40k, and the kernel is about 10x off it. A kernel
+`v_mfma_f32_16x16x8bf16`: 2,048 MACs in a 32-cycle SIMD slot (32.3 measured with
+`s_memtime`, `agents/tmp/glimmer15/flydsl_mfma_rate.py`: 255 MACs/cycle/CU, half the int8
+rate of 507, 69 TFLOP/s at 1.131 GHz; an earlier reading of this page put it in the int8
+MFMA's 64-cycle slot, a quarter). A decode program's 16 valid rows cost nothing extra
+then, but a tile visit is 64 such MFMAs, and a layer-call at C32 and 44k is 352,000 visits
+(32 sequences x 8 heads x 1,375 K/V tiles): 1.5M cycles per rank, 1.33 ms. The kernel's
+6.5 ms is 20% of that floor; a kernel near 80% of it would make the 13 global layers
+about 22 ms of the step instead of 92. In prefill the same MFMA puts the floor at 1.25 ms
+per layer-call for a 2048-token chunk at 40k, and the kernel is about 20x off it.
+
+The FlyDSL port of the decode/verify kernel (int8-aiter
+`aiter/ops/flydsl/kernels/gfx908_q4_gs32_attn.py`, served behind
+`VLLM_Q4_ATTN_FLYDSL=1`; ledger `GLIMMER15_Q4_ATTN_FLYDSL_20261220`) is bit for bit
+with it and 1.95x at C32 x 4 tokens @ 44k: 6.65 -> 3.43 ms a layer-call on one idle
+card, 2.21x on the decode shape, 1.27x at 1k. Most of that is occupancy: at 30 KB of
+LDS two workgroups fit a CU, where the Triton kernel's 45 KB allowed one, and with
+one wavefront an SIMD every latency of a tile's serial chain was exposed (a softmax
+step measures 917 cycles alone and does not speed up with fewer instructions). The
+rest: the raw tile prefetched by unconditional loads three tiles ahead (a conditional
+merge of loaded words waits for them: 1500 cycles a tile), the block-table entry a
+loop iteration ahead, Q.K^T of the next tile in two 8-step MFMA halves interleaved
+with the softmax (a dependent MFMA chain is 32 cycles a step; nine independent
+`v_exp_f32` cost the one's 95), K double-buffered and V^T single-buffered. It stands
+at 2.6x the 1.33 ms floor; the V^T staging (32 two-byte stores a thread) and the
+softmax's lane exchanges are what remains. A kernel
 that computes a tile's addresses once and unpacks nibbles in packed form is the lever;
 it is the largest one left in the step. Computing a shared prefix once for all rows would
 not help: each program already applies one K/V tile to its rows, so the number of tile

@@ -29,6 +29,7 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_attention_helpers import (
     cdiv_fn,
@@ -43,6 +44,8 @@ from vllm.v1.attention.ops.triton_unified_attention import (
     _get_tile_size,
     reduce_segments,
 )
+
+logger = init_logger(__name__)
 
 GROUP = 32
 
@@ -1137,62 +1140,110 @@ def unified_attention_q4_gs32(
         grid = (total_num_q_blocks, num_kv_heads)
         tile_size = tile_prefill
 
-    kernel[grid](
-        output_ptr=out,
-        segm_output_ptr=segm_output_ptr,
-        segm_max_ptr=segm_max_ptr,
-        segm_expsum_ptr=segm_expsum_ptr,
-        query_ptr=q,
-        k_codes_ptr=k_codes,
-        k_scales_ptr=k_scales,
-        k_offsets_ptr=k_offsets,
-        v_codes_ptr=v_codes,
-        v_scales_ptr=v_scales,
-        v_offsets_ptr=v_offsets,
-        block_tables_ptr=block_table,
-        seq_lens_ptr=seqused_k,
-        scale=softmax_scale,
-        num_query_heads=num_query_heads,
-        num_queries_per_kv=num_queries_per_kv,
-        block_table_stride=block_table.stride(0),
-        query_stride_0=q.stride(0),
-        query_stride_1=q.stride(1),
-        output_stride_0=out.stride(0),
-        output_stride_1=out.stride(1),
-        BLOCK_SIZE=block_size,
-        TILE_SIZE=tile_size,
-        HEAD_SIZE=head_size,
-        HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
-        GROUP=GROUP,
-        N_GROUPS=head_size // GROUP,
-        PACKED=packed,
-        stride_kc_blk=k_codes.stride(0),
-        stride_kc_slot=k_codes.stride(1),
-        stride_kc_head=k_codes.stride(2),
-        stride_ks_blk=k_scales.stride(0),
-        stride_ks_slot=k_scales.stride(1),
-        stride_ks_head=k_scales.stride(2),
-        stride_ko_blk=k_offsets.stride(0),
-        stride_ko_slot=k_offsets.stride(1),
-        stride_ko_head=k_offsets.stride(2),
-        stride_vc_blk=v_codes.stride(0),
-        stride_vc_slot=v_codes.stride(1),
-        stride_vc_head=v_codes.stride(2),
-        stride_vs_blk=v_scales.stride(0),
-        stride_vs_slot=v_scales.stride(1),
-        stride_vs_head=v_scales.stride(2),
-        stride_vo_blk=v_offsets.stride(0),
-        stride_vo_slot=v_offsets.stride(1),
-        stride_vo_head=v_offsets.stride(2),
-        query_start_len_ptr=cu_seqlens_q,
-        BLOCK_Q=BLOCK_Q,
-        num_seqs=num_seqs,
-        BLOCK_M=BLOCK_M,
-        NUM_SEGMENTS_PER_SEQ=num_segments,
-        IS_3D=use_3d,
-        num_warps=num_warps,
-        num_stages=1,
-    )
+    # ``VLLM_Q4_ATTN_FLYDSL=1``: the split-KV path through the FlyDSL port of
+    # ``_attn_q4_gs32_tiled`` (aiter ``gfx908_q4_gs32_attn``), bit for bit with
+    # it on the exactness harness and ~2x at long context: 16 rows a program,
+    # one token and 32-dim group a thread, Q.K^T interleaved with the softmax.
+    # The port takes a 128-dim head, page 128 and a power-of-two query heads per
+    # K/V head dividing its 16 rows; query lengths may be ragged (each sequence
+    # keeps the Triton kernel's block mapping).  Any other shape keeps Triton.
+    flydsl = use_3d and os.environ.get("VLLM_Q4_ATTN_FLYDSL", "0") == "1"
+    if flydsl and not (
+        head_size == 128
+        and block_size == 128
+        and num_queries_per_kv in (1, 2, 4, 8, 16)
+    ):
+        if not getattr(unified_attention_q4_gs32, "_flydsl_skipped", False):
+            unified_attention_q4_gs32._flydsl_skipped = True
+            logger.info(
+                "VLLM_Q4_ATTN_FLYDSL: shape not taken by the FlyDSL port, using "
+                "Triton: %d tokens, %d query heads, %d K/V heads, max query len %d, "
+                "head %d, page %d, %d sequences",
+                q.shape[0],
+                num_query_heads,
+                num_kv_heads,
+                max_seqlen_q,
+                head_size,
+                block_size,
+                num_seqs,
+            )
+        flydsl = False
+    if flydsl:
+        from aiter.ops.flydsl.kernels.gfx908_q4_gs32_attn import q4_attn_segments
+
+        q4_attn_segments(
+            q,
+            k_codes,
+            k_scales,
+            k_offsets,
+            v_codes,
+            v_scales,
+            v_offsets,
+            block_table,
+            cu_seqlens_q,
+            seqused_k,
+            softmax_segm_output,
+            softmax_segm_max,
+            softmax_segm_expsum,
+            softmax_scale,
+        )
+    else:
+        kernel[grid](
+            output_ptr=out,
+            segm_output_ptr=segm_output_ptr,
+            segm_max_ptr=segm_max_ptr,
+            segm_expsum_ptr=segm_expsum_ptr,
+            query_ptr=q,
+            k_codes_ptr=k_codes,
+            k_scales_ptr=k_scales,
+            k_offsets_ptr=k_offsets,
+            v_codes_ptr=v_codes,
+            v_scales_ptr=v_scales,
+            v_offsets_ptr=v_offsets,
+            block_tables_ptr=block_table,
+            seq_lens_ptr=seqused_k,
+            scale=softmax_scale,
+            num_query_heads=num_query_heads,
+            num_queries_per_kv=num_queries_per_kv,
+            block_table_stride=block_table.stride(0),
+            query_stride_0=q.stride(0),
+            query_stride_1=q.stride(1),
+            output_stride_0=out.stride(0),
+            output_stride_1=out.stride(1),
+            BLOCK_SIZE=block_size,
+            TILE_SIZE=tile_size,
+            HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+            GROUP=GROUP,
+            N_GROUPS=head_size // GROUP,
+            PACKED=packed,
+            stride_kc_blk=k_codes.stride(0),
+            stride_kc_slot=k_codes.stride(1),
+            stride_kc_head=k_codes.stride(2),
+            stride_ks_blk=k_scales.stride(0),
+            stride_ks_slot=k_scales.stride(1),
+            stride_ks_head=k_scales.stride(2),
+            stride_ko_blk=k_offsets.stride(0),
+            stride_ko_slot=k_offsets.stride(1),
+            stride_ko_head=k_offsets.stride(2),
+            stride_vc_blk=v_codes.stride(0),
+            stride_vc_slot=v_codes.stride(1),
+            stride_vc_head=v_codes.stride(2),
+            stride_vs_blk=v_scales.stride(0),
+            stride_vs_slot=v_scales.stride(1),
+            stride_vs_head=v_scales.stride(2),
+            stride_vo_blk=v_offsets.stride(0),
+            stride_vo_slot=v_offsets.stride(1),
+            stride_vo_head=v_offsets.stride(2),
+            query_start_len_ptr=cu_seqlens_q,
+            BLOCK_Q=BLOCK_Q,
+            num_seqs=num_seqs,
+            BLOCK_M=BLOCK_M,
+            NUM_SEGMENTS_PER_SEQ=num_segments,
+            IS_3D=use_3d,
+            num_warps=num_warps,
+            num_stages=1,
+        )
 
     if use_3d:
         reduce_segments[(q.shape[0], num_query_heads)](
