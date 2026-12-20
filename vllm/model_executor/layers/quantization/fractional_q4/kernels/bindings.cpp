@@ -18,6 +18,7 @@
 #include <hip/hip_fp16.h>
 
 #include "int8_act_quant.hip"
+#include "rms_norm.hip"
 #include "silu_mul.hip"
 #include "w4a8_stream.hip"
 #include "w4a8_tile.hip"
@@ -247,6 +248,49 @@ torch::Tensor silu_mul(torch::Tensor gate_up) {
   return y;
 }
 
+// Muse Glimmer's RMSNorm in one kernel (rms_norm.hip): x is BF16 [rows, N] or [tokens, heads, N]
+// with contiguous columns (the attention's q and k are such views of the qkv output); weight
+// BF16 [N] or none; the output is BF16 [rows, N]. ``lanes`` is the thread count ATen's
+// reduction gives a row (the caller derives it and falls back to torch where that is not one
+// warp). Eager order: x.float() * rsqrt(mean(x^2) + eps), times (w.float() + weight_offset),
+// rounded to BF16; a nonzero ``scale`` multiplies that in FP32 and rounds once more.
+// ``rstd`` (optional, FP32 [rows]) receives each row's scale.
+torch::Tensor rms_norm(torch::Tensor x, torch::Tensor weight, double weight_offset, double eps, int64_t lanes,
+                       double scale, torch::Tensor rstd) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && (x.dim() == 2 || x.dim() == 3) && x.stride(-1) == 1,
+              "x must be a BF16 [rows, N] or [tokens, heads, N] tensor with contiguous columns");
+  const int64_t n = x.size(-1);
+  const int64_t xstride = x.stride(0), hstride = x.dim() == 3 ? x.stride(1) : 0;
+  const int64_t heads = x.dim() == 3 ? x.size(1) : 1;
+  const int64_t rows = x.numel() / n;
+  // rstd: optional FP32 [rows] to receive each row's scale (otherwise empty)
+  const bool want_rstd = rstd.defined() && rstd.numel() > 0;
+  TORCH_CHECK(!want_rstd || (rstd.is_cuda() && rstd.device() == x.device() && rstd.dtype() == torch::kFloat32 &&
+                             rstd.is_contiguous() && rstd.numel() == rows),
+              "rstd must be a contiguous FP32 [rows] tensor on x's device");
+  const bool has_w = weight.defined() && weight.numel() > 0;
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 7) == 0 && (xstride & 3) == 0 && (hstride & 3) == 0,
+              "x's rows must start 8-byte aligned (strides a multiple of 4 elements)");
+  TORCH_CHECK(!has_w || (weight.is_cuda() && weight.device() == x.device() && weight.dtype() == torch::kBFloat16 &&
+                         weight.is_contiguous() && weight.numel() == n &&
+                         (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 7) == 0),
+              "weight must be a contiguous BF16 [N] tensor on x's device");
+  TORCH_CHECK(lanes == 32 || lanes == 64, "lanes must be 32 or 64");
+  TORCH_CHECK(n % 4 == 0, "N must be a multiple of 4 (rows of whole float4s, as the kernel sums them)");
+  torch::Tensor out = torch::empty({rows, n}, torch::TensorOptions().dtype(torch::kBFloat16).device(x.device()));
+  if (rows == 0) return out;
+  RmsNormParams p{reinterpret_cast<const __hip_bfloat16 *>(x.data_ptr()),
+                  has_w ? reinterpret_cast<const __hip_bfloat16 *>(weight.data_ptr()) : nullptr,
+                  reinterpret_cast<__hip_bfloat16 *>(out.data_ptr()),
+                  want_rstd ? ptr<float>(rstd) : nullptr, xstride, hstride, static_cast<int>(heads), rows,
+                  static_cast<int>(n),
+                  static_cast<int>(lanes), static_cast<float>(rows) / static_cast<float>(rows * n),
+                  static_cast<float>(weight_offset), static_cast<float>(eps), static_cast<float>(scale)};
+  rms_norm_launch(p, rows, current_stream());
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("act_quant_amax", &w4a8_act_quant_amax, "pass 1 of the per-token INT8 quantizer (local amax, zero gsum)");
   m.def("act_quant", &w4a8_act_quant, "pass 2 of the per-token INT8 quantizer (codes, scale, group sums)");
@@ -254,4 +298,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gemm_stream", &w4a8_gemm_stream, "QAD W4A8 weight-streaming GEMM for M <= 64");
   m.def("gemm_tile", &w4a8_gemm_tile, "QAD W4A8 tile GEMM for M > 64 over a K slice (split: whole 256-group splits)");
   m.def("silu_mul", &silu_mul, "silu(gate) * up in the eager BF16 order");
+  m.def("rms_norm", &rms_norm, "Muse Glimmer RMSNorm in one kernel, eager torch's arithmetic");
 }

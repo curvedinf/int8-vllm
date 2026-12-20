@@ -457,10 +457,85 @@ _kernel_linear; tl/w1c32.* records with pieces 1250) of the FlyDSL boot: verify 
 16.6 + amax exchanges 5.7 + bias & all-reduce after o_proj/down 16 + rest of the
 linear sections 11. The drafter's graph in the C32 step is the 77-piece tokens32
 capture (~19 ms), not the 48 ms tokens4 one (that is the target at one sequence).
-Next, in order: the fp32 all-reduce mode (gather: upcast, 3.4 MB 2-stage CAR, downcast
-~150 us x 2 a layer; car1 is the fork's bitwise-equal bf16 1-stage path, an env A/B:
-VLLM_TP_AR_FP32=car1 VLLM_CUSTOM_ALLREDUCE_ALGO=1stage), the small kernels (qknorm
-~7 launches, 160 us a layer), the V^T staging in the attention, the drafter graph.
+The all-reduce mode is closed (GLIMMER15_AR_CAR1_20261220, rejected). The glimmer15
+script leaves VLLM_TP_AR_FP32 unset under XGMI: one bf16 custom-AR kernel a reduce,
+1-stage under 512 KB and 2-stage above, so 2-stage at the verify shape (1.7 MB). An
+earlier note here called that "gather mode, three kernels" and budgeted 7 ms: wrong.
+Measured on four ranks (agents/tmp/glimmer15/ar_mode_run.sh): 2-stage 64 us, 1-stage
+120 us at 128x6656 bf16 (21.5 both at 4x6656); the 1-stage kernel equals the
+fixed-order contract on 10.2M outputs, the 2-stage deviates from it on 0-2 of
+851,968 a trial (1-2 ulp) with wide-range partials, none with same-scale ones. Served
+with car1: 198.0/212.0/222.0 ms against 199.2/210.3/222.9: no gain, the slower
+kernel. Keep the baseline.
+
+The RMSNorms are fused (GLIMMER15_FUSED_RMS_NORM_20261220, accepted):
+fractional_q4/kernels/rms_norm.hip + rmsnorm_apply.rms_norm; bit for bit with eager
+(239.6M outputs, 1.69M rows' FP32 scales), served W1 C32 192.3/203.3/213.2 ms against
+199.2/210.3/222.9, prefill +9-10%. torch's row order is reproduced only where ATen keeps
+a row in one warp (row_lanes); elsewhere the eager chain. Lessons: compare the scale
+(rstd) bits, not only outputs (a scale one unit off moves a BF16 output about once in
+50,000 elements); a lane's loads must be in flight together (29 -> 15 -> 12 us); the
+burst count must be compile-time per shape (a fixed 32-slot array cost the one-vector
+QK rows 3.4x).
+
+Read the fine timeline with its boundary: every piece carries a 12-15 us graph launch
+and event (vllm/utils/step_timeline.py), 1250 pieces = about 17 ms a timeline step.
+Corrected per layer at the verify shape: quantizer kernels about 285 us (fused qkv+gate
+50, gate_up 82, o_proj amax 29 + codes 19, down amax 28 + codes 57; ~15 ms a step, the
+largest small-kernel group), the 13 q4 layers 2.59 ms each (33.7 ms), the 39
+sliding-window layers 0.32 ms each (12.5 ms), amax exchanges ~2 ms, bias + all-reduce
+~13 ms, GEMMs ~50 ms. No per-kernel tracer works on this stack (rocprofv3 wedges the
+workers, torch.profiler records CPU ops only), so served A/Bs decide.
+
+Next, in order: (1) the quantizer kernels -- one wavefront a row is at most a quarter of
+a CU's VALUs; measure fused against the two-pass path with wpr 2/4/8
+(agents/tmp/glimmer15/quant_timing.py); the IEEE division stays (Meta's op rounds the
+FP32 quotient, rint(fl32(x/s)), so a cheaper exact rounding of the true quotient is not
+bit-identical: about ten codes a million differ). (2) The windowed layers: AITER's
+use_2d_kernel sends every sliding-window batch to the 2D kernel, whose one program per
+(sequence, kv head) walks the whole 2048-token window serially (~64 programs on 480
+SIMDs, ~0.26 ms at the served clock by arithmetic). The 3D kernel segments over the
+FULL sequence (cdiv(seq_len, segments x tile)) and only masks outside the window, so at
+44k context eight segments each load ~5.5k keys: worse. A window-aware span (segments
+over [q_end - window, q_end)) in int8-aiter _triton_kernels/attention/unified_attention.py
+kernel_unified_attention_3d would give ~8x the parallelism; it changes the softmax
+summation grouping (the 2D/3D residual the fork's G1 ledger row describes), so it goes
+through the three numbers and an env lever, default off. (3) The row-shard amax path
+(zeros, column copy and the amax reduction are three launches an exchange; pass 1 could
+write its column, pass 2 take the max), the sigmoid-gate product into o_proj's quantizer
+passes, RoPE into the QK-norm kernels, a norm + residual-add + norm composite.
+
+The ceilings, measured (2026-12-20): the verify graph's MFMA floor at the sustained
+clock is about 31 ms of GEMM (29.4 GFLOP a layer at ~0.8 GHz) + 25 ms of q4 attention
+(13 layers at 1.9 ms) + the windowed layers; 80 ms a step (1000 tok/s at 2.5 tokens
+a step) would need every CU's MFMA busy the whole step with nothing else running.
+The identified remaining levers after the norm fusion (served ~7-10 ms of the ~15
+the timeline suggested) sum to about 35 ms (windowed attention ~10, quantizers ~8,
+amax exchanges ~2, gate/rope/norm-add composites ~8, attention staging ~5): ~155-165 ms
+a step, ~480-520 tok/s at W1 C32 44k. Served best so far 412.1 tok/s (192.3 ms).
+
+Another model's proposals, evaluated on the measurements above:
+- int8 weight expansion (dequantize to int8 at load for the int8 MFMA path):
+  against the contract (dtypes stay as stored), and the tile GEMM is not MFMA-bound
+  (27-54% utilisation, the stage bound by its load pattern): it would double the
+  weight bytes for no MFMA gain. No.
+- expanded hot KV (a bf16/int8 copy of recent K/V): an int8 KV substitute is banned;
+  the FlyDSL kernel's cost is occupancy and latency, not the q4 dequant (staging
+  ~1.4K of ~5K wall cycles a tile), and it runs near its MFMA floor at the sustained
+  clock. Not measured; low value, contract risk. No.
+- shared-prefix / Hydragen attention: MFMA work is rows x keys x dims however the
+  rows are grouped, so batching the 32 sequences' 128 query rows into one program
+  per tile saves only the per-visit overheads (the K/V dequantized 64x per tile
+  today); the q4 attention is at 1.36x its floor, so at most ~9 ms a step, and 128
+  rows a program needs 64 more accumulator registers a lane: no longer two
+  workgroups a CU. Not now.
+- XGMI vs replicated compute (Qwen4): out of scope for glimmer15; not measured here.
+- asymmetric TP from per-card clocks: measured during a W1 C32 bench, all four cards'
+  median 962 MHz (means 833-916; GPU2 the lowest tail): no sustained imbalance to
+  exploit. No.
+- dual-column TP for MoE: Muse Glimmer 1.5 30B is dense. Not applicable.
+- reusing precomputed activation group sums in the tile GEMM: measured earlier, the
+  group sums' VALU work is hidden under the MFMA time. No gain.
 
 Traps: the LDS offsets are bf16 units but S_PLANE counts floats (P and alpha once
 overlapped the plane); FlyDSL's compile cache keys (nseg, qpk, mode) only -- a new

@@ -95,6 +95,7 @@ def _compile():
         sources=[
             str(_HERE / "bindings.cpp"),
             str(_HERE / "int8_act_quant.hip"),
+            str(_HERE / "rms_norm.hip"),
             str(_HERE / "silu_mul.hip"),
             str(_HERE / "w4a8_stream.hip"),
             str(_HERE / "w4a8_tile.hip"),

@@ -561,6 +561,189 @@ def test_muse_glimmer_rms_norm_is_the_eager_chain_bit_for_bit(shape, with_scale)
     assert torch.equal(out.view(torch.uint16), ref.view(torch.uint16))
 
 
+@pytest.mark.parametrize(
+    ("n", "rows", "lanes"),
+    [
+        (128, 1, 32),  # the QK-norm's row: 32 float4s, one a thread
+        (128, 65536, 32),
+        (256, 7, 64),
+        (512, 64, 64),  # two float4s a thread
+        (6656, 8, 64),  # the hidden norm: 1664 float4s, 26 a thread
+        (6656, 128, 64),
+        (6656, 4096, 64),
+        (6656, 7, None),  # fewer than 8 rows: ATen widens the block past one warp
+        (6656, 1, None),
+        (512, 5, None),
+        (1023, 4, None),  # not a whole number of float4s
+        (8192, 8, None),  # 128 values a thread: ATen splits the row across warps
+        (64, 128, None),  # not vectorized
+    ],
+)
+def test_row_lanes_is_atens_row_layout(n, rows, lanes):
+    """``row_lanes`` names the thread count of ATen's reduction where that keeps
+    a row in one warp (the layout the kernel reproduces) and nothing where it
+    does not."""
+    from vllm.model_executor.layers.rmsnorm_apply import row_lanes
+
+    assert row_lanes(n, rows) == lanes
+
+
+@pytest.mark.parametrize(
+    ("n", "rows"),
+    [
+        (128, 1),
+        (128, 1024),
+        (128, 65536),
+        (256, 128),
+        (320, 9),  # not a whole number of float4s a thread: the general path
+        (512, 64),
+        (1664, 33),  # the general path
+        (4096, 64),  # 16 a thread
+        (6656, 8),
+        (6656, 48),
+        (6656, 128),
+    ],
+)
+@pytest.mark.parametrize("with_weight", [False, True])
+@pytest.mark.parametrize("scale", [None, 0.08838834764831845])
+def test_fused_rms_norm_is_the_eager_chain_scales_included(n, rows, with_weight, scale):
+    """The one-kernel RMSNorm (kernels/rms_norm.hip) is the eager chain bit for
+    bit: every output, and every row's scale in its FP32 bits, which is where
+    a different summation order or a differently rounded ``rsqrt`` would show
+    (a scale one unit off almost never moves a BF16 output)."""
+    from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
+    from vllm.model_executor.layers.rmsnorm_apply import row_lanes
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs one GPU")
+    assert w4a8.available(), str(w4a8.last_error())[-400:]
+    lanes = row_lanes(n, rows)
+    assert lanes is not None, "this shape takes the kernel"
+    torch.manual_seed(11)
+    g = torch.Generator().manual_seed(11)
+    weight = (
+        (torch.randn(n, generator=g) * 0.2 + 1).to(torch.bfloat16).cuda()
+        if with_weight
+        else None
+    )
+    offset = 1 if with_weight else 0
+    for magnitude in (1e-6, 1.0, 1e4):
+        x = (torch.randn(rows, n, generator=g) * magnitude).to(torch.bfloat16).cuda()
+        x[0] = 0.0  # a zero row: rsqrt(eps)
+        x[-1, -1] = 3.0e38  # one value far above the rest of its row
+        xf = x.float()
+        rstd = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
+        expected = xf * rstd
+        if with_weight:
+            expected = expected * (weight.float() + offset)
+        expected = expected.to(torch.bfloat16)
+        if scale is not None:
+            expected = expected * scale
+        rstd_out = torch.empty(rows, dtype=torch.float32, device="cuda")
+        out = w4a8._ext().rms_norm(
+            x,
+            weight if weight is not None else torch.Tensor(),
+            offset,
+            1e-6,
+            lanes,
+            0.0 if scale is None else scale,
+            rstd_out,
+        )
+        assert out.dtype == torch.bfloat16 and out.shape == x.shape
+        assert torch.equal(out.view(torch.uint16), expected.view(torch.uint16))
+        assert torch.equal(
+            rstd_out.view(torch.int32), rstd.reshape(-1).view(torch.int32)
+        )
+
+
+def test_rms_norm_reads_head_views_and_falls_back_to_the_eager_chain(monkeypatch):
+    """``rms_norm``: the attention's q and k are [tokens, heads, 128] views of
+    the qkv output, normed without a copy; a shape ATen gives more than one
+    warp is the eager chain; and the kernel is what runs where it applies."""
+    from vllm.model_executor.layers import rmsnorm_apply as R
+    from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs one GPU")
+    assert w4a8.available(), str(w4a8.last_error())[-400:]
+    calls = []
+    real = w4a8._ext().rms_norm
+
+    def counted(*args):
+        calls.append(tuple(args[0].shape))
+        return real(*args)
+
+    monkeypatch.setattr(w4a8._ext(), "rms_norm", counted)
+    eps = 1e-6
+    scale = 0.08838834764831845
+    for tokens in (4, 48, 128, 2048):
+        g = torch.Generator().manual_seed(5)
+        qkv = (torch.randn(tokens, 2304, generator=g) * 3).to(torch.bfloat16).cuda()
+        q = qkv[:, :1024].view(tokens, 8, 128)
+        k = qkv[:, 1024:1280].view(tokens, 2, 128)
+        calls.clear()
+        qn = R.rms_norm(q, None, 0, eps, scale)
+        kn = R.rms_norm(k, None, 0, eps)
+        assert calls == [(tokens, 8, 128), (tokens, 2, 128)], (
+            "two kernel calls, on the views"
+        )
+        for view, got, sc in ((q, qn, scale), (k, kn, None)):
+            flat = view.reshape(-1, 128)  # the eager chain's copy
+            ref = flat.float() * torch.rsqrt(
+                flat.float().pow(2).mean(-1, keepdim=True) + eps
+            )
+            ref = ref.to(torch.bfloat16)
+            if sc is not None:
+                ref = ref * sc
+            assert got.is_contiguous() and got.shape == view.shape
+            assert torch.equal(
+                got.reshape(-1).view(torch.uint16), ref.reshape(-1).view(torch.uint16)
+            )
+
+    # the hidden norm with a BF16 weight at 128 rows: the kernel, one call
+    x = (torch.randn(128, 6656, generator=g) * 2).to(torch.bfloat16).cuda()
+    w = (torch.randn(6656, generator=g) * 0.1 + 1).to(torch.bfloat16).cuda()
+    calls.clear()
+    out = R.rms_norm(x, w, 1, eps)
+    assert calls == [(128, 6656)]
+    xf = x.float()
+    ref = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    ref = (ref * (w.float() + 1)).to(torch.bfloat16)
+    assert torch.equal(out.view(torch.uint16), ref.view(torch.uint16))
+
+    # the same norm with fewer than 8 rows: ATen widens the block, so the eager chain
+    x = (torch.randn(4, 6656, generator=g) * 2).to(torch.bfloat16).cuda()
+    calls.clear()
+    out = R.rms_norm(x, w, 1, eps)
+    assert calls == []
+    ref = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
+    assert torch.equal(
+        out.view(torch.uint16),
+        (ref * (w.float() + 1)).to(torch.bfloat16).view(torch.uint16),
+    )
+
+
+def test_muse_glimmer_rms_norm_scale_is_the_eager_multiply():
+    """``MuseGlimmerRMSNorm(x, scale)`` is the norm followed by the eager scalar
+    multiply: rounded to BF16 first, scaled in FP32, rounded again."""
+    from vllm.model_executor.models.muse_glimmer import MuseGlimmerRMSNorm
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs one GPU")
+    torch.manual_seed(19)
+    norm = MuseGlimmerRMSNorm(eps=1e-6, with_scale=False).cuda()
+    x = (
+        (torch.randn(1024, 128) * 10 ** torch.randint(-3, 4, (1,)).item())
+        .to(torch.bfloat16)
+        .cuda()
+    )
+    scale = 0.08838834764831845
+    out = norm(x, scale=scale)
+    ref = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + norm.eps)
+    ref = (ref.to(torch.bfloat16) * scale).view(torch.uint16)
+    assert torch.equal(out.view(torch.uint16), ref)
+
+
 def test_drafter_conv_projection_takes_no_quant_method():
     """The assistant stores ``attention_conv.kernel_projection`` and
     ``mlp_conv.kernel_projection`` as plain BF16 weights. The config routes no

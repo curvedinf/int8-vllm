@@ -66,7 +66,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rmsnorm_apply import rms_norm_apply
+from vllm.model_executor.layers.rmsnorm_apply import rms_norm
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -646,17 +646,19 @@ class MuseGlimmerRMSNorm(nn.Module):
         else:
             self.register_parameter("weight", None)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # The per-row part stays torch's, so the sum keeps its order and
-        # ``rsqrt`` keeps its rounding; ``rms_norm_apply`` does the five
-        # elementwise ops of the eager chain in one kernel, bit for bit.
-        x = hidden_states.float()
-        rstd = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return rms_norm_apply(
+    def forward(
+        self, hidden_states: torch.Tensor, scale: float | None = None
+    ) -> torch.Tensor:
+        # ``rms_norm`` is the eager chain in one kernel where torch's row
+        # layout is reproduced (the sum's order, the mean's factor, ``rsqrt``:
+        # bit for bit) and the eager chain itself elsewhere. ``scale`` multiplies
+        # the normed value in the input dtype, as the attention's q scale does.
+        return rms_norm(
             hidden_states,
-            rstd,
             self.weight if self.with_scale else None,
             self.weight_offset,
+            self.eps,
+            scale,
         )
 
 
@@ -1468,10 +1470,14 @@ class MuseGlimmerAttention(nn.Module):
             _step_timeline.mark("a.qknorm")
 
         # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
-        q = q.reshape(-1, self.head_dim)
-        q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
-        k = k.reshape(-1, self.head_dim)
-        k = self.qk_norm(k).reshape(-1, self.kv_size)
+        # q and k are read as [tokens, heads, head_dim] views of the qkv output
+        # (no reshape copies); the scale is the norm's second rounding.
+        q = self.qk_norm(
+            q.view(-1, self.num_heads, self.head_dim), scale=self.scale_query_by
+        ).reshape(-1, self.q_size)
+        k = self.qk_norm(k.view(-1, self.num_kv_heads, self.head_dim)).reshape(
+            -1, self.kv_size
+        )
         q = q.to(v.dtype)
         k = k.to(v.dtype)
 
