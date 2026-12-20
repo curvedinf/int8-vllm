@@ -20,6 +20,16 @@ description: Build, debug, and interpret vLLM GPU kernel microbenchmarks for CUD
    from the measured replays before assigning time to an operator. If the
    profiler records only host events or metadata, use device events around
    isolated replays or calibrate in-graph timestamps against a full replay.
+   Two ablation pitfalls, both met on MI100: (a) a variant that removes a
+   kernel's input can let the compiler remove the compute with it — a tile
+   GEMM rebuilt without its global loads ran a stage in 856 cycles against
+   3,690, and its ISA held no MFMA where the base has 256 — so count the
+   instruction of interest in every variant's ISA before reading its time;
+   (b) when a kernel is slower than a hand-written copy of its own body,
+   stop reasoning from the source and bisect one difference at a time
+   inside the copy: for a quantizer at 63 us against a 15.9 us copy, three
+   source-reading hypotheses were wrong (the first rewrite was slower) and
+   the bisect found the causes in three runs.
 6. If the result changes the conclusion, preserve the compact lesson in a note,
    comment, benchmark table, or final summary. For experiments, a short
    `Question / Change / Correctness / Result / Observation / Next` note is
