@@ -478,41 +478,55 @@ a row in one warp (row_lanes); elsewhere the eager chain. Lessons: compare the s
 burst count must be compile-time per shape (a fixed 32-slot array cost the one-vector
 QK rows 3.4x).
 
-Read the fine timeline with its boundary: every piece carries a 12-15 us graph launch
-and event (vllm/utils/step_timeline.py), 1250 pieces = about 17 ms a timeline step.
-Corrected per layer at the verify shape: quantizer kernels about 285 us (fused qkv+gate
-50, gate_up 82, o_proj amax 29 + codes 19, down amax 28 + codes 57; ~15 ms a step, the
-largest small-kernel group), the 13 q4 layers 2.59 ms each (33.7 ms), the 39
-sliding-window layers 0.32 ms each (12.5 ms), amax exchanges ~2 ms, bias + all-reduce
-~13 ms, GEMMs ~50 ms. No per-kernel tracer works on this stack (rocprofv3 wedges the
-workers, torch.profiler records CPU ops only), so served A/Bs decide.
+Where a step goes (measured 2026-12-20, VLLM_STEPPHASE=1 VLLM_STEPGPU=1 VLLM_STEPWALL=1,
+drivers agents/tmp/glimmer15/phase_run.sh, one_run.sh): the step is GPU-bound. At W1 C32
+44k, 189.5-191.4 ms a step: the target's verify graph 145.7-147.2 ms (77%; the CPU waits on
+it), the drafter's propose phase 33.2-33.6 ms (18%), other CPU phases ~8 ms. Attribution
+boot with every collective skipped (VLLM_TP_AR_NOOP=1: wrong outputs, right timing; the
+all-reduces and the amax exchanges): 150.0 ms a step against 187.7 for the reference boot
+with the same settings -- the collectives and the waiting they impose between the ranks
+cost 37.6 ms a step (20%); by standalone timings the collective kernels are ~9 ms of it,
+the rest is the faster cards waiting at each of the 208 sync points. Clocks during a bench
+(pphase/clocks.jsonl, 131 samples under load): all four cards at the ~103 W cap, median
+sclk 962 MHz on cards 0, 1, 3 and 731 MHz on card 2 (mean 877 against 941-988);
+temperatures equal, so it is the part. An earlier note here called the per-card clock
+imbalance absent; wrong for card 2.
 
-Next, in order: (1) the quantizer kernels -- one wavefront a row is at most a quarter of
-a CU's VALUs; measure fused against the two-pass path with wpr 2/4/8
-(agents/tmp/glimmer15/quant_timing.py); the IEEE division stays (Meta's op rounds the
-FP32 quotient, rint(fl32(x/s)), so a cheaper exact rounding of the true quotient is not
-bit-identical: about ten codes a million differ). (2) The windowed layers: AITER's
-use_2d_kernel sends every sliding-window batch to the 2D kernel, whose one program per
-(sequence, kv head) walks the whole 2048-token window serially (~64 programs on 480
-SIMDs, ~0.26 ms at the served clock by arithmetic). The 3D kernel segments over the
-FULL sequence (cdiv(seq_len, segments x tile)) and only masks outside the window, so at
-44k context eight segments each load ~5.5k keys: worse. A window-aware span (segments
-over [q_end - window, q_end)) in int8-aiter _triton_kernels/attention/unified_attention.py
-kernel_unified_attention_3d would give ~8x the parallelism; it changes the softmax
-summation grouping (the 2D/3D residual the fork's G1 ledger row describes), so it goes
-through the three numbers and an env lever, default off. (3) The row-shard amax path
-(zeros, column copy and the amax reduction are three launches an exchange; pass 1 could
-write its column, pass 2 take the max), the sigmoid-gate product into o_proj's quantizer
-passes, RoPE into the QK-norm kernels, a norm + residual-add + norm composite.
+The fine timeline's piece = the kernels from its mark to the next one, and every piece
+carries a 12-15 us boundary (vllm/utils/step_timeline.py); its "q.quant" pieces are the
+GEMMs that follow the quantizers. Per target layer in situ: GEMMs ~1270 us (62 ms a
+step), attention ~880 (46: 13 q4 layers at 2.59 ms, 39 sliding-window at 0.28-0.34),
+all-reduce + bias ~290 (15), amax exchanges + shard quantizers ~205 (11), norms and
+RoPE ~430 before the norm fusion, gate/act ~120. No per-kernel tracer works on this
+stack (rocprofv3 wedges the workers, torch.profiler records CPU ops only).
+The drafter's ~31 ms (its graph's timeline): MLP 7.3-9.5 ms over 5 layers (W4A16 Triton
+GEMMs, gate_up + down + all-reduce, 1.5-1.9 ms a layer), the rotary call 0.8 ms a layer
+(4 ms: unexplained, both rotary paths are one kernel -- measure), the attention call 0.6
+ms a layer (page 16: 128 tiles a window), fc 3.5 ms, candidates 3.8, combine 3.5,
+ctx_kv 1.8, lm_head quant + GEMM 3.8.
 
-The ceilings, measured (2026-12-20): the verify graph's MFMA floor at the sustained
-clock is about 31 ms of GEMM (29.4 GFLOP a layer at ~0.8 GHz) + 25 ms of q4 attention
-(13 layers at 1.9 ms) + the windowed layers; 80 ms a step (1000 tok/s at 2.5 tokens
-a step) would need every CU's MFMA busy the whole step with nothing else running.
-The identified remaining levers after the norm fusion (served ~7-10 ms of the ~15
-the timeline suggested) sum to about 35 ms (windowed attention ~10, quantizers ~8,
-amax exchanges ~2, gate/rope/norm-add composites ~8, attention staging ~5): ~155-165 ms
-a step, ~480-520 tok/s at W1 C32 44k. Served best so far 412.1 tok/s (192.3 ms).
+Quantizer kernels: 6.6 us (qkv+gate, fused), 39 (gate_up, two-pass wpr 2), 4.6 (o_proj),
+10.3 (down) standalone at M = 128; more wavefronts a row is slower. Not a lever beyond
+launches. The IEEE division stays (Meta's op rounds the FP32 quotient, rint(fl32(x/s)):
+a cheaper exact rounding of the true quotient moves about ten codes a million).
+Sliding-window layers: AITER's 2D kernel, num_stages 1 for this shape (each program
+waits on every K and V page). AITER_UA_2D_STAGES (int8-aiter select_2d_config) keeps the
+outputs bit-identical at 2-4 stages and takes 280.9 -> 256.5 us at stages 3 (-9%; ~1 ms a
+step), prefill chunks of these layers -8% (they are ~3% of prefill time). The FlyDSL q4
+kernel itself takes 171 us at a 2048 context: ~0.17 ms is where these kernels land for
+that work.
+
+The ceiling, measured (2026-12-20): a W1 C32 44k step is 188-213 ms = target graph
+146 (GEMM kernels ~62, attention ~46, of which the q4 layers 34 and the sliding-window
+12; collectives and the waiting they impose ~37, shared with the drafter; norms,
+quantizers, gate/act ~15) + drafter 33.5 + CPU ~8. 1000 tok/s at 2.5 tokens a step is
+80 ms a step: the GEMM and attention kernels alone are 108 ms, and their floors (the
+tile GEMM's 2048-cycle stage: 62 -> ~36; attention 46 -> ~30) are 66. So the target is
+out of reach with this step structure under the configured cap, whatever is fused
+around them. What is left to software here: the collectives' launches (~3 ms), the
+drafter (its rotary call, its page-16 attention tiles, its GEMMs), the tile GEMM's
+stage pipeline (up to ~1.5x on 62 ms if a stage overlapped its loads with its MFMA),
+and the small composites. A card-matched rank would be worth ~25 ms more (below).
 
 Another model's proposals, evaluated on the measurements above:
 - int8 weight expansion (dequantize to int8 at load for the int8 MFMA path):
@@ -530,9 +544,14 @@ Another model's proposals, evaluated on the measurements above:
   rows a program needs 64 more accumulator registers a lane: no longer two
   workgroups a CU. Not now.
 - XGMI vs replicated compute (Qwen4): out of scope for glimmer15; not measured here.
-- asymmetric TP from per-card clocks: measured during a W1 C32 bench, all four cards'
-  median 962 MHz (means 833-916; GPU2 the lowest tail): no sustained imbalance to
-  exploit. No.
+- asymmetric TP from per-card clocks: the premise is real. Under the same ~103 W
+  cap, card 2 sits at a median 731 MHz where cards 0, 1 and 3 sit at 962 (means 877
+  against 941-988; 131 samples under load; temperatures equal), and the collectives
+  with the waiting they impose cost 37.6 ms a step (20%), of which ~28 ms is the
+  faster cards waiting. An earlier note here dismissed it on one sampling whose
+  medians were all 962; that was wrong. But attention is split by whole heads (8 a
+  rank) and every linear's shard would need a size per rank (loaders, kernels,
+  collective payloads): a project, with ~25 ms a step as the bound. Not done.
 - dual-column TP for MoE: Muse Glimmer 1.5 30B is dense. Not applicable.
 - reusing precomputed activation group sums in the tile GEMM: measured earlier, the
   group sums' VALU work is hidden under the MFMA time. No gain.
@@ -541,7 +560,32 @@ Traps: the LDS offsets are bf16 units but S_PLANE counts floats (P and alpha onc
 overlapped the plane); FlyDSL's compile cache keys (nseg, qpk, mode) only -- a new
 mode number for every diagnostic; `H.seg_buffers(total_q, qh, fill, nseg)` (the
 nseg is the LAST argument); the epilogue's scalar store needs the row validity.
-Next, in order: the V^T staging (32 two-byte stores a thread -> two tokens x one
-stream a thread, 16 four-byte stores), the softmax chain (alpha's exp earlier is in),
-the drafter's attention call (840 us a layer served vs 360 standalone) and o_proj
-(584, an RCCL all-reduce where the custom one is 65).
+The launch reductions are in and measured neutral (GLIMMER15_EXCHANGE_ONE_COLLECTIVE_20261220:
+190.4/203.1/215.6 against 192.3/203.3/213.2 ms; outputs identical, probe 8/8). A launch inside a
+captured graph costs about a microsecond: launch count is not where the step goes.
+
+The all-reduce wrapper (found with VLLM_AR_WHY, 2026-12-20): _tp_ar_fp32_mode() returns the
+string "0" when VLLM_TP_AR_FP32 is unset, and "0" is truthy, so `if _arfix and dtype in (fp16,
+bf16)` always holds: every 16-bit all-reduce on this branch runs the fp32 path (upcast, an
+fp32 custom all-reduce, downcast: three kernels, twice the bytes) whatever the variable says;
+the docstring promises Empty/"0" = off. On four ranks (agents/tmp/glimmer15/ar_direct.py) the
+default path and a direct bf16 dispatch give identical outputs on seven shapes, rank 3's
+partials a thousandth of the others' (the same fp32 sums in the same kernel order, one
+rounding; both messages pick the same kernel on every served shape), at equal speed: the
+custom all-reduce is bound by its barriers, not its bytes (132 us either way at 128x6656,
+eager). So the always-on path costs about 0.5-1 ms a step here and is probably load-bearing
+for the other recipes' size invariance: not changed; the user's call.
+
+The drafter, corrected (its timeline pieces run from a mark to the next): the 784-807 us piece
+is the attention call (page 16: 128 one-page tiles for a 2048 window on the 2D kernel), the
+580-620 us piece is o_proj (its GEMM is 94 us standalone; the rest is the all-reduce chain),
+and the rotary call is 58-62 us in a graph for both models' shapes (rope_bench.py). Its W4A16
+GEMMs at M = 128, standalone (the measured tiles): qkv 251 us (10.4 TFLOP/s), o_proj 94
+(18.6), gate_up 913 (17 GFLOP, 18.6 TFLOP/s) -- bf16 MFMA at half the int8 rate: the 1.5-1.9
+ms MLP piece is arithmetic under the W4A16 contract, not a slow path.
+
+Left, in order of size: card 2's pace (~25 ms a step; every shard would need a size a rank),
+the tile GEMM's stage pipeline (62 ms at 3000-3570 cycles a stage against a 2048 floor), the
+drafter's attention tiles (page 16 -> 32: ~1.5 ms), the q4 attention's remaining 1.36x, the
+composites (norm + residual add + norm, the sigmoid-gate product into o_proj's quantizer
+passes, RoPE into the QK-norm kernels: ~5 ms together).

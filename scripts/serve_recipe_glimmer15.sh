@@ -76,10 +76,23 @@ serve() {
   # layers, dequantized) once per query pair. 128 rows (16 tokens) is 3.3x
   # faster for the q4 kernel at every context and helps the BF16 one too.
   export VLLM_UA_PREFILL_BLOCKM="${VLLM_UA_PREFILL_BLOCKM:-128}"
+  # The 39 sliding-window layers' attention at a verify batch (and their
+  # prefill chunks) runs AITER's 2D kernel, whose default for that shape is one
+  # stage: a program waits on every K and V page it loads. Three stages move
+  # the loads under the arithmetic: the outputs are the default's bit for bit
+  # and the call is 9% faster at the verify shape (ledger
+  # GLIMMER15_EXCHANGE_ONE_COLLECTIVE_20261220).
+  export AITER_UA_2D_STAGES="${AITER_UA_2D_STAGES:-3}"
   export HIP_VISIBLE_DEVICES="$devices" CUDA_VISIBLE_DEVICES="$devices"
   export VLLM_USE_V2_MODEL_RUNNER=1
   export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=1
   export VLLM_ROCM_USE_AITER_CUSTOM_AR="${VLLM_ROCM_USE_AITER_CUSTOM_AR:-0}"
+  # The q4 K/V attention of the 13 global layers is the FlyDSL kernel
+  # (int8-aiter aiter/ops/flydsl/kernels/gfx908_q4_gs32_attn.py): bit for bit
+  # with the Triton kernel on the shapes it takes and faster on every one
+  # (ledger GLIMMER15_Q4_ATTN_FLYDSL_20261220). The launcher falls back to
+  # Triton for other shapes; VLLM_Q4_ATTN_FLYDSL=0 keeps Triton everywhere.
+  export VLLM_Q4_ATTN_FLYDSL="${VLLM_Q4_ATTN_FLYDSL:-1}"
   # The skip list takes bare layer kinds, one token each: the published
   # checkpoint keeps its 39 sliding-window layers in BF16 with a 2048 window
   # and quantizes only the 13 global layers. (Quoted as a JSON array the flag

@@ -42,9 +42,12 @@ void check_dev(const torch::Tensor &t, const torch::Device &dev, c10::ScalarType
 // The quantizer's parameter block for x [M, sx] (BF16, unit inner stride), slice [k0, k0+L).
 W4A8QuantParams qparams(const torch::Tensor &x, int64_t k0, int64_t L, const torch::Tensor &amax,
                         const torch::Tensor &codes, const torch::Tensor &codes_t,
-                        const torch::Tensor &scale, const torch::Tensor &gsum, int64_t mt_rows) {
+                        const torch::Tensor &scale, const torch::Tensor &gsum, int64_t mt_rows,
+                        int64_t amax_cols = 1, int64_t amax_col = 0) {
   const int64_t M = x.size(0);
   W4A8QuantParams p{};
+  p.amax_stride = p.amax_cols = static_cast<int>(amax_cols);
+  p.amax_col = static_cast<int>(amax_col);
   p.x = ptr<__hip_bfloat16>(x);
   p.sx = x.stride(0);
   p.M = static_cast<int>(M);
@@ -62,10 +65,12 @@ W4A8QuantParams qparams(const torch::Tensor &x, int64_t k0, int64_t L, const tor
 
 }  // namespace
 
-// Pass 1: each row's local amax over its slice [k0, k0+L), combined into `amax` [M] FP32
-// (must be zeroed by the caller) and the zeroing of `gsum` [G][mt_rows].
+// Pass 1: each row's local amax over its slice [k0, k0+L), into `amax`: [M] FP32 (zeroed by
+// the caller when several wavefronts serve a row), or column `amax_col` of a contiguous
+// [M, amax_cols] exchange buffer, the row-amax all-reduce's payload (stored: its other
+// columns are not touched); and the zeroing of `gsum` [G][mt_rows].
 void w4a8_act_quant_amax(torch::Tensor x, int64_t k0, int64_t L, torch::Tensor amax, torch::Tensor gsum,
-                         int64_t mt_rows, int64_t wpr) {
+                         int64_t mt_rows, int64_t wpr, int64_t amax_cols, int64_t amax_col) {
   const c10::cuda::CUDAGuard guard(x.device());
   const auto dev = x.device();
   TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1, "x must be [M, sx] with unit inner stride");
@@ -74,17 +79,22 @@ void w4a8_act_quant_amax(torch::Tensor x, int64_t k0, int64_t L, torch::Tensor a
   check_dev(x, dev, torch::kBFloat16, "x");
   check_dev(amax, dev, torch::kFloat32, "amax");
   check_dev(gsum, dev, torch::kInt32, "gsum");
-  TORCH_CHECK(amax.numel() == x.size(0), "amax must have one entry per row");
+  TORCH_CHECK(amax.is_contiguous() && amax_cols >= 1 && amax_col >= 0 && amax_col < amax_cols &&
+                  amax.numel() == x.size(0) * amax_cols,
+              "amax must be a contiguous [M, amax_cols] buffer and amax_col one of its columns");
   const int64_t G = (k0 + L + 255) / 256 - k0 / 256;   // full-row 256-groups the slice touches
   TORCH_CHECK(G <= MAXG, "too many 256-column groups in the slice");
   TORCH_CHECK(gsum.numel() == G * mt_rows, "gsum must be [G][mt_rows]");
-  w4a8_quant_amax_launch(qparams(x, k0, L, amax, {}, {}, {}, gsum, mt_rows), static_cast<int>(wpr), current_stream());
+  w4a8_quant_amax_launch(qparams(x, k0, L, amax, {}, {}, {}, gsum, mt_rows, amax_cols, amax_col),
+                         static_cast<int>(wpr), current_stream());
 }
 
 // Pass 2: codes in natural order and in MFMA order, the FP16 scale and the group sums, with
-// the scale from `amax` [M] FP32.
+// the scale from `amax`: [M] FP32, or the all-reduced [M, amax_cols] exchange buffer (one
+// rank's slice amax a column), whose row maximum is the row's amax.
 void w4a8_act_quant(torch::Tensor x, int64_t k0, int64_t L, torch::Tensor amax, torch::Tensor codes,
-                    torch::Tensor codes_t, torch::Tensor scale, torch::Tensor gsum, int64_t mt_rows, int64_t wpr) {
+                    torch::Tensor codes_t, torch::Tensor scale, torch::Tensor gsum, int64_t mt_rows, int64_t wpr,
+                    int64_t amax_cols) {
   const c10::cuda::CUDAGuard guard(x.device());
   const auto dev = x.device();
   const int64_t M = x.size(0);
@@ -96,14 +106,16 @@ void w4a8_act_quant(torch::Tensor x, int64_t k0, int64_t L, torch::Tensor amax, 
   check_dev(codes_t, dev, torch::kInt8, "codes_t");
   check_dev(scale, dev, torch::kFloat16, "scale");
   check_dev(gsum, dev, torch::kInt32, "gsum");
-  TORCH_CHECK(amax.numel() == M && scale.numel() == M, "amax and scale must have one entry per row");
+  TORCH_CHECK(amax.is_contiguous() && amax_cols >= 1 && amax.numel() == M * amax_cols && scale.numel() == M,
+              "amax must be a contiguous [M, amax_cols] buffer and scale have one entry per row");
   TORCH_CHECK(codes.is_contiguous() && codes.sizes() == torch::IntArrayRef({M, L}) && codes_t.is_contiguous() &&
                   codes_t.sizes() == torch::IntArrayRef({M, L}),
               "codes and codes_t must be contiguous [M, L]");
   const int64_t G = (k0 + L + 255) / 256 - k0 / 256;
   TORCH_CHECK(gsum.is_contiguous() && gsum.numel() == G * mt_rows, "gsum must be contiguous [G][mt_rows]");
   TORCH_CHECK(mt_rows >= M, "the padded row count must cover M");
-  w4a8_quant_launch(qparams(x, k0, L, amax, codes, codes_t, scale, gsum, mt_rows), static_cast<int>(wpr), current_stream());
+  w4a8_quant_launch(qparams(x, k0, L, amax, codes, codes_t, scale, gsum, mt_rows, amax_cols),
+                    static_cast<int>(wpr), current_stream());
 }
 
 // The fused single pass for large M (the row's local amax): the same outputs, no amax tensor.
@@ -292,8 +304,10 @@ torch::Tensor rms_norm(torch::Tensor x, torch::Tensor weight, double weight_offs
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("act_quant_amax", &w4a8_act_quant_amax, "pass 1 of the per-token INT8 quantizer (local amax, zero gsum)");
-  m.def("act_quant", &w4a8_act_quant, "pass 2 of the per-token INT8 quantizer (codes, scale, group sums)");
+  m.def("act_quant_amax", &w4a8_act_quant_amax,
+        "pass 1 of the per-token INT8 quantizer (local amax, zero gsum; optionally into a column of an exchange buffer)");
+  m.def("act_quant", &w4a8_act_quant,
+        "pass 2 of the per-token INT8 quantizer (codes, scale, group sums; the amax as a vector or an all-reduced buffer)");
   m.def("act_quant_fused", &w4a8_act_quant_fused, "the fused per-token INT8 quantizer (large M)");
   m.def("gemm_stream", &w4a8_gemm_stream, "QAD W4A8 weight-streaming GEMM for M <= 64");
   m.def("gemm_tile", &w4a8_gemm_tile, "QAD W4A8 tile GEMM for M > 64 over a K slice (split: whole 256-group splits)");

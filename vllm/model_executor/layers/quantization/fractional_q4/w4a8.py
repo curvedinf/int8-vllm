@@ -192,24 +192,45 @@ def split_k(n: int, length: int, k0: int) -> int:
 
 
 def quantize_amax(
-    x2: torch.Tensor, k0: int, length: int, mt: int
+    x2: torch.Tensor,
+    k0: int,
+    length: int,
+    mt: int,
+    publish: tuple[torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pass 1 on the slice [k0, k0 + length) of each row of ``x2``: the slice's
-    amax [M] FP32 and a zeroed gsum [G][16 * mt] INT32 ready for pass 2."""
+    amax and a zeroed gsum [G][16 * mt] INT32 ready for pass 2. The amax is a
+    fresh [M] FP32 tensor, unless ``publish`` is ``(buffer, column)``: then it
+    is written into ``column`` of ``buffer``, a contiguous FP32 [M, C] that a
+    tensor-parallel row's amax exchange all-reduces (the other columns are not
+    touched), and ``buffer`` is returned as the amax. That asks for one
+    wavefront a row: the kernel stores its value, it does not combine."""
     ext = _ext()
     assert ext is not None
     m, _ = x2.shape
     rows = 16 * mt
     wpr = _wavefronts_per_row(m, length)
-    # several wavefronts a row combine with an atomic maximum: a zeroed buffer; one
-    # wavefront a row stores its own
-    amax = torch.zeros((m,), dtype=torch.float32, device=x2.device)
-    if wpr == 1:
-        amax = torch.empty((m,), dtype=torch.float32, device=x2.device)
+    cols, col = 1, 0
+    if publish is not None:
+        amax, col = publish
+        assert wpr == 1, "publishing into an exchange buffer takes one wavefront a row"
+        assert amax.is_contiguous() and amax.dtype == torch.float32, (
+            "the exchange buffer is contiguous FP32"
+        )
+        assert amax.dim() == 2 and amax.shape[0] == m and 0 <= col < amax.shape[1], (
+            "a [M, C] buffer, column < C"
+        )
+        cols = amax.shape[1]
+    else:
+        # several wavefronts a row combine with an atomic maximum: a zeroed buffer; one
+        # wavefront a row stores its own
+        amax = torch.zeros((m,), dtype=torch.float32, device=x2.device)
+        if wpr == 1:
+            amax = torch.empty((m,), dtype=torch.float32, device=x2.device)
     gsum = torch.empty(
         (touched_groups(k0, length), rows), dtype=torch.int32, device=x2.device
     )
-    ext.act_quant_amax(x2, k0, length, amax, gsum, rows, wpr)
+    ext.act_quant_amax(x2, k0, length, amax, gsum, rows, wpr, cols, col)
     return amax, gsum
 
 
@@ -223,8 +244,11 @@ def quantize_with(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pass 2 with the row's amax (the full-row value for a tensor-parallel row
     shard): ``(codes [M, L] INT8, codes_t [M, L] INT8 in MFMA order, scale [M]
-    FP16, gsum [G][16 * mt] INT32)``. ``gsum`` is pass 1's, zeroed by it (pass
-    2 adds into it); omitted, one is allocated and zeroed here."""
+    FP16, gsum [G][16 * mt] INT32)``. ``amax`` is [M] FP32, or the all-reduced
+    [M, C] exchange buffer ``quantize_amax`` published into: column c then
+    holds rank c's slice amax, and pass 2 takes the row's maximum over the
+    columns. ``gsum`` is pass 1's, zeroed by it (pass 2 adds into it); omitted,
+    one is allocated and zeroed here."""
     ext = _ext()
     assert ext is not None
     m, _ = x2.shape
@@ -236,6 +260,10 @@ def quantize_with(
         gsum = torch.zeros(
             (touched_groups(k0, length), rows), dtype=torch.int32, device=x2.device
         )
+    cols = amax.shape[1] if amax.dim() == 2 else 1
+    assert amax.is_contiguous() and amax.numel() == m * cols, (
+        "amax is [M] or a contiguous [M, C] buffer"
+    )
     ext.act_quant(
         x2,
         k0,
@@ -247,6 +275,7 @@ def quantize_with(
         gsum,
         rows,
         _wavefronts_per_row(m, length),
+        cols,
     )
     return codes, codes_t, scale, gsum
 

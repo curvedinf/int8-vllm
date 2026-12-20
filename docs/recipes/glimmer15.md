@@ -134,13 +134,24 @@ Tests: `tests/quantization/test_fractional_q4.py`,
 `tests/models/test_dflash2_fractional_q4.py`,
 `tests/v1/attention/test_q4_gs32_zpf16.py`, `tests/test_glimmer15_launcher.py`.
 
-The q4 attention of the global layers has two kernels: the default, and the
-first one behind `VLLM_Q4_ATTN_KERNEL=v1` (its outputs are the default's or
-one BF16 unit away; `VLLM_Q4_ATTN_TILE=64` is 13-15% faster than the default
-tile and moves attention outputs by up to 3e-3 of the largest one).
+The q4 attention of the global layers is the FlyDSL kernel: the serve script
+sets `VLLM_Q4_ATTN_FLYDSL=1`, which runs it on the shapes it takes and falls
+back to the Triton kernel on the others. Its outputs are the Triton kernel's
+bit for bit and it is faster on every shape it takes. `VLLM_Q4_ATTN_FLYDSL=0`
+keeps the Triton kernel everywhere; within that kernel,
+`VLLM_Q4_ATTN_KERNEL=v1` selects its first version (its outputs are the
+default's or one BF16 unit away) and `VLLM_Q4_ATTN_TILE=64` a larger tile
+(13-15% faster, attention outputs moved by up to 3e-3 of the largest one).
+
+Attribution-only switches (wrong outputs, right timing; never for serving):
+`VLLM_TP_AR_NOOP=1` skips every TP all-reduce and row-amax exchange, so the
+difference from a normal boot is what the collectives and the waiting they
+impose cost a step; `VLLM_AR_WHY=1` logs one line an all-reduce call signature
+(shape, dtype, whether the custom all-reduce takes it).
 
 Test-only switches: `VLLM_GLMIMMER_W4A8=0` (fallback GEMM),
 `VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE=1` (Meta's inference numerics in
 float64 torch), `VLLM_FRACTIONAL_Q4_EAGER_CHAIN=1` (eager QAD numerics),
 `VLLM_GLMIMMER_NO_SPLIT_K=1` (unsplit GEMM order),
+`VLLM_FRACTIONAL_Q4_TILE_SPLIT=0` (the tile GEMM without its split-K),
 `VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1` (the earlier row-amax exchange).

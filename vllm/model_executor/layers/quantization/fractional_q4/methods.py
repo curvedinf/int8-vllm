@@ -238,6 +238,58 @@ _AMAX_EXCHANGE_ROWS = 65536
 _AMAX_EXCHANGE: dict[tuple[int, str], torch.Tensor] = {}
 
 
+def _exchange_buffer(device: torch.device) -> torch.Tensor:
+    """The row-amax exchange buffer: [_AMAX_EXCHANGE_ROWS, tp] FP32, zero
+    outside this rank's column, which only pass 1 of the quantizer and
+    ``_full_row_amax`` ever write. Allocated once at full capacity so a decode
+    graph captures its address."""
+    group = get_tp_group()
+    key = (group.world_size, str(device))
+    buf = _AMAX_EXCHANGE.get(key)
+    if buf is None:
+        buf = torch.zeros(
+            _AMAX_EXCHANGE_ROWS, group.world_size, dtype=torch.float32, device=device
+        )
+        _AMAX_EXCHANGE[key] = buf
+    return buf
+
+
+def _shard_quantize(
+    x2: torch.Tensor, k0: int, length: int, mt: int, shape: str | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A row shard's codes with its row's whole-row amax: pass 1 on the slice,
+    the exchange of the ranks' amaxes, pass 2 with the maximum. With one
+    wavefront a row (every M >= 64 batch) the exchange is the all-reduce alone:
+    pass 1 publishes its amax into this rank's column of the exchange buffer,
+    the all-reduce leaves each rank's slice amax in its column, and pass 2
+    takes the row's maximum over them; no copy into the buffer and no
+    reduction after it. ``shape`` names the timeline pieces when one is
+    recorded."""
+    m = x2.shape[0]
+    group = get_tp_group()
+    if group.world_size > 1 and w4a8._wavefronts_per_row(m, length) == 1:
+        if os.environ.get("VLLM_TP_AR_NOOP") == "1":
+            amax, gsum = w4a8.quantize_amax(x2, k0, length, mt)  # attribution only
+        else:
+            view = _exchange_buffer(x2.device)[:m]
+            amax, gsum = w4a8.quantize_amax(
+                x2, k0, length, mt, publish=(view, group.rank)
+            )
+            if shape:
+                _step_timeline.mark(f"q.amax {shape}")
+            amax = tensor_model_parallel_all_reduce(view)
+        if shape:
+            _step_timeline.mark(f"q.xchg {shape}")
+        return w4a8.quantize_with(x2, k0, length, mt, amax, gsum)
+    amax, gsum = w4a8.quantize_amax(x2, k0, length, mt)
+    if shape:
+        _step_timeline.mark(f"q.amax {shape}")
+    amax = _full_row_amax(amax)
+    if shape:
+        _step_timeline.mark(f"q.xchg {shape}")
+    return w4a8.quantize_with(x2, k0, length, mt, amax, gsum)
+
+
 def _full_row_amax(amax: torch.Tensor) -> torch.Tensor:
     """The whole row's amax from every rank's piece of it (``amax`` is this
     rank's).
@@ -256,16 +308,12 @@ def _full_row_amax(amax: torch.Tensor) -> torch.Tensor:
     world_size, rank = group.world_size, group.rank
     if world_size == 1:
         return amax
+    if os.environ.get("VLLM_TP_AR_NOOP") == "1":
+        # attribution only: no exchange (the scale is the slice's, not the row's)
+        return amax
     rows = amax.numel()
     assert rows <= _AMAX_EXCHANGE_ROWS, rows
-    key = (world_size, str(amax.device))
-    buf = _AMAX_EXCHANGE.get(key)
-    if buf is None:
-        buf = torch.zeros(
-            _AMAX_EXCHANGE_ROWS, world_size, dtype=torch.float32, device=amax.device
-        )
-        _AMAX_EXCHANGE[key] = buf
-    view = buf[:rows]
+    view = _exchange_buffer(amax.device)[:rows]
     view[:, rank].copy_(amax.reshape(rows))
     if _AMAX_ALL_GATHER:
         # The earlier exchange (tests compare the two): one RCCL all-gather.
@@ -290,13 +338,9 @@ def _kernel_linear(
     if layer.fq4_row_parallel:
         # The reference scale is the full-row amax: pass 1 on this shard, take
         # the maximum over the ranks, then pass 2 with it.
-        amax, gsum = w4a8.quantize_amax(x2, k0, length, mt)
-        if tl:
-            _step_timeline.mark(f"q.amax {shape}")
-        amax = _full_row_amax(amax)
-        if tl:
-            _step_timeline.mark(f"q.xchg {shape}")
-        codes, codes_t, scale, gsum = w4a8.quantize_with(x2, k0, length, mt, amax, gsum)
+        codes, codes_t, scale, gsum = _shard_quantize(
+            x2, k0, length, mt, shape if tl else None
+        )
     else:
         codes, codes_t, scale, gsum = w4a8.quantize(x2, k0, length, mt)
     if tl:

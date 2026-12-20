@@ -46,7 +46,9 @@ struct W4A8QuantParams {
   const float *amax_in;      // sliced mode: the row's global amax [M] (nullptr: compute here)
   int8_t *codes, *codes_t;
   __half *scale;
-  float *amax_out;           // pass 1: the slice's amax [M] (zeroed by the caller)
+  float *amax_out;           // pass 1: the slice's amax, [M] or column amax_col of [M][amax_stride]
+  int amax_stride, amax_col;  // pass 1 publishes into row m's column amax_col of an exchange buffer
+  int amax_cols;              // pass 2: the row's amax is the maximum over amax_cols entries of a row
   int32_t *gsum;             // [G][16 * MT]
   int mt_rows;               // 16 * MT
 };
@@ -164,12 +166,14 @@ __global__ void __launch_bounds__(64) w4a8_quant_amax_kernel(const W4A8QuantPara
   __shared__ uint32_t red[64];
   am = wave_amax(am, red, l);
   // One wavefront a row: its amax is the row's and is stored (the buffer need not be
-  // zeroed). Several: they combine on the bit pattern with an atomic maximum.
+  // zeroed; with an exchange buffer it is this rank's column of row m, the other columns
+  // are left as they are). Several: they combine on the bit pattern with an atomic maximum.
+  float *slot = p.amax_out + (int64_t)m * p.amax_stride + p.amax_col;
   if (l == 0) {
     if (wpr == 1)
-      p.amax_out[m] = __builtin_bit_cast(float, am);
+      *slot = __builtin_bit_cast(float, am);
     else
-      atomicMax((unsigned int *)&p.amax_out[m], am);
+      atomicMax((unsigned int *)slot, am);
   }
   // the group sums (all touched groups, all padded rows) start from zero
   // A partial group at either end of the slice is one: a slice that starts on a group
@@ -182,14 +186,19 @@ __global__ void __launch_bounds__(64) w4a8_quant_amax_kernel(const W4A8QuantPara
 
 // Pass 2: codes in both orders and the group sums (integer atomics, exact in any order) with
 // the scale derived from the row's amax: the local one, or under tensor parallelism the maximum
-// over the ranks' slices.
+// over the ranks' slices -- given as one entry a row, or as the all-reduced row of an exchange
+// buffer (amax_cols > 1: one rank's slice amax in each column; their maximum is the row's).
 __global__ void __launch_bounds__(64) w4a8_quant_kernel(const W4A8QuantParams p, int wpr) {
   const int m = blockIdx.x / wpr, w = blockIdx.x % wpr, l = threadIdx.x;
   const __hip_bfloat16 *row = p.x + (int64_t)m * p.sx;   // x: the slice's first column
   const int np = p.L / 8;
   const int stride = 64 * wpr;
   const int g0 = p.k0 / 256;                                 // the row's first touched group
-  const __half s16 = scale16(p.amax_in[m]);
+  // the row's amax: amax_in[m], or with an exchange buffer the maximum over the
+  // all-reduced columns of its row (the same maximum in every column; NaN wins)
+  uint32_t am = 0u;
+  for (int c = 0; c < p.amax_cols; ++c) am = umax(am, bits_from_f32(p.amax_in[(int64_t)m * p.amax_stride + c]));
+  const __half s16 = scale16(__builtin_bit_cast(float, am));
   if (l == 0 && w == 0 && p.scale) p.scale[m] = s16;
   const float sc = __half2float(s16);
   v4i d[MAXP];

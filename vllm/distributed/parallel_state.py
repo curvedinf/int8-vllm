@@ -879,6 +879,12 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
 
+        if os.environ.get("VLLM_TP_AR_NOOP") == "1":
+            # Attribution only: skip the collective (the outputs are wrong). The
+            # difference from a normal boot is what the all-reduces cost a step,
+            # waiting for the slowest rank included.
+            return input_
+
         # G1 fix (VLLM_TP_AR_FP32=1|gather|car1): 16-bit all-reduces are NOT
         # message-size-invariant on this stack — RCCL selects different
         # algorithms/chunk splits by size and the custom AR switches

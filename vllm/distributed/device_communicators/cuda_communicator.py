@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -26,6 +28,9 @@ from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+
+_AR_WHY = os.environ.get("VLLM_AR_WHY") == "1"
+_AR_WHY_SEEN: set = set()
 
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
 # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
@@ -360,6 +365,24 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def all_reduce(self, input_):
+        if _AR_WHY:
+            # Attribution only (VLLM_AR_WHY=1): one line a call signature a process
+            # -- shape, dtype, whether a graph is being captured, and whether the
+            # custom all-reduce takes the message.
+            ca = self.ca_comm
+            key = (
+                tuple(input_.shape),
+                input_.dtype,
+                bool(torch.cuda.is_current_stream_capturing()),
+                ca is not None and not ca.disabled and ca.should_custom_ar(input_),
+            )
+            if key not in _AR_WHY_SEEN:
+                _AR_WHY_SEEN.add(key)
+                logger.info(
+                    "[ar-why] shape=%s dtype=%s capturing=%s custom_ar=%s (call %d)",
+                    *key,
+                    len(_AR_WHY_SEEN),
+                )
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None

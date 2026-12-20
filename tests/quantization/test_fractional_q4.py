@@ -520,6 +520,88 @@ def test_full_row_amax_exchange_matches_the_gathered_maximum(monkeypatch):
     assert M._full_row_amax(pieces[0]) is pieces[0]
 
 
+def test_shard_quantize_through_the_exchange_is_the_full_row_amax(monkeypatch):
+    """``_shard_quantize`` on a tensor-parallel row shard: four ranks through
+    the real function, the collectives replaced by what they compute. With one
+    wavefront a row (M >= 64) the exchange is pass 1's column of the buffer and
+    one all-reduce; the result is the slice quantized with its row's amax, bit
+    for bit, on that path and on the small-batch one. A first round publishes
+    every rank's column; the all-reduce of the views is checked from the
+    second round on, when they all exist."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
+
+    assert w4a8.available(), str(w4a8.last_error())[-400:]
+    world = 4
+    torch.manual_seed(23)
+    for m, length in ((128, 1024), (64, 4992), (32, 4992), (4, 1024)):
+        full = (
+            (torch.randn(m, world * length) * 10 ** torch.empty(m, 1).uniform_(-2, 2))
+            .to(torch.bfloat16)
+            .cuda()
+        )
+        pieces = [
+            full[:, r * length : (r + 1) * length].float().abs().amax(-1)
+            for r in range(world)
+        ]
+        row_amax = torch.stack(pieces, -1).amax(-1)
+        state = {
+            "group": SimpleNamespace(world_size=world, rank=0),
+            "buffers": {},
+            "views": {},
+        }
+
+        def as_rank(r, state=state, monkeypatch=monkeypatch):
+            state["group"].rank = r
+            state["buffers"].setdefault(r, {})
+            monkeypatch.setattr(M, "_AMAX_EXCHANGE", state["buffers"][r])
+
+        def sum_of_views(view, state=state):
+            state["views"][state["group"].rank] = view.clone()
+            return sum(state["views"][r] for r in sorted(state["views"]))
+
+        monkeypatch.setattr(M, "get_tp_group", lambda state=state: state["group"])
+        monkeypatch.setattr(M, "tensor_model_parallel_all_reduce", sum_of_views)
+        mt = (
+            max(1, (m + 15) // 16)
+            if m > 64
+            else (1 if m <= 16 else 2 if m <= 32 else 4)
+        )
+
+        def run_round(check, length=length, full=full, mt=mt, row_amax=row_amax, m=m):
+            for r in range(world):
+                as_rank(r)
+                k0 = r * length
+                xs = full[:, k0 : k0 + length].contiguous()
+                codes, codes_t, scale, gsum = M._shard_quantize(
+                    xs, k0, length, mt, None
+                )
+                if check:
+                    gsum_ref = torch.zeros_like(gsum)
+                    ref = w4a8.quantize_with(xs, k0, length, mt, row_amax, gsum_ref)
+                    for got, want in zip((codes, codes_t, scale, gsum), ref):
+                        a = (
+                            got.view(torch.int16)
+                            if got.dtype == torch.float16
+                            else got.view(torch.uint8)
+                        )
+                        b = (
+                            want.view(torch.int16)
+                            if want.dtype == torch.float16
+                            else want.view(torch.uint8)
+                        )
+                        assert torch.equal(a, b), (m, length, r)
+
+        run_round(check=False)  # every rank publishes its column
+        run_round(check=True)
+        # each rank's buffer: its own column published, the others never written
+        for r in range(world):
+            assert state["views"][r][:, r].equal(pieces[r])
+            others = [c for c in range(world) if c != r]
+            assert state["views"][r][:, others].eq(0).all()
+
+
 @pytest.mark.parametrize(
     "shape",
     [

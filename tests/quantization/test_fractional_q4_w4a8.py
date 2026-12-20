@@ -296,7 +296,7 @@ def test_quantizer_group_sums_cover_every_touched_group(k0: int, length: int):
         if wpr > 1:
             amax.zero_()
         gsum = torch.full((groups, rows), 12345, dtype=torch.int32, device=x.device)
-        w4a8._ext().act_quant_amax(x, k0, length, amax, gsum, rows, wpr)
+        w4a8._ext().act_quant_amax(x, k0, length, amax, gsum, rows, wpr, 1, 0)
         assert torch.equal(amax, x.float().abs().amax(-1)), (
             "pass 1: the slice's amax a row"
         )
@@ -306,6 +306,65 @@ def test_quantizer_group_sums_cover_every_touched_group(k0: int, length: int):
         codes, codes_t, scale, gsum2 = w4a8.quantize_with(x, k0, length, mt, amax, gsum)
         assert gsum2 is gsum
         check(gsum, codes, m, "two-pass")
+
+
+@pytest.mark.parametrize("m", [64, 128])
+@pytest.mark.parametrize(("k0", "length"), [(0, 1024), (0, 4992), (4992, 4992)])
+def test_quantizer_publishes_its_amax_into_an_exchange_buffer(
+    m: int, k0: int, length: int
+):
+    """The row-amax exchange in two kernels: pass 1 writes this rank's amax
+    into its column of a [M, ranks] buffer and leaves the other columns alone.
+    The all-reduce of the ranks' buffers (each nonzero in its own column only,
+    so the sum is exact) leaves one rank's slice amax in each column, and pass
+    2 takes the row's maximum over them: the codes and the scale are those of
+    the same slice quantized with the row's amax given directly."""
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(13)
+    world = 4
+    rank = (
+        k0 // length
+    )  # this rank's slice is [k0, k0 + length): it publishes into its column
+    full = torch.randn(m, world * length, device="cuda").bfloat16()
+    pieces = [
+        full[:, c * length : (c + 1) * length].float().abs().amax(-1)
+        for c in range(world)
+    ]
+    xs = full[:, k0 : k0 + length].contiguous()
+    mt = (m + 15) // 16
+    buffer = torch.full((m, world), 7.0, dtype=torch.float32, device="cuda")
+    amax, gsum = w4a8.quantize_amax(xs, k0, length, mt, publish=(buffer, rank))
+    assert amax is buffer
+    assert torch.equal(buffer[:, rank], pieces[rank])
+    for c in range(world):
+        if c != rank:
+            assert torch.equal(buffer[:, c], torch.full((m,), 7.0, device="cuda"))
+    # the all-reduce of the ranks' buffers, each with its own column published
+    reduced = torch.zeros_like(buffer)
+    for c in range(world):
+        mine = torch.zeros_like(buffer)
+        mine[:, c] = pieces[c]
+        reduced += mine
+    for c in range(world):
+        assert torch.equal(reduced[:, c], pieces[c])
+    codes, codes_t, scale, gsum2 = w4a8.quantize_with(xs, k0, length, mt, reduced, gsum)
+    assert gsum2 is gsum
+    gsum_ref = torch.zeros_like(gsum)
+    row_amax = torch.stack(pieces, -1).amax(-1)
+    ref = w4a8.quantize_with(xs, k0, length, mt, row_amax, gsum_ref)
+    for got, want in zip((codes, codes_t, scale, gsum2), ref):
+        a = (
+            got.view(torch.int16)
+            if got.dtype == torch.float16
+            else got.view(torch.uint8)
+        )
+        b = (
+            want.view(torch.int16)
+            if want.dtype == torch.float16
+            else want.view(torch.uint8)
+        )
+        assert torch.equal(a, b)
 
 
 @pytest.mark.parametrize("m", [16, 64, 128, 2048])
