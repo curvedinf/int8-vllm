@@ -24,6 +24,7 @@ from vllm.model_executor.layers.residual_int8 import (
     materialize,
 )
 from vllm.triton_utils import tl, triton
+from vllm.utils import step_timeline as _step_timeline
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .qwen3_dflash import (
@@ -32,6 +33,10 @@ from .qwen3_dflash import (
     DFlashQwen3Model,
 )
 from .utils import AutoWeightsLoader, maybe_prefix
+
+# VLLM_STEP_TIMELINE=1: marks between the drafter's sections (nothing runs when off)
+_TL = _step_timeline.enabled()
+
 
 
 @triton.jit
@@ -472,6 +477,8 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if _TL:
+            _step_timeline.mark("d.l_innorm")
         hidden_states, residual = residual_norm(
             self.input_layernorm, hidden_states, residual
         )
@@ -517,11 +524,15 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         ablate = os.environ.get("VLLM_DFLASH_ABLATE", "")
 
         _dbg("layer_in", residual if residual is not None else hidden_states)
+        if _TL:
+            _step_timeline.mark("d.a_conv_prep")
         if "attn_conv" in ablate:
             coefficients = None
         else:
             hidden_states, coefficients = self.attention_conv.prepare(hidden_states)
             _dbg("attn_conv_prep", hidden_states)
+        if _TL:
+            _step_timeline.mark("d.attn")
         if "attn" in ablate:
             hidden_states = torch.zeros_like(hidden_states)
         else:
@@ -529,23 +540,33 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
                 positions=positions, hidden_states=hidden_states
             )
         _dbg("attn_out", hidden_states)
+        if _TL:
+            _step_timeline.mark("d.a_out")
         if coefficients is not None:
             hidden_states = self.attention_conv.finish(hidden_states, coefficients)
             _dbg("attn_conv_fin", hidden_states)
 
+        if _TL:
+            _step_timeline.mark("d.l_norm2")
         hidden_states, residual = residual_norm(
             self.post_attention_layernorm, hidden_states, residual
         )
+        if _TL:
+            _step_timeline.mark("d.m_conv_prep")
         if "mlp_conv" in ablate:
             coefficients = None
         else:
             hidden_states, coefficients = self.mlp_conv.prepare(hidden_states)
             _dbg("mlp_conv_prep", hidden_states)
+        if _TL:
+            _step_timeline.mark("d.mlp")
         if "mlp" in ablate:
             hidden_states = torch.zeros_like(hidden_states)
         else:
             hidden_states = self.mlp(hidden_states)
         _dbg("mlp_out", hidden_states)
+        if _TL:
+            _step_timeline.mark("d.m_conv_fin")
         if coefficients is not None:
             hidden_states = self.mlp_conv.finish(hidden_states, coefficients)
             _dbg("mlp_conv_fin", hidden_states)

@@ -21,7 +21,7 @@ prefix, NS=3, 128 rows per step, per rank:
 
 | section | ms per forward | of which |
 |---|---|---|
-| attention | 92 | the q4 K/V kernel of the 13 global layers is a serial scan per sequence: 7.0 ms per layer-call for one sequence, 9.3 ms for 32 |
+| attention | 92 | the q4 K/V kernel of the 13 global layers: 6.5 ms per layer-call at C32 and 44k (64 K/V splits per sequence, as served); issue-bound, ~6.8 32-token tiles per microsecond per rank under load |
 | the five GEMM sections | 126 | ~70 ms of GEMM kernels, the rest quantizers and collectives |
 | qk-norm and RoPE | 8 | |
 | norms and residual adds | 14 | |
@@ -112,13 +112,15 @@ single layer's weights do not fit one GPU, which is not the case for anything se
 | custom one-shot all-gather and reduce-scatter on ROCm | enabled (the platform gate); 4-7x faster than RCCL at the decode shapes; exact. Adopted: it changes nothing in this recipe's default path and removes the RCCL fallback wherever a model all-gathers or reduce-scatters |
 | whole-model replicas (DP4 x TP1) | not measured for this model: each GPU would hold all 16 GiB of weights and stream them every step (68 ms at the 250 GB/s the streaming kernel reaches today), against 8 ms of collectives at TP4. The lever exists (`LAYOUT=dp4`, `tp2dp2`) for models where it is right |
 
-The conclusion for glimmer15: keep TP4. Its step is bound by the attention scan (92 ms),
+The conclusion for glimmer15: keep TP4. Its step is bound by the attention kernel (92 ms),
 the GEMM kernels (~70 ms) and the drafter (35 ms), none of which a different split of the
-weights changes. The largest lever found on the way is not a split: with K/V split across
-programs (the kernel's 3D mode, off below 256 sequences) the q4 attention takes 490 us per
-layer-call for one sequence at 44k instead of 7.0 ms, and 6.5 ms instead of 9.3 ms for 32.
-It changes the softmax's summation order like the 64-token tile does (3e-3 of the maximum
-per call), so it takes the three-number judgement before it can be a default.
+weights changes. The largest lever found on the way is not a split: the q4 attention
+kernel's tile loop (1,439 instructions per wavefront per 32-token tile, 40 of them MFMA)
+holds it at about 6.8 tiles per microsecond per rank under load. Its 64 K/V splits are
+already on in serving (the backend's 3D mode), pipelining the loop is 15, 21 and 24% slower
+(`num_stages` 2, 3, 4), and
+a shared-prefix pass would not reduce the tile visits, since each program already applies
+one K/V tile to 32 rows.
 
 ## 5. How to architect a new model's split
 

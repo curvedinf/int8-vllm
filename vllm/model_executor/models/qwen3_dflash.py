@@ -80,6 +80,11 @@ from .utils import (
 
 logger = init_logger(__name__)
 
+from vllm.utils import step_timeline as _step_timeline  # noqa: E402
+
+# VLLM_STEP_TIMELINE=1: marks between the drafter's sections (nothing runs when off)
+_TL = _step_timeline.enabled()
+
 
 _SLIDING_ATTENTION = "sliding_attention"
 
@@ -346,6 +351,8 @@ class DFlashQwen3Attention(nn.Module):
         computes attention for the query tokens only.
         See also: precompute_and_store_context_kv"""
         qkv, _ = self.qkv_proj(materialize(hidden_states))
+        if _TL:
+            _step_timeline.mark("d.a_qkv")
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # Per-head RMSNorm
@@ -356,8 +363,12 @@ class DFlashQwen3Attention(nn.Module):
         k = self.k_norm(
             k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
         ).view(k_shape)
+        if _TL:
+            _step_timeline.mark("d.a_norm")
 
         q, k = self.rotary_emb(positions, q, k)
+        if _TL:
+            _step_timeline.mark("d.a_rope")
 
         _rd = os.environ.get("VLLM_SPEC_DEBUG_TENSORS")
         if _rd and not torch.cuda.is_current_stream_capturing():
@@ -386,6 +397,8 @@ class DFlashQwen3Attention(nn.Module):
             attn_output = torch.zeros_like(q)
         else:
             attn_output = self.attn(q, k, v)
+        if _TL:
+            _step_timeline.mark("d.a_kernel")
         if os.environ.get("VLLM_SPEC_DEBUG_DUMP") and not (
             torch.cuda.is_current_stream_capturing()
         ):
@@ -406,6 +419,8 @@ class DFlashQwen3Attention(nn.Module):
 
             return projection(self.o_proj, attn_output, attention=True)
         output, _ = self.o_proj(attn_output)
+        if _TL:
+            _step_timeline.mark("d.a_o")
         return output
 
 
@@ -499,18 +514,26 @@ class DFlashQwen3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if _TL:
+            _step_timeline.mark("d.norm1")
         hidden_states, residual = residual_norm(
             self.input_layernorm, hidden_states, residual
         )
 
+        if _TL:
+            _step_timeline.mark("d.attn")
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
         )
 
+        if _TL:
+            _step_timeline.mark("d.norm2")
         hidden_states, residual = residual_norm(
             self.post_attention_layernorm, hidden_states, residual
         )
+        if _TL:
+            _step_timeline.mark("d.mlp")
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
@@ -1053,6 +1076,8 @@ class DFlashQwen3Model(nn.Module):
                 torch.save(input_ids.detach().cpu(), f"{_dump_dir}/R{_n}_query_ids.pt")
                 torch.save(positions.detach().cpu(), f"{_dump_dir}/R{_n}_query_pos.pt")
 
+        if _TL:
+            _step_timeline.mark("d.embed")
         residual = None
         for layer_idx, layer in enumerate(self.layers):
             hidden_states, residual = layer(
@@ -1079,6 +1104,8 @@ class DFlashQwen3Model(nn.Module):
                     f"row1[:4]={hs8[1, :4].cpu().tolist()}",
                     flush=True,
                 )
+        if _TL:
+            _step_timeline.mark("d.final_norm")
         hidden_states = final_norm(self.norm, hidden_states, residual)
         if os.environ.get("VLLM_DFLASH_AUDIT"):
             from vllm import quant_audit_recorder as _qa

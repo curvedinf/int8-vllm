@@ -297,15 +297,77 @@ Remaining, in order:
    layer-call for one sequence at 44k), GEMM kernels ~70, drafter 35, norms+RoPE 22,
    quantizers ~14 now, collectives 8. The weight split is not a lever
    (docs/gfx908_tp_layout_report.md: TP4 kept). Levers, largest first:
-   a. K/V split across programs for the q4 attention below 256 sequences: 7.0 ->
-     0.3-0.5 ms a layer-call for one sequence, 9.3 -> 6.5 ms for 32. Needs the
-        three-number judgement (it rescales the online softmax as TILE 64 does).
-   b. The tile GEMM's stage loop: ~3,690 cycles a stage for 2,048 of MFMA issue;
-        each k-step pays the LDS latency once (an MFMA holds the wavefront 64
-        cycles). A compiler-barrier prefetch is written, untested
-        (agents/tmp/glimmer15/tileisa/w4a8_tile_timed.hip, PREFETCH2; the C++
-        harnesses there time a block's stages in core cycles: var_* binaries).
-   c. The drafter: 35 ms a step (its own graph; not yet looked inside).
+   a. The q4 attention kernel itself. CORRECTION 2026-12-20: its 64 K/V splits are
+        already on in serving (the 3D mode is for num_seqs <= 256, q rows <= 256);
+        the "off below 256 sequences" note read the condition backwards. Under load
+        the kernel sits at ~6.8 32-token tiles per microsecond per rank whether 64
+        or 2,048 programs run (6.5 ms a layer-call at C32/44k); num_stages 2/3/4 are
+        15/21/24% slower (re-measured 2026-12-20, attn_stages.py with the knob
+        monkeypatched); the full-tile loop is 1,439 instr per wavefront per tile,
+        40 MFMA (address arithmetic for per-token gathered loads, nibble unpacking).
+        A shared-prefix pass would not cut tile visits (each program already applies
+        a tile to 32 rows). FLOOR: with 16 valid rows the dots are v_mfma_f32_16x16x8bf16
+        (gfx908 has no 16x16x16 bf16; clang has no bf16 MFMA builtins for gfx908 -> inline
+        asm), 2,048 MACs per 64-cycle slot: 64 MFMA a tile visit, 352,000 visits a
+        layer-call at C32/44k = 2.7 ms. Today's 6.5 is 40% of that; a HIP kernel can
+        realistically take ~45 ms off the step, not 65. gfx908 has ONLY this BF16 MFMA (no
+        16x16x16, no 32x32x8 bf16: the assembler rejects them), so BF16 = 128 MACs/cycle/CU
+        = 34.6 TFLOP/s at 1.131 GHz, a quarter of int8; prefill attention floor 2.5 ms a
+        layer-call. The W4A16 linears with their measured tiles run at 26-53% of that, so a
+        HIP W4A16 GEMM is worth under 5 ms a step (low priority). For bit-identity with the Triton
+        kernel the only order-sensitive op is tl.sum(P, axis=1) (the row sum of 32 exp
+        terms); everything else (dequant fma + bf16 round, exp -> v_exp_f32(x*log2e),
+        the MFMA chains, L*alpha+l_j) is instruction-for-instruction reproducible.
+        USER DIRECTIVE 2026-12-20: the rewrite is to be done in FlyDSL, not HIP
+        (agents/skills/activated/write-flydsl-kernel). HIP notes, for the record: clang has
+        no gfx908 bf16 MFMA builtin, and inline asm with the "a" accVGPR constraint gave
+        internally inconsistent results (wait-state hazards around chained MFMAs), so the
+        HIP layout probe was dropped (it had been benchmarks/kernels/mi100_q4_attn/). One
+        clean observation from a single padded MFMA: C slot = r % 4 with the row group in
+        lane bits 4-5. Triton's own form, from its cached ISA: `v_mfma_f32_16x16x8bf16
+        a[d:d+3], vA, vB, a[c:c+3]`, bf16 rounding by truncation (v_lshrrev 16 + v_perm),
+        exp as v_exp_f32(x * log2e), 40 MFMA per wavefront per 32-token tile (160 a tile
+        visit against the 64 the arithmetic needs: the column waste a rewrite removes).
+        Measured with
+        agents/tmp/glimmer15/attn_scaling.py, attn_stages.py, attn_occ.py (249
+        regs, 4 warps, 1 program per CU), isa_blocks.py on the Triton cache ISA.
+   a2. Two more closed with data: the weight-streaming GEMM in two 64-row halves
+        instead of the tile kernel at M=128 (gate_up: 873 vs 477 us; no), and a
+        compiler-barrier prefetch of the tile GEMM's LDS operands (stage 3,680 ->
+        3,521-3,549 cycles: 4%).
+   b. The tile GEMM's stage (2026-12-20): an int8 32x32x8 MFMA holds its SIMD 64.7
+        cycles however many are in flight (mfma_rate/rate.hip; 507 MACs/cycle/CU peak,
+        138.9 TOPS at 1.131 GHz), so the floor is 2,048 and the stage is ~3,570. Eight
+        clocks a stage (tileisa/tile_probe.hip): k-steps at the floor; stores ~430, load
+        issue ~510, barrier ~650. CLOSED, each bit-identical on every shape: LDS swizzle
+        (0.97x), 8 wavefronts two per SIMD (0.76-1.09x), ring barrier without vmcnt(0)
+        (0.98-0.99x, 0.69x at M=128). The bound is the load pattern: 5.6 B/cycle/CU at 64 B
+        a row a round, 7.3 at 128 B (mfma_rate/scatter_rounds.hip); a stage needs 7.8.
+        CLOSED 2026-12-20: pair loads (two stages share each row's 128-B block; four
+        register sets indexed (stage - first) & 3; loop unrolled over two groups;
+        tileisa/w4a8_tile_pair.hip, A/B w4a8_pair_ab.hip) are bit-identical on the large
+        shapes (the K=1664 slices with a half group at both ends still differ) and slower
+        everywhere: 0.90-0.92x at M=512-8192, 0.60x at M=128, 256 regs. Not adopted; the
+        microbench's per-round gain does not carry into the kernel. The stage's ~1,500
+        cycles outside the k-steps stand after four closed ideas. Next GEMM lever: a taller
+        M tile (fewer bytes per MAC), prefill only.
+   c. The drafter (timeline 2026-12-20, C32, 36.4 ms in pieces): combine_hidden_states
+        (fc, W4A16 [128x33280]@[33280x6656]) 6.1; draft attention 10.2 (5 layers: the
+        AITER windowed kernel is only 0.36 ms a layer; the rest is qkv/o W4A16 + norm +
+        RoPE: see the finer marks below); MLP 9.3;
+        candidates 4.0; conv prepare + norms 2.9; ctx K/V 2.0. 19 of the 36 ms are W4A16
+        linears at 2-18 TFLOP/s. DONE: measured gemm_w4_zpf16 tiles per shape and M range
+        in fractional_q4/methods.py (_W4A16_TILES; every valid tile bit-identical, 256/256
+        configs x shapes x M 16-256): drafter GEMMs 22.4 -> 12.9 ms at C32, 14.4 -> 8.3 at
+        C12. Served A/B: logs/glimmer15-pass/w4a16tiles; timeline (steptl5): drafter graph
+        36.4 -> 33.2 ms in pieces, combine 6.13 -> 3.53. Finer marks show, per draft layer:
+        qkv_proj 331 us, q/k norms 123, RoPE 123, the attention call 840 (the AITER windowed
+        kernel is 360 standalone at the same shape), o_proj 584 (about 130 of GEMM: the rest
+        looks like an RCCL all-reduce, ~390, where the custom one is 65 -- check whether the
+        drafter's o_proj output buffer is registered with the custom all-reduce). MLP is
+        1.9 ms a layer. Open: those two (~4 ms a step together). A HIP W4A16 GEMM is low
+        priority (the tiles already run at 26-53% of the BF16 peak).
+        (bf16 MFMA, ~8 ms more), the remaining ~1 ms a layer inside the draft attention.
    d. Prefill: 97 ms of a 2048-token chunk are two 26 MiB all-reduces per layer at
         the fabric's rate; fewer K-sharded linears is the only lever there.
 2. The all-gather and reduce-scatter one-shot kernels are capped at 2 MiB and

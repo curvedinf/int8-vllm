@@ -472,21 +472,65 @@ are in `docs/gfx908_tp_layout_report.md`), W1 C32 at 44k, per rank:
 | the drafter (its own graph) | 35 | |
 | the sampler | 5-7 | estimated from its kernels' times |
 
-With K/V split across programs (the kernel's 3D mode, off below 256 sequences) the q4
-attention takes 490 us per layer-call for one sequence at 44k (16 splits) and 276 us
-(64 splits), and 6.5 ms instead of 9.3 ms for 32: the largest lever left in the step. It
-moves the softmax's summation order as the 64-token tile does (3e-3 of the maximum per
-call), so it takes the three-number judgement before it can be a default.
+The q4 attention already runs with 64 K/V splits per sequence (the backend's 3D mode,
+one program per split, for decode and verify batches). A single program scans 44k tokens
+in 7.0 ms; as served at C32 and 44k it is 6.5-6.7 ms per layer-call whether a sequence
+has 16 or 64 splits, and software pipelining of its tile loop (`num_stages` 2, 3, 4) is
+15, 21 and 24% slower (`agents/tmp/glimmer15/attn_stages.py`). Its full-tile loop is
+1,439 instructions per wavefront per 32-token tile, 40 of them MFMA: address arithmetic
+for the per-token gathered loads and nibble unpacking.
 
-The tile GEMM at M = 128 is not bound by arithmetic either: a block spends about 3,690
-cycles a stage at every occupancy for 32 MFMAs that need 2,048 issue cycles, 270 of them in
-the stage barrier. Each k-step's LDS operand reads are issued just before its MFMAs, and
-since an MFMA holds the wavefront for its 64 cycles, the LDS latency is paid once per
-k-step. (A variant without the global loads runs a stage in 856 cycles, but the compiler
-had removed its MFMAs with the loop-invariant inputs: it is the loop without MFMA, not a
-floor.) A source-level one-step prefetch was sunk back by the compiler (no change); pinning
-it with a compiler barrier is written and untested (`agents/tmp/glimmer15/tileisa`,
-PREFETCH2).
+The floor for these dots is higher than it looks. gfx908 has exactly one BF16 MFMA,
+`v_mfma_f32_16x16x8bf16`: 2,048 MACs in the same 64-cycle SIMD slot that the int8 MFMA
+needs for 8,192, a quarter of the int8 rate (128 MACs/cycle/CU; the 32x32x8 BF16 shape
+arrives with gfx90a). A decode program's 16 valid rows cost nothing extra then, but a tile
+visit is 64 such MFMAs, and a layer-call at C32 and 44k is 352,000 visits (32 sequences x
+8 heads x 1,375 K/V tiles): 3.0M cycles per rank, 2.7 ms. The kernel's 6.5 ms is 40% of
+that floor; a kernel near 80% of it would make the 13 global layers about 45 ms of the
+step instead of 92. In prefill the same MFMA puts the floor at 2.5 ms per layer-call for
+a 2048-token chunk at 40k, and the kernel is about 10x off it. A kernel
+that computes a tile's addresses once and unpacks nibbles in packed form is the lever;
+it is the largest one left in the step. Computing a shared prefix once for all rows would
+not help: each program already applies one K/V tile to its rows, so the number of tile
+visits would be the same.
+
+The tile GEMM at M = 128 and up is not bound by arithmetic either. An int8 `32x32x8` MFMA
+holds its SIMD's matrix unit for 64.7 cycles whether it is alone or one of 64 in flight
+(`agents/tmp/glimmer15/mfma_rate/rate.hip`: one wavefront 125 MACs/cycle/CU, four 507;
+138.9 TOPS on this card at the 1.131 GHz it holds under load), so a stage's floor is
+128 MFMA x 64 = 2,048 cycles. The stage takes about 3,570. Eight clocks per stage in one
+thread (`tileisa/tile_probe.hip`) place the difference. The eight k-steps run in about
+1,700-2,000 cycles, which is the floor. The ~1,500 cycles outside them are the ring stores
+of the next stage (~430: the stores wait there, most likely for the global data loaded two
+stages earlier), the issue of five global loads (~510: about 100 instructions of 64-bit
+address arithmetic and bounds branches) and the stage barrier (~650: `__syncthreads()`
+waits there for all of the wavefront's outstanding loads, this stage's included).
+
+Three fixes that follow from those readings were built and measured, each bit for bit
+with the committed kernel on every shape: an LDS swizzle that removes a four-way store
+conflict on paper (0.97x: the stores were not conflicted), eight wavefronts with two per
+SIMD so that one's waits fall under the other's queued MFMAs (0.76-1.09x: a SIMD
+serializes its wavefronts' other work with their MFMA time), and a barrier that waits only
+for LDS (0.98-0.99x on the large shapes, 0.69x at M = 128). The loads have two stages to
+land; none of those waits is the memory latency by itself.
+
+What limits the stage is the load pattern's bandwidth. A wavefront reading its 32 rows'
+next chunk, rows 3.3-6.7 KB apart, delivers 5.6 B/cycle/CU at 64 bytes a row per round
+with 120 blocks resident (7.7 at 78 blocks, 8.6 with one), 7.3 B/cycle/CU at 128 bytes a
+row and 6.0 at 256 (`mfma_rate/scatter_rounds.hip`). The stage needs its 16 KB of tiles
+in 2,048 cycles to be MFMA-bound: 7.8 B/cycle/CU. Two consecutive stages (an even one and
+the odd one after it) read the same 128-byte block of every weight row and the same 128
+bytes of every activation row, so the kernel was rebuilt to fetch a pair in one round
+(four register sets, loads on the odd stage; `tileisa/w4a8_tile_pair.hip`): bit for bit
+on the large shapes and slower everywhere, 0.90-0.92x at M = 512-8192 and 0.60x at M = 128
+(256 registers against 201). The microbenchmark's gain per round does not carry into a
+kernel whose loads already overlap its k-steps. So the stage's ~1,500 cycles outside the
+k-steps survive an LDS swizzle, eight wavefronts, an LDS-only barrier and pair loads; they
+are what this load pattern costs at 64 bytes a row, and the next lever for the GEMM is a
+taller M tile (fewer bytes per MAC), which only prefill can use. A prefetch of each
+k-step's LDS operands pinned with a compiler barrier (PREFETCH2) gains 4%.
+(An earlier ablation read a variant without global loads as an 841-cycle stage; it does
+not agree with the MFMA rate and is not used.)
 
 ## What this means for the targets
 
@@ -506,9 +550,14 @@ and the quantizer):
 | W1 C12, shared 22k prefix: decode / step | **221-239 tok/s** / 0.14-0.16 s | 159-188 / 0.23-0.26 s |
 | W1 C12 request time p50, TTFT p50 | 14-15 s, 1.1-1.2 s | 19-21 s, 1.4-1.6 s |
 | W2 C12, cold 2k prompts: decode / tokens per step | 298-321 tok/s / 3.2 | 330-354 / 4.6 |
+| With the drafter's measured W4A16 tiles (2026-12-20): W1 C32 decode / step | 268-323 tok/s / 0.254-0.284 s | |
+| W1 C12 decode / step | 233-249 / 0.136-0.151 s | |
 
 Before the attention kernel the NS=3 column read 218-238 and 188-207 tok/s and W2 274-300;
-with it and the eager norm 252-284 and 205-225; with the fused norm 248-271 and 224-249.
+with it and the eager norm 252-284 and 205-225; with the fused norm 248-271 and 224-249;
+with the drafter's tiles the step is 5-6 ms shorter in every repeat pair (C32 253.5 /
+271.3 / 283.5 ms against 258.7 / 276.9 / 289.3; C12 136.3 / 143.8 / 150.5 against 142 /
+151 / 160) and the drafter's graph 36.4 -> 33.2 ms in the timeline, bit-identical output.
 Tokens per step move between boots with the sampled outputs; the step times are the
 comparable figures.
 
@@ -521,11 +570,11 @@ flags any NS below 15; it was written for changes that hurt the drafter, which t
 - **Decode at 40k x C32 is 262-311 tok/s at NS=3: a 0.26-0.29 s step.** The forward graph is
   ~220 ms: attention 92 (a serial scan per sequence), the GEMM kernels ~70, quantizers ~20,
   the norms and RoPE ~22, the collectives 8; the drafter's graph 35 and the sampler 5-7
-  outside it. The q4 attention on the 13 global layers costs 7.0 ms per layer-call for one
-  sequence at 44k and no less for 32: each sequence is one program scanning 44k tokens,
-  bound by its loads. K/V split across programs cuts it to 0.3-0.5 ms for one sequence and
-  6.5 ms for 32. Next there: the tile GEMM's stage loop (each k-step pays the LDS latency
-  once; ~3,690 cycles a stage for 2,048 of MFMA issue) and the drafter's 35 ms.
+  outside it. The q4 attention on the 13 global layers is 6.5 ms per layer-call at C32 and
+  44k with its 64 K/V splits, 40% of the 2.7 ms its `16x16x8` BF16 MFMAs need; the tile
+  GEMM runs a stage in ~3,570 cycles for 2,048 of MFMA time, bounded by its scattered
+  loads; the drafter's graph is 36 ms, 19 of them W4A16 linears that ran at 2-18 TFLOP/s.
+  Next there: those three.
 - **Decode at short context is bounded by the step, not by acceptance.** Without the drafter a
   step is 37 ms for one stream and 76 ms at C32 (422 tok/s on predictable text), after the
   row-amax exchange. A 1000 tok/s aggregate at C32 needs a 32 ms step at 1 token per stream, or
@@ -534,11 +583,14 @@ flags any NS below 15; it was written for changes that hurt the drafter, which t
   kernels and four collectives per layer take another ~30 ms.
 - **Prefill is 1418-1631 tok/s single-stream**, against a GEMM-bound rate of 3.4k tok/s (51.2
   GFLOP per token over four cards at the tile kernel's measured 43.6 TOPS each) and a raw
-  int8 MFMA ceiling of 7.3k tok/s at the sustained 94 TOPS per card. 10k tok/s is above the
-  raw rate. Of the gap to 3.4k, 97 ms of a 2048-token chunk are the two 26 MiB all-reduces
-  per layer at the fabric's rate (85 GB/s: only fewer bytes can cut them;
-  `docs/gfx908_tp_layout_report.md`), the norms 134 ms and both attention kernels 361 + 43
-  ms; the rest is still unattributed.
+  int8 MFMA ceiling of 10.9k tok/s at the 139 TOPS per card measured on 2026-12-20 (the
+  earlier 94 TOPS figure is superseded). 10k tok/s would need the GEMMs above 90% of the
+  raw rate with nothing else in the chunk: not a target this hardware serves; about 4-5k is
+  the room (the GEMM at ~70% of its rate, the attention kernel near its floor). Of the gap
+  to 3.4k, 97 ms of a 2048-token chunk are the two 26 MiB all-reduces per layer at the
+  fabric's rate (85 GB/s: only fewer bytes can cut them; `docs/gfx908_tp_layout_report.md`),
+  the norms 134 ms and the q4 attention kernel, which in prefill runs about 10x off the
+  BF16 MFMA rate; the rest is still unattributed.
 
 The linear kernels are the fastest known for their shapes on this card and the numerics are
 Meta's; the remaining work is in the step around them: the q4 attention's serial scan per

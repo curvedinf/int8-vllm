@@ -414,6 +414,10 @@ class DFlash2Speculator(DFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
+        from vllm.utils import step_timeline as _TL  # noqa: PLC0415
+
+        if _TL.enabled():
+            _TL.mark("d.model")
         last_hidden_states = self._run_model(
             num_tokens_padded,
             attn_metadata,
@@ -421,6 +425,8 @@ class DFlash2Speculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
+        if _TL.enabled():
+            _TL.mark("d.candidates")
         num_sample = num_reqs * self.num_speculative_steps
         hidden_states = last_hidden_states[self.sample_indices[:num_sample]].view(
             num_reqs, self.num_speculative_steps, -1
@@ -476,7 +482,11 @@ class DFlash2Speculator(DFlashSpeculator):
                 f"anchor[:4]={anchor_token_ids[:n].view(-1)[:4].cpu().tolist() if anchor_token_ids.numel() else 'none'}",
                 flush=True,
             )
+        if _TL.enabled():
+            _TL.mark("d.score")
         scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+        if _TL.enabled():
+            _TL.mark("d.sample")
         # Degenerate (ultra-peaked) distributions can NaN the selector scores;
         # NaN poisons both the walk (index runs past the candidate row) and
         # the cached draft logits the rejection sampler reads (a NaN lse turns

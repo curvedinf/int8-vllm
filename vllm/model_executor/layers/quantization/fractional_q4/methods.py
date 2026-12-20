@@ -127,6 +127,73 @@ def _eager_linear(
     return torch.cat(out, dim=-1)
 
 
+# gemm_w4_zpf16 tiles measured on gfx908 for the DFlash-2 drafter's linears (TP4
+# shards) at the decode batch sizes: M is requests x (draft + 1) tokens, 48 at C12
+# and 128 at C32.
+# The kernel's shape default picks BLOCK_K 32-64 after its LDS fit; these tiles are
+# 1.1-1.7x faster on these shapes (per step: drafter GEMMs 22.4 -> 12.9 ms at C32 and
+# 14.4 -> 8.3 ms at C12). The kernel accumulates along K in the same order for every
+# tile, so each tile's output is the default's bit for bit (checked on every tile that
+# is valid for the shard, every shape, M in 16-256). A tile that does not divide the
+# shard length or sit inside a group is not offered (down_proj's shard of 4992 codes
+# rules out BLOCK_K 256).
+# Per layer: (M bound, (BLOCK_M, BLOCK_N, BLOCK_K, warps, stages) or None for the
+# kernel's default), first matching bound wins. At 16 rows and fewer and in prefill
+# (M > 128) the kernel's default was the fastest, so those keep it.
+_W4A16_TILES: dict[str, tuple[tuple[int, tuple | None], ...]] = {
+    "fc": (
+        (16, None),
+        (64, (64, 64, 64, 4, 2)),
+        (128, (64, 128, 128, 8, 3)),
+    ),
+    "qkv_proj": (
+        (16, None),
+        (64, (64, 32, 64, 4, 4)),
+        (128, (64, 32, 128, 4, 3)),
+    ),
+    "o_proj": ((64, None), (128, (64, 128, 256, 8, 2))),
+    "gate_up_proj": ((16, None), (64, (64, 32, 128, 4, 2)), (128, None)),
+    "down_proj": (
+        (16, None),
+        (64, (64, 64, 128, 4, 2)),
+        (128, (64, 128, 128, 8, 2)),
+    ),
+    "ctx_kv_proj": ((64, None), (128, (64, 32, 256, 4, 4))),
+}
+
+# (weight rows, this rank's K slice) -> the layer
+_W4A16_SHAPES: dict[tuple[int, int], str] = {
+    (6656, 33280): "fc",
+    (1536, 6656): "qkv_proj",
+    (6656, 1024): "o_proj",
+    (9984, 6656): "gate_up_proj",
+    (6656, 4992): "down_proj",
+    (512, 6656): "ctx_kv_proj",
+}
+
+_W4A16_TILE_KEYS = (
+    "BLOCK_SIZE_M",
+    "BLOCK_SIZE_N",
+    "BLOCK_SIZE_K",
+    "num_warps",
+    "num_stages",
+)
+
+
+def _w4a16_tile(layer, m: int) -> dict | None:
+    """The measured gemm_w4_zpf16 tile at m rows, or None for the kernel's own."""
+    name = _W4A16_SHAPES.get((layer.weight_packed.shape[0], layer.fq4_k))
+    for bound, tile in _W4A16_TILES.get(name, ()):
+        if m > bound:
+            continue
+        if tile is None:
+            return None
+        config = dict(zip(_W4A16_TILE_KEYS, tile, strict=True))
+        config.update(GROUP_SIZE_M=1, waves_per_eu=0, matrix_instr_nonkdim=16, kpack=1)
+        return config
+    return None
+
+
 def _gemm(x: torch.Tensor, layer, fmt: str, bias: torch.Tensor | None) -> torch.Tensor:
     k = _kernels()
     if fmt == "fractional":
@@ -138,6 +205,7 @@ def _gemm(x: torch.Tensor, layer, fmt: str, bias: torch.Tensor | None) -> torch.
             bias=bias,
             k_offset=layer.fq4_k_offset,
             group_size=GROUP_SIZES[fmt],
+            config=_w4a16_tile(layer, x.shape[0]),
         )
     if fmt == "affine":
         return k.gemm_w4_affine(

@@ -208,13 +208,21 @@ class DFlashSpeculator(DraftModelSpeculator):
         """The FULL graph's context step: combine the staged target hidden
         states, publish the context anchor and store the context K/V."""
         num_context = self._num_graph_context_tokens(num_reqs)
+        from vllm.utils import step_timeline as _TL  # noqa: PLC0415
+
+        if _TL.enabled():
+            _TL.mark("d.combine")
         if self._aux_staging is not None:
             self.hidden_states[:num_context].copy_(
                 self.model.combine_hidden_states(self._aux_staging[:num_context])
             )
+        if _TL.enabled():
+            _TL.mark("d.anchor")
         self.prepare_context_anchor(
             num_reqs, self.target_input_buffers.query_start_loc, self._num_rejected
         )
+        if _TL.enabled():
+            _TL.mark("d.ctx_kv")
         self._precompute_context_kv(0, num_context)
         # Recorded in the FULL graph so replays skip the eager metadata build.
         if attn_metadata is not None and self.supports_decode_metadata_update:
