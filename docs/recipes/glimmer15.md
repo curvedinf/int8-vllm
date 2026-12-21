@@ -51,10 +51,12 @@ tokens of cache per rank, 8.6x the 1M context).
 checkpoint's stack the kernel trace wedges the workers at the first traced
 dispatch, so it is not a working profiler here (see the report for the
 instruments that do work). `VLLM_PREFILL_TIMELINE=1` records a HIP event at
-every mark of an eager (prefill) forward and logs each forward's sections
-with their GPU and host times; outside a graph an event reads back on this
-stack, so this one works. It is a diagnostic: a report synchronizes the
-forward it describes.
+every mark of an eager (prefill) forward and logs each forward's sections,
+from the model's start to the next forward's, with their GPU and host times;
+`VLLM_PREFILL_TIMELINE_ARM_FILE=<path>` arms the reports while the file
+exists (the server's start-up runs are forwards with many marks too). Outside
+a graph an event reads back on this stack, so this one works. It is a
+diagnostic: a report synchronizes the forward it describes.
 
 ## Use
 

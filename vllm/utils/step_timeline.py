@@ -75,10 +75,13 @@ def mark(name: str) -> None:
 # VLLM_PREFILL_TIMELINE=1: the GPU time of every section of an eager (prefill)
 # forward.  Outside a graph an event can be recorded and read back on this
 # stack, so each mark records one and the forward's sections are the gaps
-# between consecutive events.  A report costs a synchronize a forward: a
-# diagnostic, not a serving mode.
+# between consecutive events, from the model's ``start`` mark to the next
+# forward's.  Only forwards of many marks are reported (prefill chunks), and
+# while VLLM_PREFILL_TIMELINE_ARM_FILE names an existing file if it is set.
+# A report costs a synchronize a forward: a diagnostic, not a serving mode.
 _eager_events: list = []
 _eager_reports = 0
+arm_file = os.environ.get("VLLM_PREFILL_TIMELINE_ARM_FILE")
 
 
 def _eager() -> bool:
@@ -86,20 +89,35 @@ def _eager() -> bool:
 
 
 def _eager_mark(name: str) -> None:
-    global _eager_reports
+    global _eager_reports, _eager_events
     import time
 
     if torch.cuda.is_current_stream_capturing():
         return
     ev = torch.cuda.Event(enable_timing=True)
     ev.record()
+    # a forward runs from the model's ``start`` mark to the next forward's: what follows
+    # lm_head (the sampler, the drafter) closes the forward before it. Only a forward
+    # with many marks (a prefill chunk: about 1,300) is reported; the decode steps and
+    # the start-up runs, with about 120, are dropped at their next ``start``.
+    if name == "start":
+        whole = _eager_events
+        _eager_events = []
+        # VLLM_PREFILL_TIMELINE_ARM_FILE: while this file exists and not otherwise. The
+        # server's own start-up runs are forwards with many marks too.
+        armed = arm_file is None or os.path.exists(arm_file)
+        if armed and len(whole) > int(
+            os.environ.get("VLLM_PREFILL_TIMELINE_MIN_MARKS", "600")
+        ):
+            _eager_reports += 1
+            if _eager_reports <= int(
+                os.environ.get("VLLM_PREFILL_TIMELINE_REPORTS", "40")
+            ):
+                _report(whole + [(name, ev, time.perf_counter())], _eager_reports)
     _eager_events.append((name, ev, time.perf_counter()))
-    if name != "lm_head" or len(_eager_events) < 100:
-        return
-    _eager_reports += 1
-    if _eager_reports > int(os.environ.get("VLLM_PREFILL_TIMELINE_REPORTS", "40")):
-        _eager_events.clear()
-        return
+
+
+def _report(_eager_events, index):
     torch.cuda.synchronize()
     gpu = {}
     cpu = {}
@@ -110,14 +128,13 @@ def _eager_mark(name: str) -> None:
     wall = (_eager_events[-1][2] - _eager_events[0][2]) * 1e3
     parts = sorted(gpu.items(), key=lambda kv: -kv[1])
     print(
-        f"[prefill-timeline] forward {_eager_reports}: {whole:.1f} ms of GPU time over "
+        f"[prefill-timeline] forward {index}: {whole:.1f} ms of GPU time over "
         f"{len(_eager_events)} marks ({wall:.1f} ms of host wall); sections (gpu ms / "
         "host ms between the marks): "
         + ", ".join(f"{n} {t:.1f}/{cpu[n]:.1f}" for n, t in parts[:28])
         + f"; rest {sum(t for _, t in parts[28:]):.1f}",
         flush=True,
     )
-    _eager_events.clear()
 
 
 class Pieces:

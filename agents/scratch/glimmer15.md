@@ -688,10 +688,48 @@ Traps (each cost a debugging round):
   1801/1722/1619, 1750/1680/1562): an A/B inside that is noise; want two boots a side, or the
   timeline's sections.
 
-Left for prefill, in order of size: card 2's clock (user's); the all-reduce's bytes (a BF16
-2-stage custom kernel at the fabric's rate would take 0.8 ms against the 1.9 ms a call of the
-fp32 path: ~9% of a chunk; four attempts in HIP did not reach it, the kernel is not byte-bound
-at this size and more threads made it slower); the attention kernels (the q4 kernel's staging
-and softmax are 53% of its time and additive; the sliding-window layers' AITER kernel is ~1 ms a
-layer-call: ~3% of a chunk); the sampler and drafter's 5%; an uneven sharding of the MLP
-columns off card 2 (~3%, every shard would need a size a rank).
+After the all-reduce change, the same chunk at 36k with the tool as it is now (from the model's
+`start` mark, armed by `VLLM_PREFILL_TIMELINE_ARM_FILE` so the server's start-up forwards do not
+spend the reports), before -> after, GPU ms:
+
+| | ranks 0, 1, 3 | rank 2 (the pace) |
+| --- | --- | --- |
+| whole forward | 1324 -> 1212 | 1324 -> 1212 |
+| tile GEMMs (gate_up 274, down 136, qkv 76, o_proj 30) | 502-522 -> 505-516 | 640 -> 633 |
+| all-reduces after o_proj and down_proj | 236-251 -> 140-152 | 196 -> 94 |
+| attention (13 q4 + 39 sliding-window layers) | 242-249 -> 242-248 | 278 -> 277 |
+| amax-exchange collectives: waiting for rank 2 | 161-174 -> 151-159 | 34 -> 35 |
+| sampler + drafter after lm_head | 63.5 -> 61.6 | 63.5 -> 61.7 |
+| norms, residual adds, SiLU, quantizers | 92 | 112 |
+
+The all-reduce sections fell by 95-102 ms on every rank; everything else is as it was (row
+GLIMMER15_PREFILL_ANATOMY_AFTER_AR_20261221). On rank 2 a chunk is now 52% GEMMs, 23% attention,
+8% all-reduce, 9% norms and quantizers, 5% sampler and drafter, 3% amax exchanges.
+
+The bare MFMA rate at the cap (`agents/tmp/glimmer15/mfma_ceiling/`, four cards, 8 s sustained):
+an int8 32x32x8 loop with two chains a wavefront 52-55 TMAC/s (105-109 TOPS) at 962 MHz and
+92-111 W; a BF16 16x16x8 loop with four chains 58-60 TMAC/s (116-118 TOPS) at 1.1-1.2 GHz. The
+tile GEMM delivers 43-49 TOPS at 687-737 MHz: under half the bare loop's int8 rate at the same
+power, its clock held down by the data pipeline's energy (the report's ablations: the ~1,500
+cycles a stage outside the k-steps; its next lever is a taller M tile, which only prefill can use).
+
+Tried after that, and not kept:
+- a FlyDSL prefill kernel for the 39 sliding-window layers' BF16 cache (the q4 kernel's structure
+  with copies for dequantization; bit-equal to the aiter Triton kernel on 99.9-100% of outputs,
+  the rest one to two BF16 units): 1.04 ms a layer-call against the Triton kernel's 0.97 (two row
+  groups: 1.19). The Triton kernel has no dequantization to remove, the copies move 16 KB a tile
+  against the q4 cache's 4.5, and with one wavefront a SIMD the Q.K^T chains are latency-bound.
+  The same kernel without a window at 40k: 20.5 ms against the q4 kernel's 15.3, so a BF16
+  pre-pass would not serve the q4 layers either.
+- four variants of the q4 kernel: Q.K^T's chains round-robin (16.6 against 15.7 ms), P.V's
+  round-robin (16.6), the K operands pinned before the first MFMA (18.3), Q.K^T as two half-chains
+  summed (16.0). The ISA shows the compiler already interleaves the independent chains; the
+  phases stay additive because each phase boundary waits for the outstanding vector work.
+
+Left for prefill, in order of size: card 2's clock (user's: its GEMMs take 25% longer than the
+other ranks' at the same power, and the other three ranks wait 150 ms a chunk for it); the tile
+GEMM's energy a MAC (a taller M tile for prefill: 52% of the pace's chunk, the bare-loop gap above);
+the q4 kernel's staging and softmax (53% of it, additive: ~12% of a chunk); the copy into the
+uncached shared buffer before every all-reduce (0.06 ms a call: 0.5%); the sampler and drafter's
+5%; the sliding-window Triton kernel (about 0.97 ms a layer-call, ~4% of a chunk, no better kernel
+found).
