@@ -333,7 +333,7 @@ def _kernel_linear(
     mt = (1 if m <= 16 else 2 if m <= 32 else 4) if m <= 64 else (m + 15) // 16
     # VLLM_STEP_TIMELINE: the quantizer's passes, the amax exchange and the GEMM
     # as separate pieces (a diagnostic; nothing runs when it is off)
-    tl = _step_timeline.enabled()
+    tl = _step_timeline.marks_enabled()
     shape = f"{layer.weight_packed.shape[0]}x{length}"
     if layer.fq4_row_parallel:
         # The reference scale is the full-row amax: pass 1 on this shard, take

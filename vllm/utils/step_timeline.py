@@ -37,7 +37,13 @@ _state: dict[str, Any] | None = None
 
 
 def enabled() -> bool:
+    """The captured-forward timeline (pieces split at the marks)."""
     return os.environ.get("VLLM_STEP_TIMELINE") == "1"
+
+
+def marks_enabled() -> bool:
+    """Whether the model's marks are emitted at all: either timeline."""
+    return enabled() or os.environ.get("VLLM_PREFILL_TIMELINE") == "1"
 
 
 def _start() -> dict[str, Any]:
@@ -55,6 +61,8 @@ def _start() -> dict[str, Any]:
 def mark(name: str) -> None:
     """The section that starts here. While a capture is being recorded in
     pieces, this ends the current piece and names the next."""
+    if _eager():
+        _eager_mark(name)
     if _state is None:
         if not enabled():
             return
@@ -62,6 +70,50 @@ def mark(name: str) -> None:
     split = _state["split"]
     if split is not None:
         split(name)
+
+
+# VLLM_PREFILL_TIMELINE=1: the GPU time of every section of an eager (prefill)
+# forward.  Outside a graph an event can be recorded and read back on this
+# stack, so each mark records one and the forward's sections are the gaps
+# between consecutive events.  A report costs a synchronize a forward: a
+# diagnostic, not a serving mode.
+_eager_events: list = []
+_eager_reports = 0
+
+
+def _eager() -> bool:
+    return os.environ.get("VLLM_PREFILL_TIMELINE") == "1"
+
+
+def _eager_mark(name: str) -> None:
+    global _eager_reports
+    import torch
+
+    if torch.cuda.is_current_stream_capturing():
+        return
+    ev = torch.cuda.Event(enable_timing=True)
+    ev.record()
+    _eager_events.append((name, ev))
+    if name != "lm_head" or len(_eager_events) < 100:
+        return
+    _eager_reports += 1
+    if _eager_reports > int(os.environ.get("VLLM_PREFILL_TIMELINE_REPORTS", "40")):
+        _eager_events.clear()
+        return
+    torch.cuda.synchronize()
+    total = {}
+    for (n0, e0), (n1, e1) in zip(_eager_events, _eager_events[1:]):
+        total[n0] = total.get(n0, 0.0) + e0.elapsed_time(e1)
+    whole = _eager_events[0][1].elapsed_time(_eager_events[-1][1])
+    parts = sorted(total.items(), key=lambda kv: -kv[1])
+    print(
+        f"[prefill-timeline] forward {_eager_reports}: {whole:.1f} ms over "
+        f"{len(_eager_events)} marks; sections: "
+        + ", ".join(f"{n} {t:.1f}" for n, t in parts[:28])
+        + f"; rest {sum(t for _, t in parts[28:]):.1f}",
+        flush=True,
+    )
+    _eager_events.clear()
 
 
 class Pieces:

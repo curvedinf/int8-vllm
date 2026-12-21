@@ -113,7 +113,7 @@ logger = init_logger(__name__)
 
 # VLLM_STEP_TIMELINE=1: the captured forward is cut at these points into
 # pieces timed separately (a diagnostic; nothing runs when it is off).
-_CT = _step_timeline.enabled()
+_CT = _step_timeline.marks_enabled()
 
 
 def _text_config(config):
