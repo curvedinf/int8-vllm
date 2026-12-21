@@ -67,7 +67,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rmsnorm_apply import rms_norm
+from vllm.model_executor.layers.rmsnorm_apply import rms_norm, rms_norm_add_norm
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.bf16_native_chain import (
     rope_neox_bf16_chain,
@@ -122,6 +122,12 @@ _CT = _step_timeline.marks_enabled()
 # layer-call at a prefill chunk's shape, twelve eager kernels); VLLM_ROPE_BF16_CHAIN=0
 # keeps the eager chain.
 _ROPE_ONE_KERNEL = os.environ.get("VLLM_ROPE_BF16_CHAIN", "1") == "1"
+# A layer boundary -- post-attention norm, the residual add, the pre-MLP norm;
+# post-feedforward norm, the add, the next layer's input norm -- as one kernel,
+# bit for bit the eager steps (the row read twice instead of five times, written
+# twice instead of three; two launches fewer). VLLM_SANDBICH_ONE_KERNEL=0 keeps
+# the eager steps.
+_BOUNDARY_ONE_KERNEL = os.environ.get("VLLM_SANDBICH_ONE_KERNEL", "1") == "1"
 
 
 def _text_config(config):
@@ -1561,28 +1567,61 @@ class MuseGlimmerDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Gemma2-style sandwich, replicated explicitly (matches HF MuseGlimmer).
-        residual = hidden_states
-        if _CT:
-            _step_timeline.mark("in_norm")
-        hidden_states = self.input_layernorm(hidden_states)
+        prenormed: bool = False,
+        next_in_norm: nn.Module | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Returns the hidden states, the residual stream, and whether the hidden
+        states are already the next layer's normalized input (then the residual
+        stream is the second return value)."""
+        # Gemma2-style sandwich, replicated explicitly (matches HF Muse Glimmer).
+        # A boundary is one kernel where rms_norm_add_norm applies, the eager steps
+        # elsewhere: the same values either way.
+        if not prenormed:
+            residual = hidden_states
+            if _CT:
+                _step_timeline.mark("in_norm")
+            hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
         if _CT:
             _step_timeline.mark("post_attn")
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
+        fused = (
+            rms_norm_add_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm,
+                self.pre_feedforward_layernorm,
+            )
+            if _BOUNDARY_ONE_KERNEL
+            else None
+        )
+        if fused is not None:
+            hidden_states, residual = (
+                fused  # z: the pre-MLP norm of the new residual stream
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
         if _CT:
             _step_timeline.mark("pre_mlp_norm")
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         if _CT:
             _step_timeline.mark("post_mlp")
+        # the layer's last boundary takes the next layer's input norm with it
+        fused = (
+            rms_norm_add_norm(
+                hidden_states, residual, self.post_feedforward_layernorm, next_in_norm
+            )
+            if _BOUNDARY_ONE_KERNEL and next_in_norm is not None
+            else None
+        )
+        if fused is not None:
+            z, residual = fused
+            return z, residual, True
         hidden_states = self.post_feedforward_layernorm(hidden_states)
         hidden_states = residual + hidden_states
-        return hidden_states, residual
+        return hidden_states, residual, False
 
 
 @support_torch_compile
@@ -1643,13 +1682,32 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         aux_hidden_states = self._maybe_add_hidden_state(
             [], self.start_layer, hidden_states, None
         )
+        prenormed = False
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
-            hidden_states, residual = layer(positions, hidden_states, residual)
+            # the next layer's input norm, where there is one on this rank: the layer's
+            # last boundary may take it
+            nxt = layer_idx + 1
+            next_in_norm = (
+                self.layers[nxt].input_layernorm
+                if nxt < self.end_layer and nxt < len(self.layers)
+                else None
+            )
+            hidden_states, residual, prenormed = layer(
+                positions,
+                hidden_states,
+                residual,
+                prenormed=prenormed,
+                next_in_norm=next_in_norm,
+            )
+            # the auxiliary hidden states are the residual stream
             self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, None
+                aux_hidden_states,
+                layer_idx + 1,
+                residual if prenormed else hidden_states,
+                None,
             )
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(

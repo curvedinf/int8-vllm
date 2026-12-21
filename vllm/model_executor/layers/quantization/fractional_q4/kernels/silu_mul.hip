@@ -22,6 +22,7 @@ void silu_mul_launch(const SiluMulParams &p, int64_t m, hipStream_t stream);
 
 #ifndef W4A8_DECLARATIONS_ONLY
 
+// one element a thread (a row of any width)
 __global__ void __launch_bounds__(256) silu_mul_kernel(const SiluMulParams p) {
   const int64_t m = blockIdx.y;
   const __hip_bfloat16 *row = p.gate_up + m * 2 * p.f;
@@ -33,7 +34,38 @@ __global__ void __launch_bounds__(256) silu_mul_kernel(const SiluMulParams p) {
   }
 }
 
+typedef int v4si __attribute__((ext_vector_type(4)));
+
+// Eight elements a thread in 16-byte pieces where the row allows (F a multiple of 8 and the gate,
+// up and output rows 16-byte aligned): the same arithmetic an element, 2.3x the bytes a second
+// (the scalar kernel's two-byte loads and stores).
+__global__ void __launch_bounds__(256) silu_mul_kernel8(const SiluMulParams p) {
+  const int64_t m = blockIdx.y;
+  const __hip_bfloat16 *row = p.gate_up + m * 2 * p.f;
+  for (int64_t c8 = (int64_t)blockIdx.x * 256 + threadIdx.x; c8 < p.f / 8; c8 += (int64_t)gridDim.x * 256) {
+    const int64_t c = c8 * 8;
+    const v4si g8 = *(const v4si *)(row + c), u8 = *(const v4si *)(row + p.f + c);
+    const __hip_bfloat16 *g = (const __hip_bfloat16 *)&g8, *u = (const __hip_bfloat16 *)&u8;
+    __hip_bfloat16 o[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float gf = __bfloat162float(g[j]);
+      const float s = __bfloat162float(__float2bfloat16(gf / (1.0f + expf(-gf))));
+      o[j] = __float2bfloat16(s * __bfloat162float(u[j]));
+    }
+    *(v4si *)(p.out + m * p.f + c) = *(const v4si *)o;
+  }
+}
+
 void silu_mul_launch(const SiluMulParams &p, int64_t m, hipStream_t stream) {
+  // F a multiple of 8 makes the row stride (2F) and the up half's offset (F) 16-byte multiples
+  const bool aligned = (p.f & 7) == 0 && (reinterpret_cast<uintptr_t>(p.gate_up) & 15) == 0 &&
+                       (reinterpret_cast<uintptr_t>(p.out) & 15) == 0;
+  if (aligned) {
+    const dim3 grid((unsigned)((p.f / 8 + 255) / 256), (unsigned)m);
+    hipLaunchKernelGGL(silu_mul_kernel8, grid, dim3(256), 0, stream, p);
+    return;
+  }
   const dim3 grid((unsigned)((p.f + 255) / 256), (unsigned)m);
   hipLaunchKernelGGL(silu_mul_kernel, grid, dim3(256), 0, stream, p);
 }

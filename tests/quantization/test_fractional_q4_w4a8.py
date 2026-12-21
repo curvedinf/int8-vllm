@@ -476,13 +476,16 @@ def test_fuse_columns_joins_two_processed_layers():
 
 
 @pytest.mark.parametrize("scale", [0.01, 1.0, 30.0])
-def test_silu_mul_is_the_eager_order(scale: float):
+@pytest.mark.parametrize(
+    "f", [9984, 9986]
+)  # eight elements a thread; a width that takes the scalar kernel
+def test_silu_mul_is_the_eager_order(scale: float, f: int):
     """Meta's default gate/up epilogue is ``F.silu(gate) * up``: SiLU rounded
     to BF16 before the product (not vLLM's single-rounded SiluAndMul)."""
     if not w4a8.available():
         pytest.skip(f"kernels not built: {w4a8.last_error()}")
     torch.manual_seed(4)
-    gate_up = (torch.randn(512, 2 * 9984, device="cuda") * scale).bfloat16()
+    gate_up = (torch.randn(512, 2 * f, device="cuda") * scale).bfloat16()
     gate, up = gate_up.chunk(2, -1)
     y = w4a8.silu_mul(gate_up)
     want = torch.nn.functional.silu(gate) * up

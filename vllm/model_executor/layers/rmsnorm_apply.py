@@ -167,6 +167,63 @@ def rms_norm(
     return out.reshape(x.shape)
 
 
+def rms_norm_add_norm(
+    h: torch.Tensor, r: torch.Tensor, norm_a, norm_b
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """A decoder layer's boundary in one kernel: ``y = norm_a(h)``, the new
+    residual stream ``s = r + y`` (torch's BF16 add) and ``z = norm_b(s)``,
+    each norm ``rms_norm``'s arithmetic with its own weight, offset and eps.
+    ``h`` and ``r`` are contiguous BF16 ``[rows, N]``; ``norm_a`` and
+    ``norm_b`` are ``MuseGlimmerRMSNorm`` modules. Returns ``(z, s)``, or
+    ``None`` where the kernel does not apply (the caller runs the eager
+    steps)."""
+    if (
+        h.dtype != torch.bfloat16
+        or r.dtype != torch.bfloat16
+        or h.device != r.device
+        or h.dim() != 2
+        or h.shape != r.shape
+        or not h.is_contiguous()
+        or not r.is_contiguous()
+        or h.shape[0] == 0
+        or h.data_ptr() % 8
+        or r.data_ptr() % 8
+    ):
+        return None
+    n, rows = h.shape[1], h.shape[0]
+    weights, offsets, epsilons = [], [], []
+    for norm in (norm_a, norm_b):
+        w = getattr(norm, "weight", None) if norm.with_scale else None
+        if w is not None and not (
+            w.dtype == torch.bfloat16
+            and w.is_contiguous()
+            and w.numel() == n
+            and w.device == h.device
+            and w.data_ptr() % 8 == 0
+        ):
+            return None
+        weights.append(w)
+        offsets.append(norm.weight_offset)
+        epsilons.append(norm.eps)
+    lanes = row_lanes(n, rows)
+    if lanes is None or (n // 4) % lanes or (n // 4) // lanes > 32:
+        return None
+    ext = _extension()
+    if ext is None:
+        return None
+    return ext.rms_norm_add_norm(
+        h,
+        r,
+        weights[0] if weights[0] is not None else torch.Tensor(),
+        offsets[0],
+        epsilons[0],
+        weights[1] if weights[1] is not None else torch.Tensor(),
+        offsets[1],
+        epsilons[1],
+        lanes,
+    )
+
+
 def _eager(x, weight, weight_offset, eps, scale):
     """The chain in torch: the row statistics, then the elementwise half."""
     xf = x.float()

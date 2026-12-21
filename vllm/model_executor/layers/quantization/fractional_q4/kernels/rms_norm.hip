@@ -43,6 +43,26 @@ struct RmsNormParams {
 
 void rms_norm_launch(const RmsNormParams &p, int64_t rows, hipStream_t stream);
 
+// A decoder layer's boundary in one kernel (the Gemma2-style sandwich of Muse Glimmer):
+//   y = (h.float() * rsqrt(mean(h.float()^2) + eps1)) * (w1.float() + off1)   rounded to BF16
+//   s = r + y                                                                 torch's BF16 add
+//   z = (s.float() * rsqrt(mean(s.float()^2) + eps2)) * (w2.float() + off2)   rounded to BF16
+// each norm the one kernel's arithmetic (the same row sum, the same rsqrt); h and r are the
+// block's output and the residual stream, s the new residual stream, z the next block's input.
+// The row stays in registers between the two norms: one read of h and of r, one write of s and
+// of z, where the eager chain reads five times and writes three.
+struct RmsNormAddNormParams {
+  const __hip_bfloat16 *h, *r;    // [rows][N]
+  const __hip_bfloat16 *w1, *w2;  // [N], or nullptr for a weightless norm
+  __hip_bfloat16 *z, *s;          // [rows][N]
+  int64_t rows;
+  int n, lanes;
+  float factor;                   // the mean's divisor as ATen computes it
+  float off1, off2, eps1, eps2;
+};
+
+void rms_norm_add_norm_launch(const RmsNormAddNormParams &p, int64_t rows, hipStream_t stream);
+
 #ifndef W4A8_DECLARATIONS_ONLY
 
 #pragma clang fp contract(off)
@@ -131,11 +151,131 @@ __global__ void __launch_bounds__(256) rms_norm_kernel(const RmsNormParams p) {
   }
 }
 
+// a value as the BF16 tensor holding it would give it back: rounded to nearest even, widened
+DINLINE float rounded_bf16(float x) { return __bfloat162float(__float2bfloat16(x)); }
+
+// N gives each lane VPL whole float4s (the served shapes): h is read once and stays in
+// registers through the two norms.
+template <int VPL>
+__global__ void __launch_bounds__(256) rms_norm_add_norm_kernel(const RmsNormAddNormParams p) {
+  constexpr int C = VPL;
+  const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+  const int rpw = 64 / p.lanes;
+  const int64_t row = ((int64_t)blockIdx.x * 4 + wave) * rpw + lane / p.lanes;
+  if (row >= p.rows) return;
+  const int l = lane % p.lanes;
+  const int n = p.n;
+  const __hip_bfloat16 *hh = p.h + row * n, *rr = p.r + row * n;
+  __hip_bfloat16 *sp = p.s + row * n, *zp = p.z + row * n;
+  // h stays in registers between its norm and the second one's input; the weights and r are
+  // read where they are used (the first version held w1 too: 0.92x the eager steps at 2048
+  // rows, one wavefront a SIMD and latency-bound)
+  uint2 hv[C];
+#pragma unroll
+  for (int i = 0; i < C; ++i) {
+    const int v = l + i * p.lanes;
+    hv[i] = *(const uint2 *)(hh + 4 * v);
+  }
+  float a[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int i = 0; i < C; ++i) {
+    const float f0 = widen(hv[i].x), f1 = widen(hv[i].x >> 16);
+    const float f2 = widen(hv[i].y), f3 = widen(hv[i].y >> 16);
+    a[0] += f0 * f0;
+    a[1] += f1 * f1;
+    a[2] += f2 * f2;
+    a[3] += f3 * f3;
+  }
+  float sum = ((a[0] + a[1]) + a[2]) + a[3];
+  for (int offset = 1; offset < p.lanes; offset <<= 1) sum += __shfl_down(sum, offset, p.lanes);
+  sum = __shfl(sum, 0, p.lanes);
+  const float rstd1 = ::rsqrt(sum * p.factor + p.eps1);
+  const float off1 = p.off1, off2 = p.off2;
+  float b[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int i = 0; i < C; ++i) {
+    const int v = l + i * p.lanes;
+    const uint2 rv = *(const uint2 *)(rr + 4 * v);
+    const uint2 w1 = (p.w1 != nullptr) ? *(const uint2 *)(p.w1 + 4 * v) : uint2{0u, 0u};
+    float o[4];
+    o[0] = widen(hv[i].x) * rstd1;
+    o[1] = widen(hv[i].x >> 16) * rstd1;
+    o[2] = widen(hv[i].y) * rstd1;
+    o[3] = widen(hv[i].y >> 16) * rstd1;
+    if (p.w1 != nullptr) {
+      o[0] *= widen(w1.x) + off1;
+      o[1] *= widen(w1.x >> 16) + off1;
+      o[2] *= widen(w1.y) + off1;
+      o[3] *= widen(w1.y >> 16) + off1;
+    }
+    // y as its BF16 bits, added to r; the sums as BF16 are the new residual values
+    float sf[4];
+    sf[0] = rounded_bf16(o[0]) + widen(rv.x);
+    sf[1] = rounded_bf16(o[1]) + widen(rv.x >> 16);
+    sf[2] = rounded_bf16(o[2]) + widen(rv.y);
+    sf[3] = rounded_bf16(o[3]) + widen(rv.y >> 16);
+    hv[i] = uint2{pack2(sf[0], sf[1]), pack2(sf[2], sf[3])};
+    *(uint2 *)(sp + 4 * v) = hv[i];
+    const float g0 = widen(hv[i].x), g1 = widen(hv[i].x >> 16);
+    const float g2 = widen(hv[i].y), g3 = widen(hv[i].y >> 16);
+    b[0] += g0 * g0;
+    b[1] += g1 * g1;
+    b[2] += g2 * g2;
+    b[3] += g3 * g3;
+  }
+  float sum2 = ((b[0] + b[1]) + b[2]) + b[3];
+  for (int offset = 1; offset < p.lanes; offset <<= 1) sum2 += __shfl_down(sum2, offset, p.lanes);
+  sum2 = __shfl(sum2, 0, p.lanes);
+  const float rstd2 = ::rsqrt(sum2 * p.factor + p.eps2);
+#pragma unroll
+  for (int i = 0; i < C; ++i) {
+    const int v = l + i * p.lanes;
+    const uint2 w2 = (p.w2 != nullptr) ? *(const uint2 *)(p.w2 + 4 * v) : uint2{0u, 0u};
+    float o[4];
+    o[0] = widen(hv[i].x) * rstd2;
+    o[1] = widen(hv[i].x >> 16) * rstd2;
+    o[2] = widen(hv[i].y) * rstd2;
+    o[3] = widen(hv[i].y >> 16) * rstd2;
+    if (p.w2 != nullptr) {
+      o[0] *= widen(w2.x) + off2;
+      o[1] *= widen(w2.x >> 16) + off2;
+      o[2] *= widen(w2.y) + off2;
+      o[3] *= widen(w2.y >> 16) + off2;
+    }
+    *(uint2 *)(zp + 4 * v) = uint2{pack2(o[0], o[1]), pack2(o[2], o[3])};
+  }
+}
+
 template <int VPL>
 void rms_norm_launch_vpl(const RmsNormParams &p, int64_t rows, hipStream_t stream) {
   const int rows_per_block = 4 * (64 / p.lanes);  // four wavefronts
   const unsigned blocks = static_cast<unsigned>((rows + rows_per_block - 1) / rows_per_block);
   hipLaunchKernelGGL((rms_norm_kernel<VPL>), dim3(blocks), dim3(256), 0, stream, p);
+}
+
+template <int VPL>
+void rms_norm_add_norm_launch_vpl(const RmsNormAddNormParams &p, int64_t rows, hipStream_t stream) {
+  const int rows_per_block = 4 * (64 / p.lanes);  // four wavefronts
+  const unsigned blocks = static_cast<unsigned>((rows + rows_per_block - 1) / rows_per_block);
+  hipLaunchKernelGGL((rms_norm_add_norm_kernel<VPL>), dim3(blocks), dim3(256), 0, stream, p);
+}
+
+// Only the shapes whose float4s divide whole among a row's lanes, 32 a lane at most (the Python
+// side admits just these and falls back to torch elsewhere): the kernel keeps the row.
+void rms_norm_add_norm_launch(const RmsNormAddNormParams &p, int64_t rows, hipStream_t stream) {
+  const int vpl = (p.n >> 2) / p.lanes;
+  if (vpl * p.lanes == (p.n >> 2)) {
+    switch (vpl) {
+      case 1: return rms_norm_add_norm_launch_vpl<1>(p, rows, stream);
+      case 2: return rms_norm_add_norm_launch_vpl<2>(p, rows, stream);
+      case 4: return rms_norm_add_norm_launch_vpl<4>(p, rows, stream);
+      case 8: return rms_norm_add_norm_launch_vpl<8>(p, rows, stream);
+      case 16: return rms_norm_add_norm_launch_vpl<16>(p, rows, stream);
+      case 26: return rms_norm_add_norm_launch_vpl<26>(p, rows, stream);  // the 6656-wide hidden norms
+      case 32: return rms_norm_add_norm_launch_vpl<32>(p, rows, stream);
+      default: break;
+    }
+  }
 }
 
 void rms_norm_launch(const RmsNormParams &p, int64_t rows, hipStream_t stream) {

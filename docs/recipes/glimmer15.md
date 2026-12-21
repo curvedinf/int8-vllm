@@ -117,8 +117,8 @@ the same at every NS, so each dropped position mostly removes verify rows
 from the step. TTFT is 1.1-1.2 s for W1 at C12 and 2.4-2.6 s at C32 on the
 warmed shared prefix.
 
-Single-stream prefill (raw completions, one request): 2004 tok/s at 10k
-tokens, 1908 at 21.7k, 1787 at 40k. Without the drafter a decode step is
+Single-stream prefill (raw completions, one request): 2069 tok/s at 10k
+tokens, 1971 at 21.7k, 1822 at 40k. Without the drafter a decode step is
 37 ms for one stream and 76 ms at C32 over short contexts (422 tok/s on
 predictable text). The decode step is GPU-bound; where it goes, what was
 fixed (the row-amax exchange, the prefill attention launch, the
@@ -138,6 +138,14 @@ and sum rounded to BF16 in the chain's order, where the chain itself is
 twelve eager kernels a call (about 280 us a layer at a prefill chunk's
 shape). It takes the decoder layer's shapes outside compiled or captured
 graphs; `VLLM_ROPE_BF16_CHAIN=0` keeps the chain.
+
+A decoder layer's boundary is one kernel too: the post-attention norm, the
+residual add and the pre-MLP norm; then the post-feedforward norm, the add
+and the next layer's input norm, which the layer's last boundary carries for
+the next layer (`rms_norm_add_norm` in `fractional_q4/kernels/rms_norm.hip`,
+the row kept in registers between the two norms). Where the kernel does not
+apply the eager steps run, to the same values; `VLLM_SANDBICH_ONE_KERNEL=0`
+keeps them everywhere. `silu_mul` reads eight elements a thread.
 
 The recipe keeps TP4. `docs/gfx908_tp_layout_report.md` measures what each
 collective costs at this model's shapes and why neither a data-parallel

@@ -726,10 +726,42 @@ Tried after that, and not kept:
   summed (16.0). The ISA shows the compiler already interleaves the independent chains; the
   phases stay additive because each phase boundary waits for the outstanding vector work.
 
+Three more landed (all bit for bit the eager steps, probes 8/8 identical):
+
+- The row-shard quantizer's pass 2 (rows GLIMMER15_QUANT_PASS2_LDS): before down_proj and o_proj
+  it added every piece's codes into the row's group sum with a global atomic, all 64 lanes into one
+  address (166 GB/s; 282 us for [2048 x 4992]). One wavefront a row, the sums now accumulate in LDS
+  and store once: 69 us; pass 1 no longer zeroes the buffer (68 -> 27 us). The quantizer's sections
+  of a chunk: 44 -> 20 ms on rank 2. Served +0.7% at every length, inside the spread.
+- The Neox RoPE in one Triton kernel (rows GLIMMER15_ROPE_ONE_KERNEL; rotary_embedding/
+  bf16_native_chain.py): this fork's rotary_embedding CustomOp is disabled, so RoPE ran
+  forward_native, twelve kernels a call, 280 us a layer-call. The chain in one kernel: 58 us eager;
+  a.qknorm 15.6 -> 4.7 ms a chunk. Decode keeps the chain (not applied while compiling or capturing).
+- A decoder layer's boundary (post-attention norm, the residual add, the pre-MLP norm; the
+  post-feedforward norm, the add, the next layer's input norm) as one kernel that keeps the row in
+  registers (`rms_norm_add_norm`, kernels/rms_norm.hip; row GLIMMER15_BOUNDARY_SILU_ONE_KERNEL):
+  at 2048 rows it is 0.96x the three kernels standalone (the eager chain is L2-assisted back to
+  back), so in serving the four norm sections gain little (50 -> 46 ms a chunk at one clock); at
+  128 rows 1.56x (decode's eager steps). `silu_mul` reads eight elements a thread where F is a
+  multiple of 8: 93.5 -> 70.3 us on [2048 x 9984] (657 -> 872 GB/s).
+- The boot with all four (quantizer pass 2, RoPE, boundary, silu_mul; tag small4): probe 8/8
+  identical; prefill of one request 1986/1898/1776 -> 2069/1971/1822 tok/s at 10k/21.7k/40k
+  (+4.2/+3.9/+2.6% against the all-reduce boot); W2's cold TTFT 9.1/9.8/10.2 -> 8.8/9.3/9.7 s.
+
+The trap that cost four boots (and had me chasing a corrupt JIT build for two of them): the first
+version of the boundary's fallback (the env switch off, rows under 8, or the kernel not applicable)
+dropped the pre-MLP norm, and every boot with it served garbage from the first token -- while 220
+unit tests passed, each kernel bit for bit in isolation.
+tests/models/test_muse_glimmer_boundary.py now runs the layer's control flow against the eager steps
+with mock submodules (the kernel inapplicable) and with the real kernel, and fails without the fix.
+Rule: a change that can fall back needs the fallback tested as a path, not only the fast path.
+
 Left for prefill, in order of size: card 2's clock (user's: its GEMMs take 25% longer than the
 other ranks' at the same power, and the other three ranks wait 150 ms a chunk for it); the tile
 GEMM's energy a MAC (a taller M tile for prefill: 52% of the pace's chunk, the bare-loop gap above);
 the q4 kernel's staging and softmax (53% of it, additive: ~12% of a chunk); the copy into the
 uncached shared buffer before every all-reduce (0.06 ms a call: 0.5%); the sampler and drafter's
 5%; the sliding-window Triton kernel (about 0.97 ms a layer-call, ~4% of a chunk, no better kernel
-found).
+found); the small eager pairs left in a layer -- the attention's output gate (sigmoid x product,
+two kernels, 4 ms a chunk) and the o_proj input's quantizer (pass 1, a 2048 x 4 exchange, pass 2:
+8 ms a chunk for a [2048 x 1024] input, the exchange costing more than the codes).

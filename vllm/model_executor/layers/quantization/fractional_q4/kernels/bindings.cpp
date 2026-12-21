@@ -303,6 +303,52 @@ torch::Tensor rms_norm(torch::Tensor x, torch::Tensor weight, double weight_offs
   return out;
 }
 
+// A decoder layer's boundary in one kernel (rms_norm.hip): y = norm_a(h), s = r + y, z = norm_b(s),
+// h and r BF16 [rows, N] contiguous, each norm the one kernel's arithmetic with its weight (BF16
+// [N] or none), offset and eps. Returns (z, s), both BF16 [rows, N].
+std::tuple<torch::Tensor, torch::Tensor> rms_norm_add_norm(torch::Tensor h, torch::Tensor r, torch::Tensor w1,
+                                                            double off1, double eps1, torch::Tensor w2, double off2,
+                                                            double eps2, int64_t lanes) {
+  const c10::cuda::CUDAGuard guard(h.device());
+  TORCH_CHECK(h.is_cuda() && h.dtype() == torch::kBFloat16 && h.dim() == 2 && h.is_contiguous(),
+              "h must be a contiguous BF16 [rows, N] tensor");
+  TORCH_CHECK(r.is_cuda() && r.device() == h.device() && r.dtype() == torch::kBFloat16 && r.sizes() == h.sizes() &&
+                  r.is_contiguous(),
+              "r must be a contiguous BF16 [rows, N] tensor on h's device, h's shape");
+  const int64_t rows = h.size(0), n = h.size(1);
+  const bool has_w1 = w1.defined() && w1.numel() > 0, has_w2 = w2.defined() && w2.numel() > 0;
+  for (const auto *w : {&w1, &w2}) {
+    const bool has_w = w->defined() && w->numel() > 0;
+    TORCH_CHECK(!has_w || (w->is_cuda() && w->device() == h.device() && w->dtype() == torch::kBFloat16 &&
+                           w->is_contiguous() && w->numel() == n &&
+                           (reinterpret_cast<uintptr_t>(w->data_ptr()) & 7) == 0),
+                "a weight must be a contiguous BF16 [N] tensor on h's device");
+  }
+  TORCH_CHECK(lanes == 32 || lanes == 64, "lanes must be 32 or 64");
+  TORCH_CHECK(n % 4 == 0 && (n >> 2) % lanes == 0 && (n >> 2) / lanes <= 32,
+              "N must give each lane the same whole number of float4s, 32 at most");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(h.data_ptr()) & 7) == 0 && (reinterpret_cast<uintptr_t>(r.data_ptr()) & 7) == 0,
+              "h and r must start 8-byte aligned");
+  torch::Tensor z = torch::empty_like(h), s = torch::empty_like(h);
+  if (rows == 0) return {z, s};
+  RmsNormAddNormParams p{reinterpret_cast<const __hip_bfloat16 *>(h.data_ptr()),
+                         reinterpret_cast<const __hip_bfloat16 *>(r.data_ptr()),
+                         has_w1 ? reinterpret_cast<const __hip_bfloat16 *>(w1.data_ptr()) : nullptr,
+                         has_w2 ? reinterpret_cast<const __hip_bfloat16 *>(w2.data_ptr()) : nullptr,
+                         reinterpret_cast<__hip_bfloat16 *>(z.data_ptr()),
+                         reinterpret_cast<__hip_bfloat16 *>(s.data_ptr()),
+                         rows,
+                         static_cast<int>(n),
+                         static_cast<int>(lanes),
+                         static_cast<float>(rows) / static_cast<float>(rows * n),
+                         static_cast<float>(off1),
+                         static_cast<float>(off2),
+                         static_cast<float>(eps1),
+                         static_cast<float>(eps2)};
+  rms_norm_add_norm_launch(p, rows, current_stream());
+  return {z, s};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("act_quant_amax", &w4a8_act_quant_amax,
         "pass 1 of the per-token INT8 quantizer (local amax, zero gsum; optionally into a column of an exchange buffer)");
@@ -313,4 +359,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gemm_tile", &w4a8_gemm_tile, "QAD W4A8 tile GEMM for M > 64 over a K slice (split: whole 256-group splits)");
   m.def("silu_mul", &silu_mul, "silu(gate) * up in the eager BF16 order");
   m.def("rms_norm", &rms_norm, "Muse Glimmer RMSNorm in one kernel, eager torch's arithmetic");
+  m.def("rms_norm_add_norm", &rms_norm_add_norm,
+        "a decoder layer's norm, residual add and norm in one kernel, eager torch's arithmetic");
 }

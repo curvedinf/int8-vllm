@@ -738,6 +738,65 @@ def test_fused_rms_norm_is_the_eager_chain_scales_included(n, rows, with_weight,
         )
 
 
+@pytest.mark.parametrize(
+    ("n", "rows"),
+    [(128, 8), (256, 33), (512, 64), (4096, 128), (6656, 8), (6656, 48), (6656, 2048)],
+)
+@pytest.mark.parametrize(
+    ("with_w1", "with_w2"), [(True, True), (False, True), (False, False)]
+)
+def test_fused_rms_norm_add_norm_is_the_eager_chain(n, rows, with_w1, with_w2):
+    """A decoder layer's boundary in one kernel (kernels/rms_norm.hip,
+    ``rms_norm_add_norm``): ``y = norm_a(h)``, ``s = r + y``, ``z = norm_b(s)``
+    is the eager chain bit for bit, in s and in z."""
+    from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
+    from vllm.model_executor.layers.rmsnorm_apply import rms_norm_add_norm, row_lanes
+    from vllm.model_executor.models.muse_glimmer import MuseGlimmerRMSNorm
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs one GPU")
+    assert w4a8.available(), str(w4a8.last_error())[-400:]
+    assert row_lanes(n, rows) is not None, "this shape takes the kernel"
+    g = torch.Generator().manual_seed(23)
+    norm_a = MuseGlimmerRMSNorm(n, eps=1e-6, with_scale=with_w1, weight_offset=1).cuda()
+    norm_b = MuseGlimmerRMSNorm(n, eps=1e-5, with_scale=with_w2, weight_offset=1).cuda()
+    if with_w1:  # the model's weights are BF16 (a fresh parameter is FP32)
+        norm_a.weight.data = ((torch.randn(n, generator=g) * 0.2 + 1).bfloat16()).cuda()
+    if with_w2:
+        norm_b.weight.data = (
+            (torch.randn(n, generator=g) * 0.3 + 0.9).bfloat16()
+        ).cuda()
+
+    def eager_norm(x, norm):
+        xf = x.float()
+        out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + norm.eps)
+        if norm.with_scale:
+            out = out * (norm.weight.float() + norm.weight_offset)
+        return out.type_as(x)
+
+    for magnitude in (1e-6, 1.0, 1e3):
+        h = ((torch.randn(rows, n, generator=g) * magnitude).bfloat16()).cuda()
+        r = ((torch.randn(rows, n, generator=g) * 3).bfloat16()).cuda()
+        h[0] = 0.0  # a zero row through the first norm
+        h[-1, -1] = 3.0e38
+        s_ref = r + eager_norm(h, norm_a)
+        z_ref = eager_norm(s_ref, norm_b)
+        out = rms_norm_add_norm(h, r, norm_a, norm_b)
+        assert out is not None
+        z, s = out
+        assert torch.equal(s.view(torch.uint16), s_ref.view(torch.uint16)), "s"
+        assert torch.equal(z.view(torch.uint16), z_ref.view(torch.uint16)), "z"
+    # the fallbacks: a non-contiguous r, an FP32 h, a weight of another dtype
+    h = torch.randn(rows, n, generator=g).bfloat16().cuda()
+    r = torch.randn(rows, 2 * n, generator=g).bfloat16().cuda()
+    assert rms_norm_add_norm(h, r[:, :n], norm_a, norm_b) is None
+    assert rms_norm_add_norm(h.float(), h.clone(), norm_a, norm_b) is None
+    if with_w1:
+        norm_a.weight.data = norm_a.weight.data.float()
+        assert rms_norm_add_norm(h, h.clone(), norm_a, norm_b) is None
+    assert rms_norm_add_norm(h, h.clone(), norm_b, norm_b) is not None
+
+
 def test_rms_norm_reads_head_views_and_falls_back_to_the_eager_chain(monkeypatch):
     """``rms_norm``: the attention's q and k are [tokens, heads, 128] views of
     the qkv output, normed without a copy; a shape ATen gives more than one
