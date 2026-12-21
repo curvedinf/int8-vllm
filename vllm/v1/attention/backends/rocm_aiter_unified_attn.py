@@ -759,6 +759,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 seqused_k=seqused_k,
                 softmax_scale=self.scale,
                 block_table=block_table,
+                max_seqlen_k=max_seqlen_k,
                 **_segm_kw,
             )
             if _trace is not None:

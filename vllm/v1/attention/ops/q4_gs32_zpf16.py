@@ -1037,6 +1037,130 @@ def _attn_q4_gs32_tiled(
 
 _KERNELS = {"tiled": _attn_q4_gs32_tiled, "v1": _attn_q4_gs32_v1}
 
+# segment buffers of the FlyDSL prefill kernel, grown as batches need them
+_PREFILL_SEGM = {}
+_PREFILL_ROWS = 64  # query rows a block (eight tokens at GQA 8)
+
+
+def _q4_prefill_segments(device, rows, heads, nseg):
+    """The three segment buffers: ``rows`` query tokens, ``nseg`` segments each."""
+    key = (str(device), heads, nseg)
+    have = _PREFILL_SEGM.get(key)
+    if have is None or have[0].shape[0] < rows:
+        import torch
+
+        have = (
+            torch.empty(
+                (rows, heads, nseg, GROUP * 4), dtype=torch.float32, device=device
+            ),
+            torch.empty((rows, heads, nseg), dtype=torch.float32, device=device),
+            torch.empty((rows, heads, nseg), dtype=torch.float32, device=device),
+        )
+        _PREFILL_SEGM[key] = have
+    return have[0][:rows], have[1][:rows], have[2][:rows]
+
+
+def _q4_prefill_flydsl(
+    q,
+    k_codes,
+    k_scales,
+    k_offsets,
+    v_codes,
+    v_scales,
+    v_offsets,
+    out,
+    *,
+    cu_seqlens_q,
+    seqused_k,
+    softmax_scale,
+    block_table,
+    head_size,
+    block_size,
+    num_queries_per_kv,
+    max_k,
+):
+    """The FlyDSL prefill kernel for this call, or False on a shape it does not take.
+
+    One K/V segment a block when the context is long enough that the query blocks
+    alone
+    would not fill the cards; the output direct otherwise.  ``reduce_segments`` combines
+    the segments.  The buffers are allocated outside graph capture: a capture without
+    them keeps the Triton kernel."""
+    if os.environ.get("VLLM_Q4_PREFILL_FLYDSL", "1") != "1":
+        return False
+    if head_size != 128 or block_size != 128 or num_queries_per_kv not in (2, 4, 8, 16):
+        return False
+    num_seqs = len(seqused_k)
+    block_q = _PREFILL_ROWS // num_queries_per_kv
+    nq = q.shape[0] // block_q + num_seqs
+    nseg = 0 if max_k <= 4096 else max(1, min(8, 1024 // nq))
+    nseg = 1 << (nseg.bit_length() - 1) if nseg else 0  # a power of two
+    import torch
+
+    heads = q.shape[1]
+    key = (str(q.device), heads, nseg)
+    capturing = q.device.type != "cuda" or torch.cuda.is_current_stream_capturing()
+    if (
+        nseg > 1
+        and capturing
+        and (key not in _PREFILL_SEGM or _PREFILL_SEGM[key][0].shape[0] < q.shape[0])
+    ):
+        return False
+    from aiter.ops.flydsl.kernels.gfx908_q4_gs32_prefill import q4_attn_prefill
+
+    kw = {}
+    if nseg > 1:
+        kw = dict(
+            zip(
+                ("segm_output", "segm_max", "segm_expsum"),
+                _q4_prefill_segments(q.device, q.shape[0], heads, nseg),
+            )
+        )
+    try:
+        q4_attn_prefill(
+            q,
+            k_codes,
+            k_scales,
+            k_offsets,
+            v_codes,
+            v_scales,
+            v_offsets,
+            block_table,
+            cu_seqlens_q,
+            seqused_k,
+            out,
+            softmax_scale,
+            rg=_PREFILL_ROWS // 64,
+            **kw,
+        )
+    except (ImportError, ValueError, RuntimeError):
+        logger.exception(
+            "VLLM_Q4_PREFILL_FLYDSL: the FlyDSL prefill kernel did not take the call"
+        )
+        return False
+    if nseg > 1:
+        reduce_segments[(q.shape[0], heads)](
+            output_ptr=out,
+            segm_output_ptr=kw["segm_output"],
+            segm_max_ptr=kw["segm_max"],
+            segm_expsum_ptr=kw["segm_expsum"],
+            seq_lens_ptr=seqused_k,
+            num_seqs=num_seqs,
+            num_query_heads=heads,
+            out_scale_inv=1.0,
+            output_stride_0=out.stride(0),
+            output_stride_1=out.stride(1),
+            block_table_stride=block_table.stride(0),
+            TILE_SIZE=GROUP,
+            HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+            query_start_len_ptr=cu_seqlens_q,
+            BLOCK_Q=block_q,
+            NUM_SEGMENTS_PER_SEQ=nseg,
+            USE_FP8=False,
+        )
+    return True
+
 
 def unified_attention_q4_gs32(
     q: torch.Tensor,
@@ -1058,12 +1182,14 @@ def unified_attention_q4_gs32(
     softmax_segm_output: torch.Tensor | None = None,
     softmax_segm_max: torch.Tensor | None = None,
     softmax_segm_expsum: torch.Tensor | None = None,
+    max_seqlen_k: int | None = None,
 ) -> None:
     """Causal paged attention over the ``q4_gs32_zpf16`` cache, into *out*.
 
     With the split-KV buffers supplied, decode-shaped batches (short queries,
     many sequences) run one segment per program and ``reduce_segments``
-    combines them.
+    combines them.  ``max_seqlen_k``, the longest sequence as a host int,
+    spares the prefill kernel's segment count a device read.
     """
     import vllm.envs as envs
 
@@ -1168,6 +1294,32 @@ def unified_attention_q4_gs32(
                 num_seqs,
             )
         flydsl = False
+    # a prefill-shaped batch (a chunk of many query tokens a sequence): the FlyDSL
+    # prefill kernel, 128 query rows a block over full MFMA tiles, its K/V range split
+    # into segments a CU has enough blocks to fill (VLLM_Q4_PREFILL_FLYDSL=0: Triton)
+    if (
+        not use_3d
+        and max_seqlen_q > 64
+        and _q4_prefill_flydsl(
+            q,
+            k_codes,
+            k_scales,
+            k_offsets,
+            v_codes,
+            v_scales,
+            v_offsets,
+            out,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            softmax_scale=softmax_scale,
+            block_table=block_table,
+            head_size=head_size,
+            block_size=block_size,
+            num_queries_per_kv=num_queries_per_kv,
+            max_k=max_seqlen_k if max_seqlen_k is not None else int(seqused_k.max()),
+        )
+    ):
+        return
     if flydsl:
         from aiter.ops.flydsl.kernels.gfx908_q4_gs32_attn import q4_attn_segments
 
