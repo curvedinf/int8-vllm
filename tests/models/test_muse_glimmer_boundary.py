@@ -109,7 +109,8 @@ def test_decoder_layer_boundary_is_the_eager_chain(monkeypatch, flag):
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs one GPU")
 def test_decoder_layer_boundary_fused_is_the_eager_chain(monkeypatch):
     """With the kernel applicable (BF16 rows of 6656, the norm modules with
-    BF16 weights), the fused layer chain gives the eager chain's values."""
+    BF16 weights) and the batch at least the threshold (256 rows, a prefill
+    chunk's shape), the fused layer chain gives the eager chain's values."""
     from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
 
     if w4a8._ext() is None:
@@ -133,7 +134,7 @@ def test_decoder_layer_boundary_fused_is_the_eager_chain(monkeypatch):
         return layer
 
     layers = [real_layer() for _ in range(3)]
-    shape = dict(rows=32, width=6656, device="cuda", dtype=torch.bfloat16)
+    shape = dict(rows=256, width=6656, device="cuda", dtype=torch.bfloat16)
     monkeypatch.setattr(G, "_BOUNDARY_ONE_KERNEL", False)
     eager = _chain(layers, False, **shape)
     assert all(pre is False for _, _, pre in eager)
@@ -156,3 +157,48 @@ def test_decoder_layer_boundary_fused_is_the_eager_chain(monkeypatch):
             assert sr is not None and er is not None
             want_h = eh
         assert torch.equal(zh.view(torch.uint16), want_h.view(torch.uint16)), i
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs one GPU")
+@pytest.mark.parametrize("rows", [4, 8, 16, 128])
+def test_decoder_layer_boundary_small_rows_take_the_eager_steps(monkeypatch, rows):
+    """Below the threshold (every decode step) the layer runs the eager steps
+    even where the kernel would apply: the eager chain's values, nothing
+    carried to the next layer (in a replayed graph the one kernel is the
+    slower of the two at these row counts)."""
+    from vllm.model_executor.layers.quantization.fractional_q4 import w4a8
+
+    if w4a8._ext() is None:
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(5)
+
+    def real_layer():
+        layer = object.__new__(G.MuseGlimmerDecoderLayer)
+        nn.Module.__init__(layer)
+        for name, eps in (
+            ("input_layernorm", 1e-6),
+            ("post_attention_layernorm", 1e-6),
+            ("pre_feedforward_layernorm", 1e-5),
+            ("post_feedforward_layernorm", 1e-5),
+        ):
+            norm = G.MuseGlimmerRMSNorm(6656, eps=eps, weight_offset=1)
+            norm.weight.data = ((torch.randn(6656) * 0.2 + 1).bfloat16()).cuda()
+            setattr(layer, name, norm)
+        layer.self_attn = _Block(0.5)
+        layer.mlp = _Block(3.0)
+        return layer
+
+    layers = [real_layer() for _ in range(3)]
+    monkeypatch.setattr(G, "_BOUNDARY_ONE_KERNEL", True)
+    got = _chain(
+        layers, False, rows=rows, width=6656, device="cuda", dtype=torch.bfloat16
+    )
+    assert [pre for _, _, pre in got] == [False, False, False]
+    torch.manual_seed(1)
+    hidden_states = torch.randn(rows, 6656, device="cuda").bfloat16()
+    residual, positions = None, torch.zeros(rows, dtype=torch.int64, device="cuda")
+    for i, layer in enumerate(layers):
+        expected_h, expected_r = _eager(layer, positions, hidden_states, residual)
+        assert torch.equal(got[i][0].view(torch.uint16), expected_h.view(torch.uint16))
+        assert torch.equal(got[i][1].view(torch.uint16), expected_r.view(torch.uint16))
+        hidden_states, residual = expected_h, expected_r

@@ -143,16 +143,26 @@ The Neox rotary embedding is the PyTorch-native chain in one Triton kernel
 (`rotary_embedding/bf16_native_chain.py`): the gathers, and every product
 and sum rounded to BF16 in the chain's order, where the chain itself is
 twelve eager kernels a call (about 280 us a layer at a prefill chunk's
-shape). It takes the decoder layer's shapes outside compiled or captured
-graphs; `VLLM_ROPE_BF16_CHAIN=0` keeps the chain.
+shape). It takes the decoder layer's shapes in eager prefill and inside the
+captured decode graphs, where the chain's twelve kernels a layer-call were
+launch-bound; `VLLM_ROPE_BF16_CHAIN=0` keeps the chain.
 
 A decoder layer's boundary is one kernel too: the post-attention norm, the
 residual add and the pre-MLP norm; then the post-feedforward norm, the add
 and the next layer's input norm, which the layer's last boundary carries for
 the next layer (`rms_norm_add_norm` in `fractional_q4/kernels/rms_norm.hip`,
-the row kept in registers between the two norms). Where the kernel does not
-apply the eager steps run, to the same values; `VLLM_SANDBICH_ONE_KERNEL=0`
-keeps them everywhere. `silu_mul` reads eight elements a thread.
+the row kept in registers between the two norms). From 256 rows up only, a
+prefill chunk's shape: in a replayed decode graph the one kernel is the slower
+of the two below that. Where the kernel does not run the eager steps do, to the
+same values; `VLLM_SANDBICH_ONE_KERNEL=0` keeps them everywhere. `silu_mul`
+reads eight elements a thread.
+
+Decode at low concurrency (NS=3, greedy, short prompts): an engine step is
+44.7 ms at C1 (88 tok/s a stream), 51.8 ms at C2 (76 a stream) and 57.6 ms at
+C4 (69 a stream). The step is GPU-bound (the worker's CPU phases are 4 ms of
+it). The one-kernel RoPE, the eager boundary and the row-amax exchange without
+its `amax` launch took it from 46.3 / 55.8 / 62.0 ms, bit for bit (ledger
+`GLIMMER15_DECODE_C1_C4_ONE_KERNEL_ROPE_20261221`).
 
 The recipe keeps TP4. `docs/gfx908_tp_layout_report.md` measures what each
 collective costs at this model's shapes and why neither a data-parallel

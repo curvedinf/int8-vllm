@@ -76,3 +76,56 @@ def test_rope_neox_bf16_chain_stands_aside():
         rope_neox_bf16_chain(pos, q, k, partial, 8, 1) is None
     )  # rotary dim 64 of 128
     assert rope_neox_bf16_chain(pos.int(), q, k, rope, 8, 1) is None
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs one GPU")
+def test_rope_neox_bf16_chain_in_a_captured_graph():
+    """A decode step runs the kernel inside a captured graph: the run before the
+    capture compiles it, the capture records it, and the replay writes the eager
+    chain's values -- for the rows it was captured with, and for new rows copied
+    into the same buffers."""
+    with set_current_vllm_config(VllmConfig()):
+        rope = get_rope(
+            HEAD,
+            max_position=MAX_POSITION,
+            rope_parameters={"rope_theta": 500000.0},
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+        ).cuda()
+    tokens, heads, kv_heads = 4, 8, 1
+    g = torch.Generator(device="cuda").manual_seed(23)
+    q = (torch.randn(tokens, heads * HEAD, generator=g, device="cuda") * 3).bfloat16()
+    k = (
+        torch.randn(tokens, kv_heads * HEAD, generator=g, device="cuda") * 3
+    ).bfloat16()
+    positions = torch.tensor([7, 9, 400, MAX_POSITION - 3], device="cuda")
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):  # the run before the capture, on its own stream
+        assert rope_neox_bf16_chain(positions, q, k, rope, heads, kv_heads) is not None
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = rope_neox_bf16_chain(positions, q, k, rope, heads, kv_heads)
+    assert out is not None
+    for turn in range(2):
+        if turn:  # new rows copied into the captured buffers
+            q.copy_(
+                (
+                    torch.randn(tokens, heads * HEAD, generator=g, device="cuda") * 3
+                ).bfloat16()
+            )
+            k.copy_(
+                (
+                    torch.randn(tokens, kv_heads * HEAD, generator=g, device="cuda") * 3
+                ).bfloat16()
+            )
+            positions.copy_(
+                torch.randint(0, MAX_POSITION, (tokens,), device="cuda", generator=g)
+            )
+            out[0].zero_()
+            out[1].zero_()
+        q_ref, k_ref = rope(positions, q, k)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out[0].view(torch.int16), q_ref.view(torch.int16))
+        assert torch.equal(out[1].view(torch.int16), k_ref.view(torch.int16))

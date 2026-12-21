@@ -14,8 +14,10 @@ product and sum rounded to BF16 in the chain's order. It takes the shapes a
 causal decoder layer produces (``q`` ``[tokens, heads * head_size]``, ``k``
 ``[tokens, kv_heads * head_size]``, both BF16 and contiguous; a BF16 contiguous
 cache; int64 positions) and returns ``None`` for any other case, so the caller
-falls back to the module. Not used while compiling or capturing a graph: the
-chain there is what it was.
+falls back to the module. Not used while torch.compile traces the model; inside
+a captured decode graph it is, where the chain's twelve kernels a layer-call are
+launch-bound (the kernel is compiled by the warm-up run that precedes the
+capture, as every Triton kernel vLLM captures).
 """
 
 import torch
@@ -87,7 +89,6 @@ def rope_neox_bf16_chain(
     dim is the whole head, as one kernel; ``None`` when that is not this call."""
     if (
         torch.compiler.is_compiling()
-        or torch.cuda.is_current_stream_capturing()
         or not getattr(rope, "is_neox_style", False)
         or rope.rotary_dim != rope.head_size
         or q.dtype != torch.bfloat16

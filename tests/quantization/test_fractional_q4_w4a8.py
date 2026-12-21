@@ -543,3 +543,49 @@ def test_kernels_equal_the_inference_oracle_bit_for_bit(
     else:
         y = w4a8.gemm_tile(codes, scale, qk, so, k0, split)
     assert torch.equal(y.view(torch.uint16), want.view(torch.uint16))
+
+
+@pytest.mark.parametrize("m", [4, 16])
+def test_shard_quantize_small_batch_takes_the_column_max(monkeypatch, m: int):
+    """``_shard_quantize`` below 64 rows (several wavefronts a row, a decode
+    step): pass 1's slice amax goes to this rank's column of the exchange
+    matrix, the all-reduce brings every rank's, and pass 2 takes the row's
+    maximum over the columns itself -- the slice's codes under the full-row
+    amax, with no ``amax(-1)`` launch. The four ranks are simulated."""
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.quantization.fractional_q4 import methods as M
+
+    torch.manual_seed(1)
+    k, length = 19968, 4992
+    assert w4a8._wavefronts_per_row(m, length) != 1  # the small-batch path
+    x = (
+        torch.randn(m, k, device="cuda")
+        * 10 ** torch.empty(m, 1, device="cuda").uniform_(-3, 3)
+    ).bfloat16()
+    rcodes, rscale, _ = _quantize_reference(x)
+    slices = {r: x[:, r * length : (r + 1) * length].contiguous() for r in range(4)}
+    amaxes = {r: slices[r].float().abs().amax(-1) for r in range(4)}
+    for rank in range(4):
+        monkeypatch.setattr(
+            M,
+            "get_tp_group",
+            lambda rank=rank: SimpleNamespace(world_size=4, rank=rank),
+        )
+
+        def all_reduce(view, rank=rank):
+            # this rank's slice amax is in its column (a rank writes no other)
+            assert torch.equal(view[:, rank], amaxes[rank]), rank
+            return torch.stack([amaxes[c] for c in range(4)], dim=1).contiguous()
+
+        monkeypatch.setattr(M, "tensor_model_parallel_all_reduce", all_reduce)
+        codes, _, scale, _ = M._shard_quantize(
+            slices[rank], rank * length, length, max(1, (m + 15) // 16), None
+        )
+        lo, hi = rank * length, (rank + 1) * length
+        torch.testing.assert_close(
+            codes.int(), rcodes[:, lo:hi].to(torch.int32), atol=0, rtol=0
+        )
+        assert torch.equal(scale.view(torch.int16), rscale.half().view(torch.int16))

@@ -796,3 +796,65 @@ Measured and closed (row GLIMMER15_GATE_IN_QUANTIZER_20261221): the attention's 
 o_proj quantizer, bit for bit, is seven times slower than the eager pair -- the passes run one
 wavefront a row and expose the sigmoid's latency (70 -> 497 us at [2048 x 1024] against 112 for the
 eager path); even at silu_mul's rate it is 0.1% of a chunk.
+
+
+## Decode at C1, C2, C4 (2026-12-21 evening; goal set after the prefill campaign)
+
+Baseline (NS=3, greedy, short prompts, engine step = bench_served's ms/step x C): C1 46.3 ms
+(85 tok/s a stream), C2 55.8 (71 a stream), C4 62.0 (64 a stream). Landed bit for bit (row
+GLIMMER15_DECODE_C1_C4_ONE_KERNEL_ROPE_20261221): 44.7 / 51.8 / 57.6 ms (88 / 76 / 69).
+
+The step is GPU-bound on every rank alike: the worker's CPU phases are 4.3 ms of a 46 ms
+period (VLLM_STEPPHASE with VLLM_STEPWALL), the device step 43.3 ms with a forced sync
+(VLLM_STEPGPU). The four ranks finish each section together (within 3%: the big GEMM reads
+98 / 95 / 96 / 98 us on ranks 0-3), so at C1-C4 there is no rank to take work from; the
+prefill chunk is where the slow card sets the pace (its tile GEMMs run ~25% longer; the
+others wait at every all-reduce). DESIGN RULE from the user: where one card is the
+bottleneck, give it a smaller share and the others a larger one, and never cite the card
+or the power spec as a limitation. For prefill that is an uneven MLP shard: heads must
+split 8/8/8/8 for the kernels, so the attention projections stay even and gate_up / down
+take uneven column / row shards; equal finish times with card 2 at 1.25x give it ~19% less
+MLP weight and the others ~6% more, about -8% of a chunk (it costs the other three ranks
++0.3 ms of reading a decode step). Not built: vLLM's loaders and the collective assume
+equal shards end to end.
+
+What a C1 step is (43 ms): the target's captured forward ~28 ms, the drafter + lm_head
+graph ~8.5 ms, the rest sampling and sync. Inside the forward (standalone, one card,
+graph-timed):
+
+- The weight-streaming GEMM (M <= 64) reads its weights at 219-313 GB/s where a copy of
+  the same bytes in the same graph reads 490-1000 (stream_gemm_bench.py): six linears a
+  layer ~10 ms of the forward, the lm_head (168 MB, read once a step for the target's and
+  the draft's logits) 0.97 ms at 173 GB/s. The kernel's structure: a block owns 64 columns
+  and walks K serially (52 half-block iterations a wavefront at K = 6656), gate_up has 624
+  wavefronts for 480 SIMD slots, and each iteration is ~211 instructions for 8 MFMAs (69
+  scalar, 55 VALU, 24 accumulator reads/writes for the FP32 group term; ISA in
+  agents/tmp/glimmer15/isa_stream). Two calls on two streams finish in 1.7x one's time
+  (328 -> 387 GB/s): parallelism helps, sub-linearly. The per-group dots and asum are exact
+  int32, so K can be split any way and only the FP32 group chain (Meta's order, and the
+  split-K partials for the narrow layers) must stay: a kernel with exact int32 per-group
+  dots in parallel and the chain in order would be memory-bound, ~-6 ms a step. NEXT.
+- The drafter's W4A16 linears (aiter Triton gemm_w4_zpf16, ~250 MB of int4 over five
+  layers) run at ~100 GB/s: 2.5 ms a step (d.mlp 497 us a layer). The target verifies, so
+  the drafter's rounding is free to change: a faster small-M kernel is -1.9 ms. W4A16 stays
+  (the contract).
+- Below 8 rows (C1 at NS=3) every norm is the eager chain and the boundary the eager steps:
+  ATen gives such rows 128 threads, row_lanes knows only 32 and 64. The exact extension:
+  the same per-thread accumulation, one cross-warp add of lane l with lane l + 64, then the
+  64-lane shuffle tree (Reduce.cuh block_x_reduce); ~-3 ms at C1. NEXT.
+- The all-reduce of a decode message is the fp32 path (upcast, kernel, downcast); the BF16
+  kernel is the fp32 path's bits (the prefill row) and would drop two kernels a call.
+- NS is not a lever at C1-C4 under the recipe's sampling: the step grows 46 -> 54 -> 60 ms
+  at C1 for NS 3 / 7 / 15 (tokens a step 2.5 -> 2.9 -> ~3.1 under sampling; greedy   4 -> 8 -> 16).
+  RULE from the user: one NS for every concurrency, chosen at C8 alone (no NS by batch
+  size; vLLM's dynamic schedule stays unused). The C1 / C2 / C4 work runs at that NS.
+
+Measuring decode: bench_served.py reports ms PER DRAFT (x C for an engine step) and its
+tokens_per_step counts accepted drafts (not the bonus token); ab_run.sh's summary line and
+ledger_ab.py print two different "tokens per step" (3.32 against 3.52 for the same W2 run:
+I compared them across boots and chased a numerics change that was not there). Under the
+recipe's sampling a bench row's acceptance can move with step timing (which steps carry
+drafts) while greedy is identical: judge numerics with greedy probes (decode_probe.py,
+decode_boot_probe.sh base|new, decode_probe_cmp.py). The piecewise decode timeline
+(decode_tl_run.sh) costs ~20 us a piece and far more after a collective: rank sections
+against standalone graph-timed microbenchmarks, not against it.

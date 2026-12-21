@@ -284,7 +284,8 @@ def _shard_quantize(
     amax, gsum = w4a8.quantize_amax(x2, k0, length, mt)
     if shape:
         _step_timeline.mark(f"q.amax {shape}")
-    amax = _full_row_amax(amax)
+    # every rank's slice amax of the row: pass 2 takes the maximum over them
+    amax = _full_row_amax(amax) if _AMAX_ALL_GATHER else _exchange_rows_amax(amax)
     if shape:
         _step_timeline.mark(f"q.xchg {shape}")
     return w4a8.quantize_with(x2, k0, length, mt, amax, gsum)
@@ -319,6 +320,25 @@ def _full_row_amax(amax: torch.Tensor) -> torch.Tensor:
         # The earlier exchange (tests compare the two): one RCCL all-gather.
         return tensor_model_parallel_all_gather(view[:, :1].contiguous()).amax(-1)
     return tensor_model_parallel_all_reduce(view).amax(-1)
+
+
+def _exchange_rows_amax(amax: torch.Tensor) -> torch.Tensor:
+    """The same exchange as a ``[rows, tp]`` matrix, column c holding rank c's
+    slice amax of each row (``amax`` itself at TP 1, or with the exchange off).
+    The quantizer's pass 2 takes the row's maximum over the columns itself: the
+    value ``_full_row_amax`` gives, without the ``amax(-1)`` launch. A decode
+    step is rows enough for two of these a layer."""
+    group = get_tp_group()
+    world_size, rank = group.world_size, group.rank
+    if world_size == 1:
+        return amax
+    if os.environ.get("VLLM_TP_AR_NOOP") == "1":
+        return amax
+    rows = amax.numel()
+    assert rows <= _AMAX_EXCHANGE_ROWS, rows
+    view = _exchange_buffer(amax.device)[:rows]
+    view[:, rank].copy_(amax.reshape(rows))
+    return tensor_model_parallel_all_reduce(view)
 
 
 def _kernel_linear(

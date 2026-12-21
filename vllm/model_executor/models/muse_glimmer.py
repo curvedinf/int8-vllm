@@ -126,8 +126,12 @@ _ROPE_ONE_KERNEL = os.environ.get("VLLM_ROPE_BF16_CHAIN", "1") == "1"
 # post-feedforward norm, the add, the next layer's input norm -- as one kernel,
 # bit for bit the eager steps (the row read twice instead of five times, written
 # twice instead of three; two launches fewer). VLLM_SANDBICH_ONE_KERNEL=0 keeps
-# the eager steps.
+# the eager steps. From 256 rows up: in a replayed graph the one kernel is the
+# slower of the two below that (one wavefront a row, its latency exposed: 30.6 us
+# against the eager steps' 23.5 at 8 to 128 rows), their equal at 256 and 1.54x
+# at 2048. A decode step has 4 to 128 rows.
 _BOUNDARY_ONE_KERNEL = os.environ.get("VLLM_SANDBICH_ONE_KERNEL", "1") == "1"
+_BOUNDARY_MIN_ROWS = 256
 
 
 def _text_config(config):
@@ -1574,8 +1578,9 @@ class MuseGlimmerDecoderLayer(nn.Module):
         states are already the next layer's normalized input (then the residual
         stream is the second return value)."""
         # Gemma2-style sandwich, replicated explicitly (matches HF Muse Glimmer).
-        # A boundary is one kernel where rms_norm_add_norm applies, the eager steps
-        # elsewhere: the same values either way.
+        # A boundary is one kernel where rms_norm_add_norm applies and the batch is
+        # large enough for it to pay (prefill chunks), the eager steps elsewhere
+        # (every decode step): the same values either way.
         if not prenormed:
             residual = hidden_states
             if _CT:
@@ -1591,7 +1596,7 @@ class MuseGlimmerDecoderLayer(nn.Module):
                 self.post_attention_layernorm,
                 self.pre_feedforward_layernorm,
             )
-            if _BOUNDARY_ONE_KERNEL
+            if _BOUNDARY_ONE_KERNEL and hidden_states.shape[0] >= _BOUNDARY_MIN_ROWS
             else None
         )
         if fused is not None:
@@ -1613,7 +1618,9 @@ class MuseGlimmerDecoderLayer(nn.Module):
             rms_norm_add_norm(
                 hidden_states, residual, self.post_feedforward_layernorm, next_in_norm
             )
-            if _BOUNDARY_ONE_KERNEL and next_in_norm is not None
+            if _BOUNDARY_ONE_KERNEL
+            and next_in_norm is not None
+            and hidden_states.shape[0] >= _BOUNDARY_MIN_ROWS
             else None
         )
         if fused is not None:
