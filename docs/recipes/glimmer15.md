@@ -50,7 +50,11 @@ tokens of cache per rank, 8.6x the 1M context).
 `ROCPROF=1` launches under `rocprofv3` as the Flint recipe does; on this
 checkpoint's stack the kernel trace wedges the workers at the first traced
 dispatch, so it is not a working profiler here (see the report for the
-instruments that do work).
+instruments that do work). `VLLM_PREFILL_TIMELINE=1` records a HIP event at
+every mark of an eager (prefill) forward and logs each forward's sections
+with their GPU and host times; outside a graph an event reads back on this
+stack, so this one works. It is a diagnostic: a report synchronizes the
+forward it describes.
 
 ## Use
 
@@ -111,8 +115,8 @@ the same at every NS, so each dropped position mostly removes verify rows
 from the step. TTFT is 1.1-1.2 s for W1 at C12 and 2.4-2.6 s at C32 on the
 warmed shared prefix.
 
-Single-stream prefill (raw completions, one request): 1631 tok/s at 10k
-tokens, 1558 at 21.7k, 1418 at 40k. Without the drafter a decode step is
+Single-stream prefill (raw completions, one request): 1808 tok/s at 10k
+tokens, 1729 at 21.7k, 1623 at 40k. Without the drafter a decode step is
 37 ms for one stream and 76 ms at C32 over short contexts (422 tok/s on
 predictable text). The decode step is GPU-bound; where it goes, what was
 fixed (the row-amax exchange, the prefill attention launch, the
@@ -143,6 +147,17 @@ keeps the Triton kernel everywhere; within that kernel,
 `VLLM_Q4_ATTN_KERNEL=v1` selects its first version (its outputs are the
 default's or one BF16 unit away) and `VLLM_Q4_ATTN_TILE=64` a larger tile
 (13-15% faster, attention outputs moved by up to 3e-3 of the largest one).
+
+A prefill chunk over those layers (many query tokens a sequence) takes a
+second FlyDSL kernel, 64 query rows a block over full MFMA tiles with the
+K/V range split into segments a card has enough blocks to fill;
+`VLLM_Q4_PREFILL_FLYDSL=0` keeps the Triton kernel. Its arithmetic is the
+Triton kernel's (the dequantization, `S = scale * dot` with one rounding, P
+rounded to BF16), with the fp32 scores and row sums added in another order:
+against the Triton kernel its outputs differ by at most two BF16 units, and
+against a float64 oracle it has the same maximum error as the Triton kernel.
+It is 1.6x faster a layer-call at every context; a 40k prompt prefills 4.6%
+faster (the attention is 12% of a chunk there, 4% at 10k).
 
 Attribution-only switches (wrong outputs, right timing; never for serving):
 `VLLM_TP_AR_NOOP=1` skips every TP all-reduce and row-amax exchange, so the

@@ -589,3 +589,86 @@ the tile GEMM's stage pipeline (62 ms at 3000-3570 cycles a stage against a 2048
 drafter's attention tiles (page 16 -> 32: ~1.5 ms), the q4 attention's remaining 1.36x, the
 composites (norm + residual add + norm, the sigmoid-gate product into o_proj's quantizer
 passes, RoPE into the QK-norm kernels: ~5 ms together).
+
+## Prefill (2026-12-21)
+
+The ask: make prefill faster, starting with the q4 attention; measured, not argued from limits.
+
+Landed: a FlyDSL prefill kernel for the 13 global layers' q4 cache
+(int8-aiter `gfx908_q4_gs32_prefill.py`; dispatched by `unified_attention_q4_gs32` for
+max_seqlen_q > 64, `VLLM_Q4_PREFILL_FLYDSL=0` keeps Triton; rows GLIMMER15_Q4_PREFILL_FLYDSL,
+GLIMMER15_AR_OWN_DTYPE, GLIMMER15_PREFILL_ANATOMY in the ledger). One 2048-token chunk a
+layer-call on an idle card: 27.6 -> 16.4 ms at 40k (1.69x), 14.5 -> 8.65 at 21.7k, 6.45 -> 4.01
+at 10k. Served (TP4, plain script, probe 8/8 identical to the fused-norm boot, |d| 0.000000):
+prefill of one request 1800/1706/1551 -> 1808/1729/1623 tok/s at 10k/21.7k/40k. Numerics: the
+Triton kernel's arithmetic with the fp32 scores and row sums added in another order -- against
+Triton at most two BF16 units (direct path 99.2-100% bit-equal), against an fp64 oracle the same
+maximum error as Triton's. The kernel's phases at 40k are additive (staging 4.4, softmax 3.7,
+Q.K^T 5.0, P.V 3.0 ms of 15.3): one wavefront a SIMD (162 registers a lane), so no wavefront's
+MFMAs run under another's VALU work; the MFMA phases alone are at the measured raw BF16 rate.
+
+The instrument that works for prefill: `VLLM_PREFILL_TIMELINE=1` (a HIP event at every mark of
+the eager forward; outside a graph events read back on this stack). `agents/tmp/glimmer15/
+prefill_timeline_run.sh` boots it and `prefill_timeline_summary.py <file> <forward idx>` prints a
+forward. A 2048-token chunk at 36k, per rank, in GPU ms (`q.quant` sections are the tile GEMMs
+that follow them; the section after a row-parallel GEMM's mark is its all-reduce):
+
+| | ranks 0, 1, 3 | rank 2 (the pace) |
+| --- | --- | --- |
+| tile GEMMs (gate_up 277, down 125, qkv 70, o_proj 29) | 501 | 610 |
+| all-reduces after o_proj and down_proj (fp32 path) | 261 | 196 |
+| attention (13 q4 + 39 sliding-window layers) | 189 | 212 |
+| amax-exchange collectives: waiting for the slowest rank | 140 | 2 |
+| sampler + drafter after lm_head | 60 | 60 |
+| norms, residual adds, SiLU, quantizers | 110 | 110 |
+| whole forward | 1261 | 1261 |
+
+Host wall is 104 ms of the 1261: the forward is GPU-bound, not launch-bound. The same GEMMs take
+22% longer on card 2 (731 MHz against 962 at the same power); the other three ranks wait for it
+at the collectives. If card 2 kept the others' clock a chunk would be about 17% shorter -- the
+user's hardware decision, not a kernel's.
+
+Measured bounds (so nobody re-derives them): the tile GEMMs at M = 2048 deliver 45-49 TOPS at
+47-54% of the MFMA rate with the clock at 687-737 MHz under the 105 W cap (power-bound: a more
+efficient kernel trades MFMA duty for clock); between peers over XGMI a GPU reads or writes
+18 GB/s from one peer and 50 GB/s over three (`agents/tmp/glimmer15/ar_fabric/`), the custom
+all-reduce's FP32 2-stage runs at that rate (52 MiB in 1.57 ms in a graph), its BF16 2-stage at
+23 GB/s (26 MiB in 1.76 ms), and RCCL takes 3.5-5.2 ms at 32 channels; the raw BF16 MFMA rate
+is 205-215 GMAC/s/CU against int8's 507.
+
+Tried and not kept (all against the committed kernel, interleaved where it mattered):
+- the all-reduce in its own dtype for messages of 8 MiB and up (bit for bit with the fp32
+  path on seven shapes; `VLLM_TP_AR_OWN_DTYPE_MIN_BYTES`, left in as an off switch): the
+  BF16 kernel is slower than the FP32 one by more than the two conversion kernels it spares --
+  served, prefill 1750/1680/1562 against 1801/1722/1619. The serve script does not set it.
+- one-stage (3.4 ms), 16-36 blocks and 256-512 threads (under 6%), a reduce-then-push and
+  4-elements-a-thread 2-stage HIP kernels (3.3 and 4.7 ms): none beat the FP32 2-stage.
+- the attention kernel with two row groups a wavefront (214 VGPR + 68 AGPR, 16.6 ms), a K
+  double buffer (23.4), three blocks a CU through a 21.6 KB LDS footprint (18.8), odd blocks
+  started late with s_sleep to de-phase a CU's wavefronts (no change), the scores issued one
+  tile ahead so their MFMAs run under the softmax (19.5 against 15.5).
+- `qkv` at 288 tiles runs 2.4 waves; a split of 2 would make it 96% of 5 waves against 80% of
+  3 but its partials cost more than that saves (~0.5% of a chunk).
+
+Traps (each cost a debugging round):
+- a kernel argument is copied by value: an array of peer pointers must live in device memory
+  (`hipMemcpy` of the array) or the kernel dereferences a host address.
+- IPC-shared buffers and flags must be uncached (`hipExtMallocWithFlags(...,
+  hipDeviceMallocUncached)`, as vLLM allocates them): a peer's flag store never reaches a
+  spinning reader of a cached allocation.
+- `<<<>>>` launches on the default stream in HIP; capturing on another stream needs
+  `hipLaunchKernelGGL(..., stream)` -- an "empty" graph then times at 0.5 us and looks fast.
+- the LDS struct is sized by the same flag as the loop: a double-buffered loop over a struct
+  sized for one buffer writes past it and reads garbage, deterministically.
+- `pkill -f` on a pattern that occurs in the calling shell's own command line kills the caller.
+- Interleaved timing is not optional on this card: the same kernel read 15.3 ms and 19.5 ms in
+  two processes an hour apart; compare variants within one warmed process
+  (`flydsl_q4_prefill_vs.py`).
+
+Left for prefill, in order of size: card 2's clock (user's); the all-reduce's bytes (a BF16
+2-stage custom kernel at the fabric's rate would take 0.8 ms against the 1.9 ms a call of the
+fp32 path: ~9% of a chunk; four attempts in HIP did not reach it, the kernel is not byte-bound
+at this size and more threads made it slower); the attention kernels (the q4 kernel's staging
+and softmax are 53% of its time and additive; the sliding-window layers' AITER kernel is ~1 ms a
+layer-call: ~3% of a chunk); the sampler and drafter's 5%; an uneven sharding of the MLP
+columns off card 2 (~3%, every shard would need a size a rank).
