@@ -87,13 +87,13 @@ def _eager() -> bool:
 
 def _eager_mark(name: str) -> None:
     global _eager_reports
-    import torch
+    import time
 
     if torch.cuda.is_current_stream_capturing():
         return
     ev = torch.cuda.Event(enable_timing=True)
     ev.record()
-    _eager_events.append((name, ev))
+    _eager_events.append((name, ev, time.perf_counter()))
     if name != "lm_head" or len(_eager_events) < 100:
         return
     _eager_reports += 1
@@ -101,15 +101,19 @@ def _eager_mark(name: str) -> None:
         _eager_events.clear()
         return
     torch.cuda.synchronize()
-    total = {}
-    for (n0, e0), (n1, e1) in zip(_eager_events, _eager_events[1:]):
-        total[n0] = total.get(n0, 0.0) + e0.elapsed_time(e1)
+    gpu = {}
+    cpu = {}
+    for (n0, e0, t0), (n1, e1, t1) in zip(_eager_events, _eager_events[1:]):
+        gpu[n0] = gpu.get(n0, 0.0) + e0.elapsed_time(e1)
+        cpu[n0] = cpu.get(n0, 0.0) + (t1 - t0) * 1e3
     whole = _eager_events[0][1].elapsed_time(_eager_events[-1][1])
-    parts = sorted(total.items(), key=lambda kv: -kv[1])
+    wall = (_eager_events[-1][2] - _eager_events[0][2]) * 1e3
+    parts = sorted(gpu.items(), key=lambda kv: -kv[1])
     print(
-        f"[prefill-timeline] forward {_eager_reports}: {whole:.1f} ms over "
-        f"{len(_eager_events)} marks; sections: "
-        + ", ".join(f"{n} {t:.1f}" for n, t in parts[:28])
+        f"[prefill-timeline] forward {_eager_reports}: {whole:.1f} ms of GPU time over "
+        f"{len(_eager_events)} marks ({wall:.1f} ms of host wall); sections (gpu ms / "
+        "host ms between the marks): "
+        + ", ".join(f"{n} {t:.1f}/{cpu[n]:.1f}" for n, t in parts[:28])
         + f"; rest {sum(t for _, t in parts[28:]):.1f}",
         flush=True,
     )

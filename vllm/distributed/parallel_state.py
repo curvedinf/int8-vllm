@@ -236,6 +236,23 @@ def _tp_car_max_bytes() -> int:
 _TP_CAR_MAX_BYTES: int | None = None
 
 
+def _tp_ar_own_dtype_min_bytes() -> int:
+    """VLLM_TP_AR_OWN_DTYPE_MIN_BYTES: from this many bytes up (and under the custom
+    all-reduce's envelope) a 16-bit message is reduced in its own dtype (0: off)."""
+    global _TP_AR_OWN_DTYPE_MIN_BYTES
+    if _TP_AR_OWN_DTYPE_MIN_BYTES is None:
+        try:
+            _TP_AR_OWN_DTYPE_MIN_BYTES = int(
+                os.environ.get("VLLM_TP_AR_OWN_DTYPE_MIN_BYTES") or 0
+            )
+        except ValueError:
+            _TP_AR_OWN_DTYPE_MIN_BYTES = 0
+    return _TP_AR_OWN_DTYPE_MIN_BYTES
+
+
+_TP_AR_OWN_DTYPE_MIN_BYTES: int | None = None
+
+
 def _tp_ar_audit_min_bytes() -> int:
     """VLLM_AR_AUDIT_MIN_BYTES: when set, car1 ARs at/above this size are
     checked against the gather reference inline (eager only). 0 = off."""
@@ -958,6 +975,20 @@ class GroupCoordinator:
                 for _i in range(1, self.world_size):
                     out += _buf[_i * _n:(_i + 1) * _n].float()
                 return out.to(input_.dtype).reshape(input_.shape)
+            _bytes = input_.numel() * input_.element_size()
+            _own = _tp_ar_own_dtype_min_bytes()
+            if _own and _bytes >= _own and _bytes < _tp_car_max_bytes():
+                # VLLM_TP_AR_OWN_DTYPE_MIN_BYTES: a message at least this large,
+                # one the custom all-reduce takes, goes to it in its own dtype. The
+                # kernel upcasts every operand, sums in fp32 and rounds once -- the
+                # fp32 path's arithmetic without its upcast and downcast kernels
+                # (bit for bit on seven shapes, int8-vllm
+                # agents/tmp/glimmer15/ar_own_dtype.py). Not set by any recipe:
+                # the kernel's BF16 2-stage is slower than its FP32 one, and a
+                # glimmer15 boot with it lost 3% of prefill (ledger
+                # GLIMMER15_AR_OWN_DTYPE_20261221). Smaller messages keep the
+                # fp32 path: they run in the captured decode graphs.
+                return self._all_reduce_dispatch(input_)
             return self._all_reduce_dispatch(input_.float()).to(input_.dtype)
 
         return self._all_reduce_dispatch(input_)
