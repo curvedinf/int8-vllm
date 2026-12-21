@@ -113,6 +113,11 @@ the second column identifies the models and architectures each path supports.
 | **INT8 embedding gathers and language-model heads** | Models using vLLM's vocabulary-parallel embedding/head layers on gfx908 |
 | **Packed IQ2_XXS, Q8_0 and NVFP4 execution through GS128 INT8** | Compatible ModelOpt packed checkpoints, including Nemotron Bolt |
 | **W4A8 decoder projections and experts in groups of 128**, with a row-scaled INT8 Engram table in host RAM and a W8A8 image/video encoder | Qwen4-35B-A3B |
+| **NeUQI affine W4A8 at group 128**, with symmetric W8A8 companion projections, a FlyDSL G128 activation quantizer, split-K dense projections and packed-expert GEMMs | HY4-Flash |
+| **PTQR INT4 G128 linears, experts and a trained INT4 output head**, with 4- or 8-bit vision towers | Inkling 2 Mini |
+| **Meta `fractional_q4` W4A8 linears and output head:** packed uint4 weights with FP16 group scale/offset at group 256, per-token INT8 activation quantization, weight-streaming (M ≤ 64) and tiled (M > 64) GEMMs with split-K, and the per-token row amax exchanged across tensor-parallel row shards | Muse Glimmer 1.5 30B INT4 |
+| **W4A16 INT4 weight-only drafts** over packed uint4 weights with BF16 operands | Muse Glimmer 1.5 DFlash-2 assistant |
+| **Packed Q4_1/Q8_0 vision encoder:** affine int4 and symmetric int8 modules run from their packed weights (W4A16/W8A16), including a fused Q4_1/Q4_1/Q8_0 QKV projection | Muse Glimmer 1.5 30B INT4 |
 | **Static dense-weight and adaptive expert INT8 caches** | Packed dense/MoE models using the gfx908 ModelOpt loader |
 | **Native HIP packed-expert GEMMs, route-aware prefill tiles and weighted expert reduction** | Packed IQ2_XXS MoE models, including Nemotron Bolt |
 | **Shared/routed expert overlap, fused MoE norm/quantization and INT8 prefill routing** | Nemotron-H latent/shared-expert models, including Bolt |
@@ -124,10 +129,13 @@ the second column identifies the models and architectures each path supports.
 | Kernel or feature | Applicable models |
 | --- | --- |
 | **INT8 KV cache:** per-token/head scales and grouped scales from G4 to G128 | Attention models using the fork's AITER/Triton backends |
+| **q4 group-32 KV cache** with FP16 group scale/offset, alongside BF16 sliding-window caches | Muse Glimmer 1.5 30B INT4 |
 | **Gluon MFMA G128 decode/prefill attention**, including packed, split-K and segmented variants | Compatible 256-dimensional grouped-attention heads, including Qwen3.8-27B |
 | **Native INT8-MFMA QK decode/verification attention** | Qwen-style 256-dimensional heads with 6:1 grouped-query attention at TP4 |
-| **Sparse attention over INT8 KV with fused selection and expansion of the top 512 groups** | Qwen4-35B-A3B on four MI100s with the 16-sequence recipe |
+| **QSA (Qwen sparse attention):** FlyDSL MFMA indexer scoring, exact radix top-k selection of 2,048 tokens (512 compressed groups), a union planner and one union sparse-attention kernel that dequantizes each INT8 G128 K/V tile once, with FlyDSL planner and attention ports | Qwen4-35B-A3B |
 | **Gluon split-window draft attention** | DFlash2 drafts with 128-dimensional heads and a 2,048-token sliding window |
+| **FlyDSL q4 group-32 KV attention** with the checkpoint's FP16 group scale/offset, and a Triton fallback | Muse Glimmer 1.5 30B INT4 global-attention layers |
+| **AITER unified attention with configurable 2D pipeline stages** (1–4 stages, identical outputs) | Models on the AITER unified backend, including Muse Glimmer 1.5 sliding-window layers |
 | **Page-specialized G128 prefill attention** | Bolt-style 128-dimensional heads, 8:1 grouped-query attention and 4,256-token pages |
 | **FP32-WY GDN prefill, exact scans, fused gating and tiny b/a projections** | Qwen3-Next/3.5/3.8 Gated DeltaNet hybrids |
 | **Recurrent-state rollback, convolution-state handling and hybrid prefix restoration** | Supported GDN/Mamba hybrids, including Qwen and Nemotron Bolt |
@@ -137,6 +145,7 @@ the second column identifies the models and architectures each path supports.
 | Kernel or feature | Applicable models |
 | --- | --- |
 | **Fused residual/RMSNorm/INT8 quantization**, including a compiler fusion pass | Models using compatible RMSNorm and W8A8 layers |
+| **Fused BF16 RMSNorm** that reproduces ATen's ROCm reduction exactly for rows one 32- or 64-lane wavefront wide, with an eager fallback elsewhere | Muse Glimmer 1.5 30B INT4 |
 | **Small-batch fused Gemma RMSNorm** | Models using Gemma-style `1 + weight` normalization, including Qwen hybrids |
 | **Fused all-reduce + residual + RMSNorm + INT8 quantization** | Qwen3-Next-style decoder layers through the optional eager epilogue |
 | **Custom XGMI all-reduce**, FP32 accumulation and tunable launch geometry | Tensor-parallel models on supported MI100/XGMI topologies |
@@ -146,7 +155,7 @@ the second column identifies the models and architectures each path supports.
 
 | Kernel or feature | Applicable models |
 | --- | --- |
-| **DFlash/DFlash2 and LiLiCorr speculative decoding**, including INT8 draft projections and optional INT8 convolution taps | Models with compatible drafts, including Qwen4-35B-A3B and Qwen3.8-27B with DFlash2, and Nemotron Bolt with LiLiCorr |
+| **DFlash/DFlash2, DSpark and LiLiCorr speculative decoding**, including INT8 draft projections, W4A16 INT4 drafts and optional INT8 convolution taps | Models with compatible drafts, including Qwen4-35B-A3B and Qwen3.8-27B with DFlash2, Inkling 2 Mini with DSpark, Muse Glimmer 1.5 with its INT4 DFlash-2 assistant, and Nemotron Bolt with LiLiCorr |
 | **Adaptive speculative-token budgets and synchronized TP sampling** | Compatible speculative target/draft pairs |
 
 ### Scheduling, caching and loading
