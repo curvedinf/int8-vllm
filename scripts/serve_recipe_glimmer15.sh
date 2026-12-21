@@ -43,6 +43,11 @@ serve() {
     export VLLM_TP_AR_FP32="${VLLM_TP_AR_FP32:-gather}"
   else
     export VLLM_TP_CAR_MAX_BYTES="${VLLM_TP_CAR_MAX_BYTES:-67108864}"
+    # A prefill chunk's all-reduces (2048 x 6656 BF16, 26 MiB) take the custom
+    # all-reduce's BF16 kernel instead of the fp32 path (upcast, 52 MiB, downcast):
+    # the same arithmetic bit for bit, 0.86 ms a call against 1.75. Decode messages
+    # stay under 8 MiB and keep the fp32 path.
+    export VLLM_TP_AR_OWN_DTYPE_MIN_BYTES="${VLLM_TP_AR_OWN_DTYPE_MIN_BYTES:-8388608}"
   fi
   for lever in VLLM_GFX908_INT8_EMBEDDING VLLM_GFX908_INT8_LM_HEAD \
     VLLM_GFX908_DF2_W8A8 VLLM_GFX908_DF2_CONV_I8 VLLM_GFX908_DF2_CODEBOOK_I8 \

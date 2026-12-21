@@ -355,6 +355,20 @@ def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
             for _i in range(1, group.world_size):
                 out += _buf[_i * _n:(_i + 1) * _n].float()
             return out.to(tensor.dtype).reshape(tensor.shape)
+        _bytes = tensor.numel() * tensor.element_size()
+        _own = _tp_ar_own_dtype_min_bytes()
+        if _own and _bytes >= _own and _bytes < _tp_car_max_bytes():
+            # VLLM_TP_AR_OWN_DTYPE_MIN_BYTES: a message at least this large, one the
+            # custom all-reduce takes, goes to its 2-stage kernel in its own dtype. The
+            # kernel upcasts every operand, sums in fp32 in the kernel's rank order and
+            # rounds once: the fp32 path's arithmetic without its upcast and downcast
+            # (bit for bit on three shapes under same-scale, wide-range and
+            # spread-exponent partials, int8-vllm agents/tmp/glimmer15/
+            # ar_bf16_vs_fp32path.py). A 2048 x 6656 BF16 message takes 0.87 ms against
+            # the fp32 path's 1.88 ms in a graph on four MI100s. The glimmer15 recipe
+            # sets it to 8 MiB: prefill chunks take this branch, decode messages stay
+            # below it and keep the fp32 path inside their captured graphs.
+            return group._all_reduce_out_place(tensor)
         return group._all_reduce_out_place(tensor.float()).to(tensor.dtype)
     return group._all_reduce_out_place(tensor)
 
@@ -978,16 +992,10 @@ class GroupCoordinator:
             _bytes = input_.numel() * input_.element_size()
             _own = _tp_ar_own_dtype_min_bytes()
             if _own and _bytes >= _own and _bytes < _tp_car_max_bytes():
-                # VLLM_TP_AR_OWN_DTYPE_MIN_BYTES: a message at least this large,
-                # one the custom all-reduce takes, goes to it in its own dtype. The
-                # kernel upcasts every operand, sums in fp32 and rounds once -- the
-                # fp32 path's arithmetic without its upcast and downcast kernels
-                # (bit for bit on seven shapes, int8-vllm
-                # agents/tmp/glimmer15/ar_own_dtype.py). Not set by any recipe:
-                # the kernel's BF16 2-stage is slower than its FP32 one, and a
-                # glimmer15 boot with it lost 3% of prefill (ledger
-                # GLIMMER15_AR_OWN_DTYPE_20261221). Smaller messages keep the
-                # fp32 path: they run in the captured decode graphs.
+                # VLLM_TP_AR_OWN_DTYPE_MIN_BYTES: a message at least this large, one
+                # the custom all-reduce takes, goes to its 2-stage kernel in its own
+                # dtype (see the op in all_reduce(): the model's calls arrive there
+                # when use_custom_op_call is set, so that is where a boot reads it).
                 return self._all_reduce_dispatch(input_)
             return self._all_reduce_dispatch(input_.float()).to(input_.dtype)
 
