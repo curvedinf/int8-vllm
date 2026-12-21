@@ -32,11 +32,11 @@ The table shows the serving defaults on four 32 GiB MI100s connected over XGMI. 
 | Flint | [INT8 PTQR target](https://huggingface.co/voodooquant/Flint-GPTQ-INT8-PTQR) + [DFlash2 draft](https://huggingface.co/voodooquant/Flint-DFlash2-GPTQ-INT8-PTQR) | 12 | 7 | 524,288 | ~4.4M | [Flint setup](docs/recipes/flint.md) |
 | Hy4-flash | [INT4 NeUQI target](https://huggingface.co/voodooquant/Hy4-flash-INT4-NeUQI) + [DFly2 draft](https://huggingface.co/voodooquant/Hy4-flash-DFly2-INT8-PTQR) | 8 | 7 | 262,144 | ~1.34M | [HY4 setup](docs/recipes/hy4-flash.md) |
 | Inkling 2 Mini | [INT4 PTQR target](https://huggingface.co/voodooquant/Inkling-2-Mini-INT4-PTQR) + [DSpark draft](https://huggingface.co/voodooquant/Inkling-2-Mini-DSpark-INT8-PTQR) | 12 | 7 | 1,048,576 | ~3.79M | [Inkling setup](https://huggingface.co/voodooquant/Inkling-2-Mini-INT4-PTQR#serving) |
-| Muse Glimmer 1.5 30B | [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) + [Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) | 32 | 3 | 1,048,576 | ~9.0M | [Muse Glimmer 1.5 setup](docs/recipes/glimmer15.md) |
+| Muse Glimmer 1.5 30B | [INT4 target](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) + [DFlash2 draft](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) | 32 | 3 | 1,048,576 | ~9.0M | [Glimmer 1.5 setup](docs/recipes/glimmer15.md) |
 
 Qwen4's total is the measured GPU KV cache shared across active requests. Qwen4 also supports one to four MI100s with `MI100_XGMI=off`. On one 32 GiB card, the measured limit was 447,744 tokens per request with one DFlash2 proposal per step. [Qwen4 capacity by card count](docs/recipes/qwen4-35b.md#measured-no-xgmi-capacity)
 
-Muse Glimmer 1.5 keeps its publisher's own numerics: packed INT4 weights with per-token INT8 activation quantization, its q4 K/V cache on the 13 global-attention layers and BF16 on the 39 sliding-window layers. Its total is the K/V cache shared across active requests at TP4, about 9.0M tokens on each card.
+Muse Glimmer 1.5's total is the GPU KV cache shared across active requests at TP4, about 9.0M tokens on each card.
 
 Qwen3.8, Bolt and Flint were tested on two to four MI100s across PCIe and XGMI. HY4 supports TP4 on four 32 GiB MI100s with either XGMI or PCIe and keeps its packed Engram tables on SSD.
 
