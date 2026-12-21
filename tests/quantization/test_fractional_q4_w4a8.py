@@ -248,9 +248,11 @@ def test_quantizer_group_sums_cover_every_touched_group(k0: int, length: int):
     either end included -- on both paths:
 
     - the fused quantizer (M >= 128: one wavefront a row), which writes them;
-    - pass 1 then pass 2, the row-shard path of every batch with M <= 64: pass
-      1 promises a zeroed buffer ready for pass 2 and pass 2 adds into it, so
-      the test hands pass 1 a buffer that holds other numbers.
+    - pass 1 then pass 2, the row-shard path of every batch: with several
+      wavefronts a row pass 1 promises a zeroed buffer ready for pass 2 and
+      pass 2 adds into it; with one wavefront a row (every batch of 64 rows and
+      more) pass 2 stores every group of every row itself and pass 1 leaves the
+      buffer alone. The test hands pass 1 a buffer that holds other numbers.
 
     The first version counted ``length // 256`` groups and dropped a half
     group at the end of a slice that began on a group boundary (rank 0's
@@ -300,9 +302,14 @@ def test_quantizer_group_sums_cover_every_touched_group(k0: int, length: int):
         assert torch.equal(amax, x.float().abs().amax(-1)), (
             "pass 1: the slice's amax a row"
         )
-        assert torch.equal(gsum, torch.zeros_like(gsum)), (
-            "pass 1 zeroes every touched group"
-        )
+        if wpr > 1:
+            assert torch.equal(gsum, torch.zeros_like(gsum)), (
+                "pass 1 zeroes every touched group"
+            )
+        else:
+            assert torch.equal(gsum, torch.full_like(gsum, 12345)), (
+                "one wavefront a row: pass 1 leaves the group sums alone"
+            )
         codes, codes_t, scale, gsum2 = w4a8.quantize_with(x, k0, length, mt, amax, gsum)
         assert gsum2 is gsum
         check(gsum, codes, m, "two-pass")

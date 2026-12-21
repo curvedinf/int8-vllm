@@ -175,12 +175,15 @@ __global__ void __launch_bounds__(64) w4a8_quant_amax_kernel(const W4A8QuantPara
     else
       atomicMax((unsigned int *)slot, am);
   }
-  // the group sums (all touched groups, all padded rows) start from zero
-  // A partial group at either end of the slice is one: a slice that starts on a group
-  // boundary and ends inside one has a half group last. (The first kernels counted
-  // L / 256 and dropped it: the fused path left that row unwritten, pass 1 unzeroed.)
+  // With several wavefronts a row the group sums (all touched groups, all padded rows) start
+  // from zero here: pass 2 adds into them. A partial group at either end of the slice is one:
+  // a slice that starts on a group boundary and ends inside one has a half group last. (The
+  // first kernels counted L / 256 and dropped it: the fused path left that row unwritten,
+  // pass 1 unzeroed.)
   const int G = (p.L / 128 + ((p.k0 / 128) & 1) + 1) / 2;  // every group of the row the slice touches
-  if (blockIdx.x == 0)
+  // One wavefront a row, pass 2 stores every group of every row itself: nothing to zero (one
+  // block zeroing [G][mt_rows] was a third of this kernel's time at 2048 rows).
+  if (wpr > 1 && blockIdx.x == 0)
     for (int idx = l; idx < G * p.mt_rows; idx += 64) p.gsum[idx] = 0;
 }
 
@@ -202,6 +205,34 @@ __global__ void __launch_bounds__(64) w4a8_quant_kernel(const W4A8QuantParams p,
   if (l == 0 && w == 0 && p.scale) p.scale[m] = s16;
   const float sc = __half2float(s16);
   v4i d[MAXP];
+  if (wpr == 1) {
+    // One wavefront a row (every M >= 64 batch): the row's group sums accumulate in shared
+    // memory, the fused pass's way, and are stored once. The global atomics that the first
+    // kernels used had every lane of the row adding into one address: 166 GB/s against 725.
+    const int G = (p.L / 128 + ((p.k0 / 128) & 1) + 1) / 2;  // every group of the row the slice touches
+    __shared__ int gs[MAXG];
+    for (int g = l; g < G; g += 64) gs[g] = 0;
+    __syncthreads();
+    for (int i0 = l; i0 < np; i0 += stride * MAXP) {
+      load_round(row, np, i0, stride, d);
+#pragma unroll
+      for (int t = 0; t < MAXP; ++t) {
+        const int i = i0 + stride * t;
+        if (i < np) {
+          int sum;
+          store_codes(p.codes, p.codes_t, (size_t)m * p.L, i, quant8(d[t], sc, &sum));
+          // a piece's 8 columns lie in one group (k0 and the piece start are multiples of 8)
+          atomicAdd(&gs[(p.k0 + 8 * i) / 256 - g0], sum);
+        }
+      }
+    }
+    __syncthreads();
+    for (int g = l; g < G; g += 64) p.gsum[(size_t)g * p.mt_rows + m] = gs[g];
+    const int pad = p.mt_rows - p.M;             // padded rows: zero, written once
+    if (blockIdx.x == 0)
+      for (int idx = l; idx < G * pad; idx += 64) p.gsum[(size_t)(idx / pad) * p.mt_rows + p.M + idx % pad] = 0;
+    return;
+  }
   for (int i0 = w * 64 + l; i0 < np; i0 += stride * MAXP) {
     load_round(row, np, i0, stride, d);
 #pragma unroll
