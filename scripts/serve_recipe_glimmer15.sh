@@ -11,7 +11,7 @@ logs="${LOG_DIR:-$root/logs/serve_recipe_glimmer15}"
 pid_file="$logs/server.pid"
 
 launcher="$root/scripts/serve_recipe_glimmer15.sh"
-served_name=muse-glimmer-1.5-30b-int4
+served_name=muse-glimmer
 recipe_label=GLIMMER15
 
 # Every lever that would replace a published tensor or arithmetic with the

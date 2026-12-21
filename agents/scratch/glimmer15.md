@@ -2,7 +2,7 @@
 
 Active goal: serve `meta-models/Muse-Glimmer-1.5-30B-INT4` with its DFlash-2
 assistant `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` on 4x MI100 as
-`MI100_RECIPE=glimmer15` (API model id `muse-glimmer-1.5-30b-int4`), with
+`MI100_RECIPE=glimmer15` (API model id `muse-glimmer`), with
 4-GPU XGMI, 4-GPU PCIe, 3-GPU (PP3), 2-GPU and 1-GPU profiles, a compose file
 (`docker/mi100/compose.glimmer15.yaml`), a systemd unit and docs, and tuned
 kernels. Updated 2026-12-19 (GEMM engine section added).

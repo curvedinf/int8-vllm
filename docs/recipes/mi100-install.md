@@ -10,6 +10,7 @@ These recipes run an OpenAI-compatible API on a single Linux host with 32 GiB AM
 | [Nemotron Bolt](nemotron_bolt.md) | Text, image, video | `bolt` | 2, 3 or 4 | `nemotron-bolt` | About 24 GiB |
 | [HY4-Flash](hy4-flash.md) | Text, image, video | `hy4` | 4 | `hy4-flash` | About 113 GiB including the n-gram tables |
 | Inkling 2 Mini | Text, image | `inkling2mini` | 2 or 4 | `inkling-2-mini` | About 15 GiB |
+| [Muse Glimmer 1.5 30B](glimmer15.md) | Text, image | `glimmer15` | 1 without XGMI, or 2–4 | `muse-glimmer` | About 17 GiB |
 
 Run `rocm-smi --showtopotype` on the host. Use `MI100_XGMI=on` for a full XGMI mesh among the selected cards and `off` for PCIe. Qwen4 uses tensor parallelism across all selected cards, including its three-card PCIe profile. Qwen3.8, Flint and Bolt use tensor parallelism on two or four cards and three pipeline stages on three cards. Inkling 2 Mini supports two or four cards because it has eight KV heads.
 

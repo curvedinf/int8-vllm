@@ -88,7 +88,7 @@ def test_default_serving_arguments(tmp_path):
     assert _value(argv, "--max-model-len") == "1048576"
     assert _value(argv, "--max-num-seqs") == "32"
     names_at = argv.index("--served-model-name")
-    assert argv[names_at + 1] == "muse-glimmer-1.5-30b-int4"
+    assert argv[names_at + 1] == "muse-glimmer"
     assert "default" in argv[names_at + 1 : names_at + 3]
     spec = json.loads(_value(argv, "--speculative-config"))
     assert spec["num_speculative_tokens"] == 3

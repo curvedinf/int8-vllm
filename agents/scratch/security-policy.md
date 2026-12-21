@@ -73,3 +73,10 @@ service, with the commit kept local on `main`. This approves the configured
 Git name and email as author and committer attribution for that commit only.
 It does not approve contact details in file content, local account paths, or
 any other disclosure.
+
+On 2026-12-21 the user directed renaming the Glimmer 1.5 served model ID to
+`muse-glimmer` for consistency with the other MI100 recipe services, and then
+selected commit-and-push-to-main for the change. This approves the configured
+Git name and email as author and committer attribution for that commit only.
+It does not approve contact details in file content, local account paths, or
+any other disclosure.
