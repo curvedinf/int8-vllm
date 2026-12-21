@@ -40,7 +40,7 @@ sudo systemctl enable --now "$unit"
 systemctl status "$unit"
 ```
 
-Follow startup with `journalctl -u "$unit" -f`. When `http://127.0.0.1:8020/health` is ready, connect your client with the model ID and key from your service configuration. [API access](mi100-install.md#api-access)
+Follow startup with `journalctl -u "$unit" -f`. When `http://127.0.0.1:8020/health` is ready, connect your client with the model ID and key from your service configuration. The server also accepts `default` as a model ID alias for the active model, so clients can keep `default` when switching units. [API access](mi100-install.md#api-access)
 
 Use `sudo systemctl restart "$unit"` after changing the environment file. To stop serving and remove the unit from boot, run `sudo systemctl disable --now "$unit"`.
 

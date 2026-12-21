@@ -93,7 +93,7 @@ serve() {
   local gpu_memory_utilization="${GPU_MEMORY_UTILIZATION:-0.92}"
   if [[ "${TPS:-4}" == 2 ]]; then gpu_memory_utilization="${GPU_MEMORY_UTILIZATION:-0.91}"; fi
   local -a args=(
-    -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name"
+    -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name" default
     "${cpu_bind_args[@]}"
     --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}" --tensor-parallel-size "${TPS:-4}"
     --dtype float16 --load-format "${LOAD_FORMAT:-ais}" --kv-cache-dtype int8_block_g128

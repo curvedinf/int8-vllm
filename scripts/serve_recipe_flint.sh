@@ -161,7 +161,7 @@ serve() {
   local args=(
     -m vllm.entrypoints.openai.api_server
     "${cpu_bind_args[@]}"
-    --model "$MODEL_DIR" --served-model-name flint
+    --model "$MODEL_DIR" --served-model-name flint default
     --host "$HOST" --port "$PORT"
     --pipeline-parallel-size "${MI100_PP_SIZE:-1}" --tensor-parallel-size "${TPS:-4}"
     --max-num-seqs "${C:-12}"

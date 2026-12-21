@@ -142,7 +142,7 @@ serve() {
   local args=(
     -m vllm.entrypoints.openai.api_server
     "${cpu_bind_args[@]}"
-    --model "$MODEL_DIR" --served-model-name nemotron-bolt
+    --model "$MODEL_DIR" --served-model-name nemotron-bolt default
     --enable-prompt-tokens-details
     --override-generation-config '{"temperature":1.0,"top_p":0.95,"max_new_tokens":32768}'
     --host "$HOST" --port "$PORT" --trust-remote-code

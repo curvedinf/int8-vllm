@@ -70,13 +70,13 @@ Verified (unit + one-GPU tests):
 - Checkpoints at `~/models/Muse-Glimmer-1.5-30B-INT4` (15 GiB) and
   `...-assistant` (1.7 GiB), revisions `a40eef96` and `1966a87a`.
 
-Done since, uncommitted in the tree: KV `q4_gs32_zpf16` write kernel (exact
-`fractional_q4_qdq`) and read kernels in `vllm/v1/attention/ops/
-q4_gs32_zpf16.py` with `KVQuantMode`/`CacheDType` and the ROCm unified
-attention wiring (5 tests pass); `scripts/serve_recipe_glimmer15.sh`, the
-`glimmer15` case in `scripts/mi100-serve.sh`, `compose.glimmer15.yaml`,
-`vllm-glimmer15.service`; a single-GPU TP1 boot of the target with real
-weights (coherent greedy output).
+Recipe pieces: KV `q4_gs32_zpf16` write kernel (exact `fractional_q4_qdq`)
+and read kernels in `vllm/v1/attention/ops/q4_gs32_zpf16.py` with
+`KVQuantMode`/`CacheDType` and the ROCm unified attention wiring (5 tests
+pass); `scripts/serve_recipe_glimmer15.sh`, the `glimmer15` case in
+`scripts/mi100-serve.sh`, `compose.glimmer15.yaml`, `vllm-glimmer15.service`;
+a single-GPU TP1 boot of the target with real weights (coherent greedy
+output).
 
 ## GEMM engine (2026-12-19)
 

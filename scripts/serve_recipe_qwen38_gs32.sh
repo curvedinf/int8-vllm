@@ -106,7 +106,7 @@ DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-${HOME}/models/dflash2-ptqr-r1}"  # PTQR run
 
 ARGS=(
   serve "${MODEL_DIR}"
-  --served-model-name "${SERVED_MODEL_NAME}"
+  --served-model-name "${SERVED_MODEL_NAME}" default
   --host "${HOST}"
   --port "${PORT}"
   --tensor-parallel-size 4

@@ -30,7 +30,8 @@ scripts/serve_recipe_glimmer15.sh {start|stop|restart|status|supervise|prune}
 
 Defaults: TP4 over XGMI, the DFlash-2 drafter with 3 speculative tokens,
 `--max-model-len 1048576`, 32 concurrent sequences, AIS weight loading. The
-API id is `muse-glimmer-1.5-30b-int4` on port 8055 (`PORT`).
+API id is `muse-glimmer-1.5-30b-int4` on port 8020 (`PORT`), with `default` as
+an alias.
 
 Environment levers: `NS` (speculative tokens, 3 by default; `SPEC=0`
 disables the drafter), `C`, `MAXLEN`, `MI100_XGMI=off` for PCIe, `TPS`,
@@ -54,7 +55,7 @@ instruments that do work).
 ## Use
 
 ```bash
-curl -s http://127.0.0.1:8055/v1/completions -H 'content-type: application/json' \
+curl -s http://127.0.0.1:8020/v1/completions -H 'content-type: application/json' \
   -d '{"model":"muse-glimmer-1.5-30b-int4","prompt":"...","max_tokens":128}'
 ```
 

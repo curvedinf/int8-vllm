@@ -16,6 +16,5 @@
 - [Bolt boot optimization](boot-optimization.md): boot-time profile and optimizations.
 - [Flint int8 recipe](flint-int8-recipe.md): active goal design map and measurements.
 - [Upstream v0.33.0 merge](upstream-v0330-merge.md): merge state, resolutions and gates.
-- [Flint startup diagnostics](flint-server-recovery-20261112.md) records the compiler disk-quota failure.
 - [Inkling C12 optimization](inkling-c12-optimization.md) records the 2k and 40k workload trials, the frozen numerics and where the paused goal stands.
 - [Muse Glimmer 1.5 INT4 recipe](glimmer15.md): frozen numeric contract, verified kernels and layers, remaining KV/recipe/tuning work.

@@ -113,7 +113,7 @@ print(runtime + math.ceil(table_bytes / 2**30))' "$model/ptqr.json" "${QWEN4_HOS
     --runtime-gib "$runtime_gib" \
     --host-kv-gib "${QWEN4_HOST_KV_GIB:-auto}")"
   local -a args=(
-    -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name"
+    -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name" default
     "${cpu_bind_args[@]}" --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}"
     --tensor-parallel-size "${TPS:-4}" --max-num-seqs "${C:-16}"
     --max-model-len "${MAXLEN:-auto}" --max-num-batched-tokens "${MNBT:-$batch_tokens}"

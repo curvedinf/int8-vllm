@@ -98,19 +98,21 @@ serve() {
   # and quantizes only the 13 global layers. (Quoted as a JSON array the flag
   # is one literal string that matches no layer, and every layer gets q4 K/V
   # without a window.)
-  # A set-but-empty VLLM_API_KEY serves without authentication; the key
-  # file is only read when the variable is unset.
-  if [[ ! ${VLLM_API_KEY+x} && -n "${API_KEY_FILE:-}" ]]; then
-    VLLM_API_KEY="$(tr -d '\r\n' <"$API_KEY_FILE")"
-    export VLLM_API_KEY
-  else
-    export VLLM_API_KEY
+  # A set-but-empty VLLM_API_KEY serves without authentication; only an
+  # unset variable falls back to LLAMA_API_KEY or an explicit key file.
+  if [[ ! ${VLLM_API_KEY+x} ]]; then
+    if [[ -n "${LLAMA_API_KEY:-}" ]]; then
+      VLLM_API_KEY="$LLAMA_API_KEY"
+    elif [[ -n "${API_KEY_FILE:-}" ]]; then
+      VLLM_API_KEY="$(tr -d '\r\n' <"$API_KEY_FILE")"
+    fi
   fi
+  export VLLM_API_KEY
   echo "glimmer15 numeric contract: fractional_q4_w4a8 target (packed uint4 + FP16 scale/offset, per-token INT8 activation fake quant, BF16 GEMM); fractional_q4 W4A16 draft; KV q4_gs32_zpf16 on the 13 global layers and BF16 on the 39 sliding-window layers and the draft; packed Q4_1/Q8_0 vision; no gfx908 INT8 lever; TP=$tp DP=$dps PP=$pp XGMI=${MI100_XGMI:-on}" >&2
   source "$root/scripts/mi100-cpu-map.sh"
   local mm_limit='{"image":4,"video":0}' spec
   local -a args=(
-    -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name"
+    -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name" default
     "${cpu_bind_args[@]}"
     --host "${HOST:-127.0.0.1}" --port "${PORT:-8020}"
     --tensor-parallel-size "$tp" --pipeline-parallel-size "$pp" --data-parallel-size "$dps"
