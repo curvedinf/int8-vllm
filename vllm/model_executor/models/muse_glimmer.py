@@ -34,6 +34,7 @@ adapter/projection stack.
 import inspect
 import itertools
 import math
+import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import islice
@@ -68,6 +69,9 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rmsnorm_apply import rms_norm
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding.bf16_native_chain import (
+    rope_neox_bf16_chain,
+)
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -114,6 +118,10 @@ logger = init_logger(__name__)
 # VLLM_STEP_TIMELINE=1: the captured forward is cut at these points into
 # pieces timed separately (a diagnostic; nothing runs when it is off).
 _CT = _step_timeline.marks_enabled()
+# The Neox rotary embedding as one kernel, bit for bit the eager chain (about 280 us a
+# layer-call at a prefill chunk's shape, twelve eager kernels); VLLM_ROPE_BF16_CHAIN=0
+# keeps the eager chain.
+_ROPE_ONE_KERNEL = os.environ.get("VLLM_ROPE_BF16_CHAIN", "1") == "1"
 
 
 def _text_config(config):
@@ -1482,7 +1490,17 @@ class MuseGlimmerAttention(nn.Module):
         k = k.to(v.dtype)
 
         if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+            rotated = (
+                rope_neox_bf16_chain(
+                    positions, q, k, self.rotary_emb, self.num_heads, self.num_kv_heads
+                )
+                if _ROPE_ONE_KERNEL
+                else None
+            )
+            if rotated is None:
+                q, k = self.rotary_emb(positions, q, k)
+            else:
+                q, k = rotated
 
         if _CT:
             _step_timeline.mark("a.attn")
