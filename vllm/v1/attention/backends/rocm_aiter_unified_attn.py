@@ -906,30 +906,91 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 # (one event pair per attention layer per step) and query the
                 # elapsed times after replay without synchronizing per step.
                 _ev1 = torch.cuda.Event(enable_timing=True) if _at_box else None
-                self.unified_attention(
-                q=query[:num_actual_tokens],
-                k=key_cache,
-                v=value_cache,
-                out=output[:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                seqused_k=seqused_k,
-                max_seqlen_k=max_seqlen_k,
-                softmax_scale=softmax_scale,
-                causal=True,
-                alibi_slopes=self.alibi_slopes,
-                window_size=self.sliding_window,
-                block_table=block_table,
-                softcap=self.logits_soft_cap,
-                q_descale=q_descale,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                sinks=self.sinks,
-                output_scale=output_scale,
-                k_scale_cache=k_scale_cache,
-                v_scale_cache=v_scale_cache,
-                shuffled_kv_cache=self._use_shuffle_kv,
-            )
+                # VLLM_SW_DECODE_3D: a decode-shaped call (up to 8 query tokens a
+                # sequence) on a sliding-window layer with plain BF16 K/V runs the
+                # Triton unified kernel on its 3D split-KV path. AITER's 2D kernel
+                # gives a sequence's window one program: 174 us a layer-call at
+                # window 2048 whatever the context; the window split over 64
+                # segments is 20-34 us. Another summation order: the outputs move
+                # by at most one BF16 unit a layer.
+                _sw3d = (
+                    _os.environ.get("VLLM_SW_DECODE_3D", "0") == "1"
+                    and self.sliding_window is not None
+                    and max_seqlen_q <= 8
+                    and self._kv_quant_mode == KVQuantMode.NONE
+                    and self.alibi_slopes is None
+                    and self.sinks is None
+                    and q_descale is None
+                    and k_descale is None
+                    and v_descale is None
+                    and output_scale is None
+                    and k_scale_cache is None
+                    and v_scale_cache is None
+                    and not self._use_shuffle_kv
+                )
+                if _sw3d:
+                    if not hasattr(self, "_segm_buffers"):
+                        self._alloc_segm_buffers(kv_cache.device)
+                    _os.environ.setdefault("VLLM_UA_3D_MAXQ", "8")
+                    from vllm.v1.attention.ops.triton_unified_attention import (
+                        unified_attention as triton_unified_attention,
+                    )
+
+                    triton_unified_attention(
+                        q=query[:num_actual_tokens],
+                        k=key_cache,
+                        v=value_cache,
+                        out=output[:num_actual_tokens],
+                        cu_seqlens_q=cu_seqlens_q,
+                        max_seqlen_q=max_seqlen_q,
+                        seqused_k=seqused_k,
+                        max_seqlen_k=max_seqlen_k,
+                        softmax_scale=softmax_scale,
+                        causal=True,
+                        alibi_slopes=None,
+                        window_size=self.sliding_window,
+                        block_table=block_table,
+                        softcap=self.logits_soft_cap,
+                        kv_quant_mode=self._kv_quant_mode,
+                        q_descale=None,
+                        k_descale=None,
+                        v_descale=None,
+                        sinks=None,
+                        output_scale=None,
+                        k_scale_cache=None,
+                        v_scale_cache=None,
+                        seq_threshold_3D=self._segm_seq_threshold,
+                        num_par_softmax_segments=self._segm_splits,
+                        softmax_segm_output=self._segm_out,
+                        softmax_segm_max=self._segm_max,
+                        softmax_segm_expsum=self._segm_sum,
+                        max_flash_decoding_splits=self._segm_splits,
+                    )
+                else:
+                    self.unified_attention(
+                    q=query[:num_actual_tokens],
+                    k=key_cache,
+                    v=value_cache,
+                    out=output[:num_actual_tokens],
+                    cu_seqlens_q=cu_seqlens_q,
+                    max_seqlen_q=max_seqlen_q,
+                    seqused_k=seqused_k,
+                    max_seqlen_k=max_seqlen_k,
+                    softmax_scale=softmax_scale,
+                    causal=True,
+                    alibi_slopes=self.alibi_slopes,
+                    window_size=self.sliding_window,
+                    block_table=block_table,
+                    softcap=self.logits_soft_cap,
+                    q_descale=q_descale,
+                    k_descale=k_descale,
+                    v_descale=v_descale,
+                    sinks=self.sinks,
+                    output_scale=output_scale,
+                    k_scale_cache=k_scale_cache,
+                    v_scale_cache=v_scale_cache,
+                    shuffled_kv_cache=self._use_shuffle_kv,
+                )
             if _at_box is not None:
                 if _ev1 is not None:
                     _ev1.record()

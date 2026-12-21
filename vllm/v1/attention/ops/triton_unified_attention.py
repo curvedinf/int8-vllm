@@ -317,6 +317,9 @@ def kernel_unified_attention(
     # instead of letting them override it. Default False preserves the
     # original (causal AND SW) OR mm_prefix behavior for all other models.
     MM_PREFIX_CLAMP_SW: tl.constexpr = False,
+    # VLLM_UA_3D_SPLIT_WINDOW: the 3D segments of a sliding-window decode
+    # partition the window instead of the sequence
+    SPLIT_WINDOW: tl.constexpr = False,
 ):
     # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
@@ -349,7 +352,7 @@ def kernel_unified_attention(
 
     if IS_3D:
         tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
-        if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
+        if (not SPLIT_WINDOW) and segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
             return
     else:
         tiles_per_segment = 0
@@ -469,6 +472,8 @@ def kernel_unified_attention(
         MAX_MM_RANGES,
         mm_prefix_range_ptr,
         seq_idx,
+        SPLIT_WINDOW,
+        NUM_SEGMENTS_PER_SEQ,
     )
 
     # iterate through tiles (now limited to the sliding window range)
@@ -916,6 +921,7 @@ def reduce_segments(
     BLOCK_Q: tl.constexpr,  # int
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,  # int
     USE_FP8: tl.constexpr,  # bool
+    SPLIT_WINDOW: tl.constexpr = False,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
@@ -941,6 +947,10 @@ def reduce_segments(
 
     # create masks for subsequent loads
     act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
+    if SPLIT_WINDOW:
+        # the segments partition the window: every index was written this call
+        # (an empty one with its empty state), none is the sequence arithmetic's
+        act_num_segments = NUM_SEGMENTS_PER_SEQ
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
         [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
     )
@@ -1352,6 +1362,10 @@ def unified_attention(
     # KV with a tiny grid (~num_seqs CTAs), which is catastrophically
     # slow at long context on MI100.
     _ua_3d_maxq = int(os.environ.get("VLLM_UA_3D_MAXQ", "1"))
+    # VLLM_UA_3D_SPLIT_WINDOW: a sliding-window decode's 3D segments partition
+    # the window rather than the sequence (a long context's window is a few
+    # tiles at its end: counted from position 0, one segment scans it alone)
+    _split_window = os.environ.get("VLLM_UA_3D_SPLIT_WINDOW", "0") == "1"
     # Short prefix-cache tails need split-K too, but retain the prefill
     # kernel's unquantized Q / FP16-MFMA arithmetic over INT8 KV storage.
     split_prefill = (
@@ -2144,6 +2158,7 @@ def unified_attention(
         USE_TD=use_td,
         USE_TD_QO=use_td_qo,
         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
+        SPLIT_WINDOW=_split_window,
         **launch_kwargs,
     )
 
@@ -2167,4 +2182,5 @@ def unified_attention(
             BLOCK_Q=BLOCK_Q,
             NUM_SEGMENTS_PER_SEQ=actual_num_splits,
             USE_FP8=output_scale is not None,
+            SPLIT_WINDOW=_split_window,
         )

@@ -88,6 +88,16 @@ serve() {
   # and the call is 9% faster at the verify shape (ledger
   # GLIMMER15_EXCHANGE_ONE_COLLECTIVE_20261220).
   export AITER_UA_2D_STAGES="${AITER_UA_2D_STAGES:-3}"
+  # The 39 sliding-window layers at a decode step (up to 8 query tokens a
+  # sequence) take the fork's Triton unified kernel on its 3D split-KV path
+  # with the window split over the segments. AITER's 2D kernel gives a
+  # sequence's 2048-token window one program, 174 us a layer-call at any
+  # context; the split takes 19-33 us, and an engine step is 6-7 ms shorter
+  # from 2k up. Another summation order, within the rounding the un-split
+  # kernel carries; 128 greedy tokens identical on 38 requests (ledger
+  # GLIMMER15_SW_DECODE_SPLIT_20261221). VLLM_SW_DECODE_3D=0 keeps AITER.
+  export VLLM_SW_DECODE_3D="${VLLM_SW_DECODE_3D:-1}"
+  export VLLM_UA_3D_SPLIT_WINDOW="${VLLM_UA_3D_SPLIT_WINDOW:-1}"
   export HIP_VISIBLE_DEVICES="$devices" CUDA_VISIBLE_DEVICES="$devices"
   export VLLM_USE_V2_MODEL_RUNNER=1
   export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=1

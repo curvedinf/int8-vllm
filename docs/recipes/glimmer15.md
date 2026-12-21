@@ -158,6 +158,17 @@ of the two below that. Where the kernel does not run the eager steps do, to the
 same values; `VLLM_SANDBICH_ONE_KERNEL=0` keeps them everywhere. `silu_mul`
 reads eight elements a thread.
 
+The 39 sliding-window layers' attention at a decode step (up to 8 query
+tokens a sequence) runs the fork's Triton unified kernel on its 3D split-KV
+path with the window split over the segments (`VLLM_SW_DECODE_3D=1`,
+`VLLM_UA_3D_SPLIT_WINDOW=1`). AITER's 2D kernel gives a sequence's
+2048-token window one program, 174 µs a layer-call at any context; the split
+takes 19–33 µs, and an engine step is 6–8 ms shorter from 2k up (at NS=7,
+C1: 58.7 / 67.7 / 77.7 → 51.4 / 59.8 / 70.1 ms at 22k / 110k / 198k). It is
+another summation order, within the rounding the un-split kernel carries; 128
+greedy tokens are identical on 38 requests (ledger
+`GLIMMER15_SW_DECODE_SPLIT_20261221`).
+
 Decode at low concurrency (greedy, short prompts): at NS=7 an engine step is
 49.7 ms at C1, 54.8 ms at C2 and 68.8 ms at C4 (ledger
 `GLIMMER15_NS7_DEFAULT_20261221`); at NS=3 the same tree reads 44.7 / 51.8 /

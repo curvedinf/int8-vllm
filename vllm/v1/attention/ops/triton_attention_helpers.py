@@ -166,6 +166,8 @@ def compute_tile_loop_bounds(
     MAX_MM_RANGES: tl.constexpr = 0,
     mm_prefix_range_ptr=None,
     seq_idx=0,
+    SPLIT_WINDOW: tl.constexpr = False,
+    WINDOW_SPLITS: tl.constexpr = 1,
 ):
     """Compute the tile-loop bounds ``(loop_lo, loop_hi)`` and the
     derived ``max_seq_prefix_len`` used for per-tile masking.
@@ -272,7 +274,17 @@ def compute_tile_loop_bounds(
         tile_start = tl.maximum(0, first_allowed_key // TILE_SIZE)
         tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
 
-    if IS_3D:
+    if IS_3D and SPLIT_WINDOW and SLIDING_WINDOW > 0:
+        # The segments partition what the window pruning kept, not the whole
+        # sequence: at a long context a 2048-token window is a few tiles at its
+        # end, and segments counted from position 0 put all of it in one of them
+        # while the rest exit (an empty segment stores its empty state, which
+        # the reduce skips).
+        window_span = tile_end - tile_start
+        window_tiles = (window_span + WINDOW_SPLITS - 1) // WINDOW_SPLITS
+        loop_lo = tile_start + min(segm_idx_or_0 * window_tiles, window_span)
+        loop_hi = tile_start + min((segm_idx_or_0 + 1) * window_tiles, window_span)
+    elif IS_3D:
         loop_lo = max(segm_idx_or_0 * tiles_per_segment_or_0, tile_start)
         loop_hi = min((segm_idx_or_0 + 1) * tiles_per_segment_or_0, tile_end)
     else:

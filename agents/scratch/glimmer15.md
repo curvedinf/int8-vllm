@@ -912,3 +912,31 @@ mixed runs, not on W2 / 2k prompts. Measured at NS=3 (the NS=7 numbers are above
   w4a8_stream_lean.hip: unconditional loads through clamped rows and columns, pointers that
   advance by constants; lean_test.py is the 336-case harness). The exact-split prototype
   (streamx) was bit for bit but slower: 120 -> 138 us on gate_up, its dots through memory.
+
+- The window layers' decode scan: DONE (row GLIMMER15_SW_DECODE_SPLIT_20261221; the launcher exports
+  VLLM_SW_DECODE_3D=1 VLLM_UA_3D_SPLIT_WINDOW=1). The fork's Triton unified kernel on its 3D path,
+  the segments partitioning the window (compute_tile_loop_bounds; the kernel's early return and the
+  reduce's segment count follow): 174 -> 19 us a layer-call at C1, 179 -> 33 at C4, 6.8 -> 0.7 ms a
+  step; C1's engine step -7 to -8 ms at every context. Against FP32 1.1 bf16 units of |out| max where
+  the un-split kernel's own is 0.7-1.1; 128 greedy tokens identical on 38 requests (max |d| 0.52).
+  The first version dropped the lone last token's own tile for an odd query length at a context where
+  the sequence arithmetic retires the last segment -- tests/v1/attention/
+  test_triton_unified_window_split.py pins it. Lesson: judge a reordered kernel against an FP32
+  reference in units of the OUTPUT's scale, not by raw bit distance (denormal-range bits are hundreds
+  of "units" for nothing), and write the reference's window per QUERY, not per block.
+- Mixed prefill + decode, first numbers (the sw3d boot, NS=7): a cold 183k prefill takes 177 s and
+  the decoding streams get one step a chunk: inter-token 82 -> 1533 ms at C4 (12.3 -> 0.7 tok/s a
+  stream), 66 -> 1616 ms at C1. The launcher's mixed prefill policy (VLLM_GFX908_MIXED_PREFILL_TOKENS
+  / _INTERVAL: a bounded prefill chunk every N steps, pure decode steps between) is unset for
+  glimmer15. mixed_run.sh <tag> [VAR=...] runs three cases (C4 at 22k with a cold 183k, C1 at 110k
+  with a cold 183k, C4 at 22k with a cold 37k; distinct cold texts); mixed_table.py prints them.
+- The global q4 layers at long context: a pure read at the kernels' pattern is 730-870 GB/s (the
+  whole 198k context in 40 us) where the decode kernel takes 653 us: kv_read_bench.py. More segments
+  do not help it (256: -22% at C1, nothing at C4). q4_decode_via_prefill_bench.py times the FlyDSL
+  PREFILL kernel (a 64-row block = 8 query tokens x 8 heads) with 8-256 segments against the served
+  decode path: written, not run yet. If it wins, long-context decode goes through it; else a new
+  decode kernel (the user's rule: FlyDSL).
+- The streaming GEMM's lean loop (agents/tmp/glimmer15/proto/w4a8_stream_lean.hip, lean_test.py): bit
+  for bit in 132 cases, but -5% at 8-32 rows (262 -> 249 us a layer) and -24% at 64 rows (817 ->
+  622): the kernel is not issue-bound at C1-C4 row counts; its loads run at half a copy's rate.
+  Parked as a small exact item (C8's 64-row path is where it pays).
