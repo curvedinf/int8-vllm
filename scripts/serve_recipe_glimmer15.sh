@@ -135,14 +135,15 @@ serve() {
       echo "Muse Glimmer 1.5 INT4 DFlash-2 checkpoint missing at $draft" >&2
       return 1
     fi
-    # NS=3 by default: under the recipe's sampling the first three drafted
-    # positions carry almost all of the accepted tokens, and every further
-    # position adds verify rows to the step. W1 at a shared 44k prefix and
-    # C32: 218-238 tok/s at NS=3, 141-170 at NS=7 (ledger
-    # GLIMMER15_NS_SWEEP_AFTER_KV_FIX_20261219). Cold short prompts with high
-    # acceptance (W2) run best at NS=7; predictable text under greedy
-    # diagnostics at NS=15.
-    spec="$("$python" - "$draft" "${NS:-3}" <<'PY'
+    # NS=7 by default, one value for every concurrency (the owner's choice,
+    # 2026-12-21; never NS by batch size). Chosen at C8 on the recipe's real
+    # text under its sampling, per stream: at NS 3 / 7, W1 (agent-steady) reads
+    # 36.8 / 29.1 tok/s and 22k / 110k / 198k contexts 31 / 20, 24 / 16, 17 / 11;
+    # W2 (cold 2k prompts whose continuations stay acceptable deep into the
+    # block) 31.7 / 38.3. NS=3 decodes ordinary prose faster; the longer draft
+    # is kept for the workloads that take it. NS=4/5/6/15 read below both
+    # (ledger GLIMMER15_NS_AT_C8_20261221).
+    spec="$("$python" - "$draft" "${NS:-7}" <<'PY'
 import json, sys
 # The assistant stores a BF16 KV cache on every layer: it never inherits the
 # target's quantized cache.

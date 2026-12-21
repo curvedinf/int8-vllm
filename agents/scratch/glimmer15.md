@@ -848,6 +848,17 @@ graph-timed):
   at C1 for NS 3 / 7 / 15 (tokens a step 2.5 -> 2.9 -> ~3.1 under sampling; greedy   4 -> 8 -> 16).
   RULE from the user: one NS for every concurrency, chosen at C8 alone (no NS by batch
   size; vLLM's dynamic schedule stays unused). The C1 / C2 / C4 work runs at that NS.
+  Measured at C8 (row GLIMMER15_NS_AT_C8_20261221): real text under the recipe's sampling,
+  per stream: W1 36.8 / 29.1 / 21.2 tok/s at NS 3 / 7 / 15, W2 31.7 / 38.3 / 35.8. The
+  owner then asked for the prompt sizes that occur (20k-200k) and for NS 4 / 5 / 6 too:
+  22k / 110k / 198k, served: NS=3 31 / 24 / 17, NS=7 20 / 16 / 11, the others between or
+  below. DECISION (the owner's): NS=7 for everything, for the workloads that take a longer
+  draft; the launcher's default moved 3 -> 7. (decode_w8_run.sh runs W1 / W2 at C8;
+  decode_ab_run.sh takes CS=, PS=, ALL_GREEDY=1; decode_long_ns_run.sh <tag> NS=<n> the
+  long contexts at C8; decode_long_table.py.) All C1 / C2 / C4 work from here runs at
+  NS=7: 8 / 16 / 32 rows a step (C4 takes the streaming GEMM's two-row-tile path, C8 the
+  four-row-tile one), so the under-8-row norm case is gone and the GEMM's MT=2 and MT=4
+  paths are in scope.
 
 Measuring decode: bench_served.py reports ms PER DRAFT (x C for an engine step) and its
 tokens_per_step counts accepted drafts (not the bonus token); ab_run.sh's summary line and
@@ -858,3 +869,46 @@ drafts) while greedy is identical: judge numerics with greedy probes (decode_pro
 decode_boot_probe.sh base|new, decode_probe_cmp.py). The piecewise decode timeline
 (decode_tl_run.sh) costs ~20 us a piece and far more after a collective: rank sections
 against standalone graph-timed microbenchmarks, not against it.
+
+NS=7 baseline on commit 3bf9fd53fc's tree (row GLIMMER15_NS7_DEFAULT_20261221; the launcher's
+default is 7 now): greedy engine steps 49.7 / 54.8 / 68.8 ms at C1 / C2 / C4 over short
+prompts; on the excerpt at 22k / 110k / 198k: C1 58.7 / 67.7 / 77.7, C2 68.6 / 109.6 / 109.8,
+C4 100.8 / 134.4 / 177.2 ms; sampled at 110k C1 70.7 ms (34.5 tok/s a stream), C4 148.8.
+W1 at C32 under the recipe's sampling: decode 404-441 -> 271-303 tok/s, a request p50
+22-24 -> 32-36 s; W2 340-366 -> 456-489 tok/s. The prefill-only readings of that boot
+(1883 / 1791 / 1666) are the day's lowest: a direct NS=7 / NS=3 prefill-only A/B is needed
+before attributing them (the prefill path does not read NS; draft_slots shave a few tokens
+off each chunk).
+
+The user's workload, stated 2026-12-21: prompts of 20k-200k tokens, and mixed prefill +
+decode more common than either alone. So C1-C4 work is judged on long contexts and on
+mixed runs, not on W2 / 2k prompts. Measured at NS=3 (the NS=7 numbers are above):
+
+- Decode at long context (decode_long_bench.py <port> <C> <reps 1|5|9> <G> [greedy|served];
+  the excerpt repeated, about 22k / 110k / 198k tokens): C1 55.6 / 57.2 / 62.9 ms a step
+  (63 / 46 / 56 tok/s a stream), C2 60.6 / 74.0 / 89.4, C4 73.6 / 96.4 / 115.2.
+- Where the growth goes: the 13 global q4 layers scan the whole context every step at
+  12-66 GB/s (attn_split_bench.py: 64 segments as served -- C1 88 / 371 / 653 us a
+  layer-call at 22k / 110k / 198k; 256 segments only -22% at C1 and nothing at C4), and the
+  39 sliding layers cost a flat 174 us a layer-call (6.8 ms a step) at any context >= 2048:
+  AITER's 2D kernel, one program a sequence over 32-token pages (attn_long_bench.py).
+  Three kernels -- Triton, the FlyDSL prefill (52 GB/s at 40k) and the FlyDSL decode --
+  all plateau near 50 GB/s on these reads while a copy of the same card reads 500+:
+  kv_read_bench.py (a pure read at the kernels' pattern, identity against random pages) is
+  written to tell the memory system from the kernels before any rewrite.
+- The fork's Triton unified kernel has a 3D split-KV path (the int8 recipe's decoders went
+  16.5 -> 2 ms a call with it at 20k); sw_decode_bench.py compares it with AITER's 2D kernel
+  on the window layers' values and time.
+- Mixed prefill + decode: VLLM_GFX908_MIXED_PREFILL_TOKENS / _INTERVAL bound the prefill
+  chunk while decoders run and give them pure-decode steps between (built for the Qwen
+  recipes: MIXED_LOAD_FINAL_20261010, decoders 4-5 -> 25 tok/s during injected prefills,
+  the prefills' TTFT about doubled). Not set for glimmer15. mixed_run.sh <tag> [VAR=...]
+  with mixed_bench.py measures it (the bench wants distinct cold texts a case and a guard
+  for streams without gaps: fixing).
+- The streaming GEMM's steady iteration (isa_one_step.py): 183 instructions for 8 MFMAs --
+  38 essential, the rest predication (31), 64-bit address arithmetic (31), moves (18). At
+  the throttled clock with 1.3 wavefronts a SIMD those ARE the 2.3 us iteration; so the
+  lever is an instruction diet of the same arithmetic (agents/tmp/glimmer15/proto/
+  w4a8_stream_lean.hip: unconditional loads through clamped rows and columns, pointers that
+  advance by constants; lean_test.py is the 336-case harness). The exact-split prototype
+  (streamx) was bit for bit but slower: 120 -> 138 us on gate_up, its dots through memory.

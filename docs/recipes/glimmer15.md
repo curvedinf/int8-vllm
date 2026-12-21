@@ -103,19 +103,20 @@ are in `docs/recipes/surface_experiments_ledger.jsonl`.
 ## Performance
 
 At TP4 under the recipe's sampling (temperature 1.0, top-p 0.95, top-k 20),
-three repeats per boot, by the drafter's `NS`:
+three repeats per boot, by the drafter's `NS` (2026-12-21, the tree of
+commit 3bf9fd53fc):
 
-| Workload (procedure W1-W5) | NS=3 (default) | NS=7 |
+| Workload (procedure W1-W5) | NS=7 (default) | NS=3 |
 |---|---|---|
-| W1 agent-steady, C32, shared 44k prefix: decode, step, request p50 | **262-311 tok/s** (about 8 per stream), 0.26-0.29 s, 29-33 s | 141-170 tok/s (before the attention kernel, the norm, the joined projection and the quantizer; not re-measured), 0.55-0.64 s, 51-59 s |
-| W1 agent-steady, C12, shared 22k prefix: decode, step, request p50 | **221-239 tok/s** (about 18 per stream), 0.14-0.16 s, 14-15 s | 159-188 tok/s (same), 0.23-0.26 s, 19-21 s |
-| W2 agent-cold, C12, 2k prompts: decode | 298-321 tok/s | 330-354 tok/s (same) |
+| W1 agent-steady, C32, shared 44k prefix: decode, step, request p50 | 271-303 tok/s, 0.36-0.41 s, 32-36 s | **404-441 tok/s**, 0.19-0.21 s, 22-24 s |
+| W1 agent-steady, C12, shared 22k prefix: decode, step, request p50 | 233-261 tok/s, 0.16-0.18 s, 14-16 s | 240-283 tok/s, 0.12-0.13 s, 12-13 s |
+| W2 agent-cold, C12, 2k prompts: decode, step, request p50 | **456-489 tok/s**, 0.15-0.16 s, 20-22 s | 340-366 tok/s, 0.12 s, 21-23 s |
 
-Tokens per step are 2.5 (NS=3) and 2.9 (NS=7) in W1: under sampling the
-per-position acceptance is `[0.69, 0.47, 0.30, 0.19, 0.14, 0.11, 0.09, …]`,
-the same at every NS, so each dropped position mostly removes verify rows
-from the step. TTFT is 1.1-1.2 s for W1 at C12 and 2.4-2.6 s at C32 on the
-warmed shared prefix.
+Tokens a step in W1 are 2.5-2.9 at NS=3 and 3.2-3.6 at NS=7: under sampling
+the per-position acceptance is `[0.76, 0.61, 0.45, 0.33, 0.25, 0.23, 0.17,
+…]`, the same at every NS, so each further position adds verify rows (a
+step's rows are C x (1 + NS)) for fewer tokens. TTFT is 1.4-1.7 s for W1 at
+C12 and 2.4-2.9 s at C32 on the warmed shared prefix.
 
 Single-stream prefill (raw completions, one request): 2069 tok/s at 10k
 tokens, 1971 at 21.7k, 1822 at 40k at the recipe's 2048-token prefill chunks
@@ -157,12 +158,15 @@ of the two below that. Where the kernel does not run the eager steps do, to the
 same values; `VLLM_SANDBICH_ONE_KERNEL=0` keeps them everywhere. `silu_mul`
 reads eight elements a thread.
 
-Decode at low concurrency (NS=3, greedy, short prompts): an engine step is
-44.7 ms at C1 (88 tok/s a stream), 51.8 ms at C2 (76 a stream) and 57.6 ms at
-C4 (69 a stream). The step is GPU-bound (the worker's CPU phases are 4 ms of
-it). The one-kernel RoPE, the eager boundary and the row-amax exchange without
-its `amax` launch took it from 46.3 / 55.8 / 62.0 ms, bit for bit (ledger
-`GLIMMER15_DECODE_C1_C4_ONE_KERNEL_ROPE_20261221`).
+Decode at low concurrency (greedy, short prompts): at NS=7 an engine step is
+49.7 ms at C1, 54.8 ms at C2 and 68.8 ms at C4 (ledger
+`GLIMMER15_NS7_DEFAULT_20261221`); at NS=3 the same tree reads 44.7 / 51.8 /
+57.6 ms. On the repository excerpt at 22k / 110k / 198k tokens the NS=7 step
+is 58.7 / 67.7 / 77.7 ms at C1, 68.6 / 109.6 / 109.8 at C2 and 100.8 / 134.4 /
+177.2 at C4. The step is GPU-bound (the worker's CPU phases are 4 ms of it).
+The one-kernel RoPE, the eager boundary and the row-amax exchange without its
+`amax` launch took the NS=3 step from 46.3 / 55.8 / 62.0 ms, bit for bit
+(ledger `GLIMMER15_DECODE_C1_C4_ONE_KERNEL_ROPE_20261221`).
 
 The recipe keeps TP4. `docs/gfx908_tp_layout_report.md` measures what each
 collective costs at this model's shapes and why neither a data-parallel

@@ -91,7 +91,7 @@ def test_default_serving_arguments(tmp_path):
     assert argv[names_at + 1] == "muse-glimmer"
     assert "default" in argv[names_at + 1 : names_at + 3]
     spec = json.loads(_value(argv, "--speculative-config"))
-    assert spec["num_speculative_tokens"] == 3
+    assert spec["num_speculative_tokens"] == 7
     assert spec["kv_cache_dtype"] == "bfloat16"
     assert "--mm-encoder-tp-mode" in argv and "data" in argv
 
