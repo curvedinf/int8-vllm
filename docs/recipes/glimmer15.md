@@ -115,8 +115,8 @@ the same at every NS, so each dropped position mostly removes verify rows
 from the step. TTFT is 1.1-1.2 s for W1 at C12 and 2.4-2.6 s at C32 on the
 warmed shared prefix.
 
-Single-stream prefill (raw completions, one request): 1808 tok/s at 10k
-tokens, 1729 at 21.7k, 1623 at 40k. Without the drafter a decode step is
+Single-stream prefill (raw completions, one request): 1986 tok/s at 10k
+tokens, 1898 at 21.7k, 1776 at 40k. Without the drafter a decode step is
 37 ms for one stream and 76 ms at C32 over short contexts (422 tok/s on
 predictable text). The decode step is GPU-bound; where it goes, what was
 fixed (the row-amax exchange, the prefill attention launch, the
@@ -133,6 +133,18 @@ The recipe keeps TP4. `docs/gfx908_tp_layout_report.md` measures what each
 collective costs at this model's shapes and why neither a data-parallel
 attention block nor another split of the weights would make the step
 faster; `LAYOUT=tp4|tp2dp2|dp4|tp1` boots the alternatives.
+
+A prefill chunk's two all-reduces a layer (2048 x 6656 BF16, 26 MiB) take
+the custom all-reduce's BF16 2-stage kernel: the serve script sets
+`VLLM_TP_AR_OWN_DTYPE_MIN_BYTES=8388608`, so a 16-bit message of 8 MiB and
+up goes to the kernel in its own dtype instead of the fp32 path (upcast, a
+52 MiB fp32 all-reduce, downcast). The kernel upcasts every operand, sums
+in fp32 in the same order and rounds once, so its outputs are the fp32
+path's bit for bit (same-scale, wide-range and spread-exponent partials on
+three shapes); a call takes 0.87 ms against 1.88 in a graph on the four
+cards, and a 40k prompt prefills 9% faster. Messages under 8 MiB, decode's
+included, keep the fp32 path. `VLLM_TP_AR_OWN_DTYPE_MIN_BYTES=0` restores
+the fp32 path everywhere.
 
 Tests: `tests/quantization/test_fractional_q4.py`,
 `tests/quantization/test_fractional_q4_w4a8.py`,

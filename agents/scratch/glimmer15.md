@@ -597,7 +597,8 @@ The ask: make prefill faster, starting with the q4 attention; measured, not argu
 Landed: a FlyDSL prefill kernel for the 13 global layers' q4 cache
 (int8-aiter `gfx908_q4_gs32_prefill.py`; dispatched by `unified_attention_q4_gs32` for
 max_seqlen_q > 64, `VLLM_Q4_PREFILL_FLYDSL=0` keeps Triton; rows GLIMMER15_Q4_PREFILL_FLYDSL,
-GLIMMER15_AR_OWN_DTYPE, GLIMMER15_PREFILL_ANATOMY in the ledger). One 2048-token chunk a
+GLIMMER15_AR_BF16_2STAGE, GLIMMER15_AR_OWN_DTYPE_CORRECTION, GLIMMER15_PREFILL_ANATOMY in
+the ledger). One 2048-token chunk a
 layer-call on an idle card: 27.6 -> 16.4 ms at 40k (1.69x), 14.5 -> 8.65 at 21.7k, 6.45 -> 4.01
 at 10k. Served (TP4, plain script, probe 8/8 identical to the fused-norm boot, |d| 0.000000):
 prefill of one request 1800/1706/1551 -> 1808/1729/1623 tok/s at 10k/21.7k/40k. Numerics: the
@@ -630,19 +631,30 @@ user's hardware decision, not a kernel's.
 
 Measured bounds (so nobody re-derives them): the tile GEMMs at M = 2048 deliver 45-49 TOPS at
 47-54% of the MFMA rate with the clock at 687-737 MHz under the 105 W cap (power-bound: a more
-efficient kernel trades MFMA duty for clock); between peers over XGMI a GPU reads or writes
-18 GB/s from one peer and 50 GB/s over three (`agents/tmp/glimmer15/ar_fabric/`), the custom
-all-reduce's FP32 2-stage runs at that rate (52 MiB in 1.57 ms in a graph), its BF16 2-stage at
-23 GB/s (26 MiB in 1.76 ms), and RCCL takes 3.5-5.2 ms at 32 channels; the raw BF16 MFMA rate
-is 205-215 GMAC/s/CU against int8's 507.
+efficient kernel trades MFMA duty for clock); between peers over XGMI a GPU reads 17.5-18.6 GB/s
+from one link (26 MiB in 1.42 ms; 78 MiB over three in 1.49) and writes 16.3 (78 MiB in 1.60),
+at 16 B a lane and 36 x 512 threads (`agents/tmp/glimmer15/ar_fabric/`); more concurrency is
+slower (120 x 1024 with four reads a lane: 14 GB/s a link); the custom all-reduce's 2-stage moves
+13 MiB a link for 26 MiB of BF16 and 26 for 52 of fp32: 0.80 ms and 1.57 ms in a graph, both at
+that rate; RCCL takes 3.5-5.2 ms at 32 channels; the raw BF16 MFMA rate is 205-215 GMAC/s/CU
+against int8's 507.
+
+Second landed: the prefill all-reduce in its own dtype (row GLIMMER15_AR_BF16_2STAGE). A chunk's
+two all-reduces a layer (2048 x 6656 BF16, 26 MiB) took the fork's fp32 path (upcast, 52 MiB
+fp32 2-stage, downcast: 1.75-1.88 ms a call in a graph); the 2-stage kernel upcasts every
+operand and sums in fp32 itself, so `VLLM_TP_AR_OWN_DTYPE_MIN_BYTES=8388608` (the serve script's
+default; read in the op `torch.ops.vllm.all_reduce`) sends it the BF16 message: 0.86 ms with the
+copy into the uncached shared buffer, bit for bit the fp32 path's output (three shapes, same-scale,
+wide-range and spread-exponent partials). Served: prefill of one request 1808/1729/1623 ->
+1986/1898/1776 tok/s at 10k/21.7k/40k, W2's cold TTFT 10.1/10.8/11.3 -> 9.1/9.8/10.2 s, probe
+8/8 identical (|d| 0.000000), W1 and decode within their spread (messages under 8 MiB keep the
+fp32 path; the verify batch is 1.7 MiB).
 
 Tried and not kept (all against the committed kernel, interleaved where it mattered):
-- the all-reduce in its own dtype for messages of 8 MiB and up (bit for bit with the fp32
-  path on seven shapes; `VLLM_TP_AR_OWN_DTYPE_MIN_BYTES`, left in as an off switch): the
-  BF16 kernel is slower than the FP32 one by more than the two conversion kernels it spares --
-  served, prefill 1750/1680/1562 against 1801/1722/1619. The serve script does not set it.
 - one-stage (3.4 ms), 16-36 blocks and 256-512 threads (under 6%), a reduce-then-push and
-  4-elements-a-thread 2-stage HIP kernels (3.3 and 4.7 ms): none beat the FP32 2-stage.
+  4-elements-a-thread 2-stage HIP kernels (3.3 and 4.7 ms): none beat the 2-stage. The HIP ones
+  read four consecutive 16-B elements a lane, a 64-B stride across the wavefront, which this
+  path serves at about half the rate of 16 B a lane (1.95 against 0.93 ms for the same work).
 - the attention kernel with two row groups a wavefront (214 VGPR + 68 AGPR, 16.6 ms), a K
   double buffer (23.4), three blocks a CU through a 21.6 KB LDS footprint (18.8), odd blocks
   started late with s_sleep to de-phase a CU's wavefronts (no change), the scores issued one
@@ -664,6 +676,17 @@ Traps (each cost a debugging round):
 - Interleaved timing is not optional on this card: the same kernel read 15.3 ms and 19.5 ms in
   two processes an hour apart; compare variants within one warmed process
   (`flydsl_q4_prefill_vs.py`).
+- `g._all_reduce_dispatch(x)` is `torch.ops.vllm.all_reduce` under `use_custom_op_call` (set on
+  ROCm), and the op applies the fp32 path itself: a bf16 tensor timed through it measures the
+  fp32 path, and a switch placed in `GroupCoordinator.all_reduce` never runs in serving. Time
+  `ca_comm.all_reduce(x, registered=False)` for the kernel's own path; put switches in the op.
+  The GLIMMER15_AR_OWN_DTYPE_20261221 row compared that path with itself.
+- All-zero data crosses XGMI about 1.8x faster than any other pattern: a fabric harness whose
+  output fed back into its input read 0.50 ms a call once its sums had wrapped to zero. Give a
+  timing kernel an input nothing overwrites, and random data.
+- The served prefill figures of one unchanged tree spread about 3% boot to boot (1808/1729/1623,
+  1801/1722/1619, 1750/1680/1562): an A/B inside that is noise; want two boots a side, or the
+  timeline's sections.
 
 Left for prefill, in order of size: card 2's clock (user's); the all-reduce's bytes (a BF16
 2-stage custom kernel at the fabric's rate would take 0.8 ms against the 1.9 ms a call of the
