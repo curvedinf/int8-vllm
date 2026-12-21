@@ -758,10 +758,41 @@ Rule: a change that can fall back needs the fallback tested as a path, not only 
 
 Left for prefill, in order of size: card 2's clock (user's: its GEMMs take 25% longer than the
 other ranks' at the same power, and the other three ranks wait 150 ms a chunk for it); the tile
-GEMM's energy a MAC (a taller M tile for prefill: 52% of the pace's chunk, the bare-loop gap above);
-the q4 kernel's staging and softmax (53% of it, additive: ~12% of a chunk); the copy into the
-uncached shared buffer before every all-reduce (0.06 ms a call: 0.5%); the sampler and drafter's
-5%; the sliding-window Triton kernel (about 0.97 ms a layer-call, ~4% of a chunk, no better kernel
-found); the small eager pairs left in a layer -- the attention's output gate (sigmoid x product,
-two kernels, 4 ms a chunk) and the o_proj input's quantizer (pass 1, a 2048 x 4 exchange, pass 2:
-8 ms a chunk for a [2048 x 1024] input, the exchange costing more than the codes).
+GEMM with a 256-row block (not started; the k-steps are lean -- the nibbles feed the MFMA in
+place -- and a stage's ~1,500 cycles outside them are loads, stores and barriers; a 256-row
+block reads 24 KB a stage for twice the MACs, under the measured 7.8 B/cycle/CU bound; a
+reshape of the main loop and the group epilogue, multi-hour); the q4 kernel's staging and
+softmax (53% of it, additive: ~12% of a chunk); the copy into the uncached shared buffer before
+every all-reduce (0.06 ms a call: 0.5%); the sampler and drafter's 5%; the sliding-window Triton
+kernel (about 0.97 ms a layer-call, ~4% of a chunk, no better kernel found).
+
+The chunk size is the owner's decision (rows GLIMMER15_CHUNK_4096_20261221, measured, and
+GLIMMER15_CHUNK_8192_20261221, rejected): 2048 was the only size ever served. At 4096 a prefill
+of one request reads 2140 / 2023 / 1942 tok/s at 10k / 21.7k / 40k against 2069 / 1971 / 1822,
+from attention (-13%) and the small eager sections (-14%); 8192 is slower than both. But every
+long prompt's logprobs move (92-97% of positions, mean |d| 0.05-0.10 nats) and W1's acceptance
+with them (-5% tokens a step), so the recipe keeps 2048; MNBT=4096 takes it.
+
+Why the chunk size moves the numerics -- the finding to keep: a row's prefill result follows the
+shape of its step through the custom all-reduce. Everything else is row-invariant between a
+2048-row and a 4096-row call (agents/tmp/glimmer15/rowinv_attn.py: the quantizers, the tile GEMM's
+split, the sliding-window AITER kernel, the FlyDSL q4 kernel; ar_rowinv.py on four cards: the
+FP32 exchange). The BF16 2-stage all-reduce is not quite: 1-2 of 13.6 M values differ with the
+message's size (its slices move). One bf16 unit a call, 104 calls and 52 layers of int8 rounding
+decisions later, 92-97% of a long prompt's logprobs differ (longprobe.py / longprobe_cmp.py,
+10k / 20k / 40k prompts with 32-token continuations). The same happens in the default whenever
+a step's shape changes (a last short chunk, two short prompts to a step). Neither rounding is
+the better one.
+
+Reading the timeline, learned the hard way today: the collective sections (q.amax, q.gemm
+6656x1024, q.gemm 6656x4992) on the ranks that are ahead are time spent WAITING for the
+pace-setter -- 2-3 ms a call -- not work. The exchange itself is 46 us a call at 2048 rows and
+103 us at 4096 on the pace-setter: no lever there. Take work sections from the rank with the
+smallest collective time in that forward, and do not read the file's line order as rank order:
+the pace-setter was card 0 in one boot and card 3 in the next. The 28 s "forward 1" is the
+start-up's lm-head JIT and is never a request's.
+
+Measured and closed (row GLIMMER15_GATE_IN_QUANTIZER_20261221): the attention's output gate inside the
+o_proj quantizer, bit for bit, is seven times slower than the eager pair -- the passes run one
+wavefront a row and expose the sigmoid's latency (70 -> 497 us at [2048 x 1024] against 112 for the
+eager path); even at silu_mul's rate it is 0.1% of a chunk.

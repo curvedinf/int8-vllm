@@ -118,7 +118,14 @@ from the step. TTFT is 1.1-1.2 s for W1 at C12 and 2.4-2.6 s at C32 on the
 warmed shared prefix.
 
 Single-stream prefill (raw completions, one request): 2069 tok/s at 10k
-tokens, 1971 at 21.7k, 1822 at 40k. Without the drafter a decode step is
+tokens, 1971 at 21.7k, 1822 at 40k at the recipe's 2048-token prefill chunks
+(`MNBT`). `MNBT=4096` reads 2140 / 2023 / 1942 tok/s (attention and the
+per-chunk costs halve per token; 8192 is slower), but it moves every long
+prompt's logprobs (mean |d| 0.05-0.10 nats over 92-97% of positions: the
+custom all-reduce rounds 1-2 values in 13.6 M differently at the larger
+message, and 52 layers amplify it), so it is not the default; ledger rows
+`GLIMMER15_CHUNK_4096_20261221` and `GLIMMER15_CHUNK_8192_20261221`. Without
+the drafter a decode step is
 37 ms for one stream and 76 ms at C32 over short contexts (422 tok/s on
 predictable text). The decode step is GPU-bound; where it goes, what was
 fixed (the row-amax exchange, the prefill attention launch, the
