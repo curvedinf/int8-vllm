@@ -228,6 +228,23 @@ numbers recorded before 2026-11-10 were produced by the retired
 greedy/synthetic procedure and are not production throughput. No perf claim
 without a ledger row carrying the procedure's required fields.
 
+**Benchmark doctrine (owner's rule, 2026-12-22): never invent a benchmark
+that replaces an existing one.** Performance and quality numbers come
+from the standard benchmark configurations and the existing runners —
+`docs/recipes/optimization_procedure.md`'s workloads on their runners,
+the testing ladder, the A/B ledger's drivers — and from nothing else. A
+new measurement script is admissible only when the case being measured
+cannot be measured by them, and then only as a diagnostic: name the
+runner that was tried and what it could not do, name the script for its
+one case, and report its full configuration (prompt, context length,
+concurrency, sampling, what is timed) with every number taken from it.
+A scratch script's numbers never replace a standard benchmark's, are
+never quoted as a recipe's performance, and are not results for the
+owner: a tok/s figure without its benchmark is not a result. If a
+standard benchmark does not cover a case the owner cares about, extend
+the standard runner and record it in the procedure — do not quote a
+one-off.
+
 ## Quantizing a model
 
 Recipe lives outside the repo at `<models>/quantize_qwen38_27b_gptq8.py`. Params that matter:
