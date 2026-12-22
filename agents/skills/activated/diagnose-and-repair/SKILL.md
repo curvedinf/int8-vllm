@@ -12,7 +12,7 @@ Establish the mechanism before choosing the repair. An investigation-only reques
 For ongoing work, read and update [scratch records](../../passive/scratch-space/SKILL.md) in `agents/scratch/`: reproductions, rejected explanations, repair attempts, and unresolved evidence.
 
 1. Establish expected behavior and reproduce the reported symptom in its relevant context. Retain the failing result and candidate identity; distinguish a product defect from a broken fixture, environment, or expectation.
-2. Form a falsifiable hypothesis and seek discriminating evidence. Trace the affected boundaries and compare working cases. Minimize order-dependent reproductions without erasing the causal sequence.
+2. Form a falsifiable hypothesis and seek discriminating evidence. Trace the affected boundaries and compare working cases. Minimize order-dependent reproductions without erasing the causal sequence. Before attributing run-to-run variation to a change, hold the state fixed: repeat the same input on the same state with the change and without it, and locate the first divergence (which output, which step, which layer). Variation that also appears without the change has another cause; a "cold" rerun is not a control until its state is shown to match the first run's.
 3. Derive a scoped correction from the demonstrated mechanism. Change one causal concern at a time; avoid bundling speculative fixes or unrelated cleanup.
 4. Re-run the original reproduction and relevant adjacent checks. Preserve its meaningful inputs and acceptance strength. If an expectation itself was wrong, justify that correction separately.
 5. Report the mechanism, correction, retained evidence, and remaining uncertainty. A failed repair reopens diagnosis; do not stack speculative fixes.

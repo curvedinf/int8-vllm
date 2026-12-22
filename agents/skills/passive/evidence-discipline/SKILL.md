@@ -16,5 +16,6 @@ For ongoing work, read and update [scratch records](../scratch-space/SKILL.md) i
 - Bound conclusions by evidence: a successful build establishes compilation, a simulation establishes modeled behavior, and an observed user journey establishes that journey.
 - Retain counterevidence and coverage gaps. Distinguish “not observed,” “not tested,” and “shown not to occur.” Recheck evidence when relevant inputs change.
 - Report completed, failed, and blocked parts separately. An attempted action, delegated report, or empty test selection is not a verified result.
+- In a completion report, lead with whatever changes the recipient's decision — a defect in the deliverable, a result that contradicts the plan — before the gains and the open choices. An unresolved problem in the work is the lead, not one trade-off among several.
 
 Illustrative report: “The import preserved all rows in the supplied fixture. Resuming an interrupted import was not exercised.”
