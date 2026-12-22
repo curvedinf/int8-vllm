@@ -135,6 +135,13 @@ _BOUNDARY_ONE_KERNEL = os.environ.get("VLLM_SANDBICH_ONE_KERNEL", "1") == "1"
 # appends its layer checksums to (see the loop); unset, nothing is recorded.  With
 # EAGER=1: it synchronizes, which a compiled or captured forward does not take.
 _LAYERHASH = os.environ.get("VLLM_DEBUG_LAYERHASH", "")
+# VLLM_DEBUG_LAYERHASH_ROWS=<lo>:<hi>[:<stride>:<width>]: hash only the rows
+# whose token positions lie in [lo, hi) and, with a stride, have
+# (p - lo) % stride < width -- one request's rows, alone or beside other
+# requests', the same rows under any chunking (the first 128 of every
+# 2048-token segment) -- and write a line only for the forwards that hold such
+# rows; the line carries the selected count.
+_LAYERHASH_ROWS = os.environ.get("VLLM_DEBUG_LAYERHASH_ROWS", "")
 _LAYERHASH_STEPS = [0]
 _BOUNDARY_MIN_ROWS = 256
 
@@ -1699,6 +1706,18 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         # every layer, one line a forward (the rank's file), to find where two runs of
         # the same input first differ.  Diagnostic only: it synchronizes once a step.
         _lh = _LAYERHASH and not torch.cuda.is_current_stream_capturing()
+        _lh_rows = (
+            tuple(int(v) for v in _LAYERHASH_ROWS.split(":"))
+            if _lh and _LAYERHASH_ROWS
+            else None
+        )
+        _lh_sel = None
+        if _lh_rows is not None:
+            _p = positions
+            _lh_sel = (_p >= _lh_rows[0]) & (_p < _lh_rows[1])
+            if len(_lh_rows) > 2:
+                _lh_sel &= (_p - _lh_rows[0]) % _lh_rows[2] < _lh_rows[3]
+        _lh_n = None
         _lh_sums = []
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
@@ -1721,6 +1740,9 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             )
             if _lh:
                 stream = residual if prenormed else hidden_states
+                if _lh_rows is not None:
+                    stream = stream[_lh_sel]
+                    _lh_n = stream.shape[0]
                 _lh_sums.append(
                     stream.view(torch.int16).to(torch.int32).sum(dtype=torch.int64)
                 )
@@ -1731,14 +1753,16 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
                 residual if prenormed else hidden_states,
                 None,
             )
-        if _lh:
+        if _lh and _lh_n != 0:
             from vllm.distributed import get_tp_group
 
             _LAYERHASH_STEPS[0] += 1
             rank = get_tp_group().rank_in_group
             with open(f"{_LAYERHASH}.{rank}", "a") as f:
                 f.write(
-                    f"{_LAYERHASH_STEPS[0]} {hidden_states.shape[0]} "
+                    f"{_LAYERHASH_STEPS[0]} {hidden_states.shape[0]}"
+                    + (f" {_lh_n}" if _lh_rows is not None else "")
+                    + " "
                     + " ".join(str(int(v)) for v in torch.stack(_lh_sums).cpu())
                     + "\n"
                 )

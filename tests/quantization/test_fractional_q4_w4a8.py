@@ -377,12 +377,10 @@ def test_quantizer_publishes_its_amax_into_an_exchange_buffer(
 @pytest.mark.parametrize("m", [16, 64, 128, 2048])
 def test_fused_columns_are_the_separate_gemms_bit_for_bit(m: int):
     """The attention's qkv projection (N = 1280) and output gate (N = 1024 at
-    TP4) share one GEMM. Above M = 64 the tile GEMM takes both weight blocks
-    with the split count its parts agree on (none at M = 2048, where the tiles
-    fill the card; 12 at M = 128), and a column's arithmetic does not depend
-    on the other columns of its GEMM. At M <= 64 the weight-streaming GEMM's
-    split count depends on N (Meta's choice), so the joined layer streams each
-    part with the split of its own N, as the two layers did."""
+    TP4) share one GEMM. A part's split is Meta's for its own N (4 and 8), on
+    the tile GEMM (M > 64) as on the weight-streaming GEMM (M <= 64), so the
+    joined layer runs the parts as the two layers did and a column's
+    arithmetic does not depend on the other columns of its GEMM."""
     from vllm.model_executor.layers.quantization.fractional_q4 import methods
 
     if not w4a8.available():
@@ -416,13 +414,62 @@ def test_fused_columns_are_the_separate_gemms_bit_for_bit(m: int):
     )
     joined = methods._kernel_linear(x, fused, None)
     assert torch.equal(joined.view(torch.uint16), separate.view(torch.uint16))
-    # the tile GEMM alone (M > 64): both blocks in one launch, the parts' split
+    # the tile GEMM alone (M > 64): each part with Meta's split of its own N
     if m > 64:
         codes, _, scale, _ = w4a8.quantize(x, 0, k, (m + 15) // 16)
-        splits = {w4a8.tile_split(m, n_, k, 0) for n_ in (1280, 1024)}
-        assert len(splits) == 1
-        one = w4a8.gemm_tile(codes, scale, w, so, 0, splits.pop())
+        splits = [w4a8.split_k(n_, k, 0) for n_ in (1280, 1024)]
+        assert splits == [4, 8]
+        one = torch.cat(
+            [
+                w4a8.gemm_tile(
+                    codes, scale, w[:1280], so[:, :1280].contiguous(), 0, splits[0]
+                ),
+                w4a8.gemm_tile(
+                    codes, scale, w[1280:], so[:, 1280:].contiguous(), 0, splits[1]
+                ),
+            ],
+            dim=-1,
+        )
         assert torch.equal(one.view(torch.uint16), separate.view(torch.uint16))
+
+
+@pytest.mark.parametrize(
+    "n,k_full,k0,length",
+    [
+        (1280, 6656, 0, 6656),  # qkv at TP4
+        (1024, 6656, 0, 6656),  # the output gate
+        (6656, 4096, 0, 1024),  # o_proj at TP4
+        (6656, 19968, 4992, 4992),  # down_proj at TP4, odd rank
+    ],
+)
+def test_a_row_s_value_does_not_depend_on_the_batch_it_sits_in(
+    n: int, k_full: int, k0: int, length: int
+):
+    """The same rows through the weight-streaming GEMM (M <= 64: a decode
+    batch) and the tile GEMM (M > 64: a decode batch of 128 or 256 rows, a
+    prefix-cache tail, a 512- or a 2048-token chunk) are bit for bit the same
+    at every M: the split is a function of the GEMM's shape alone. With the
+    split chosen from M (up to six at a small M, one at a large one) the first
+    eight rows came out 0.1-0.4 BF16 units apart between 8 and 1487 rows."""
+    from vllm.model_executor.layers.quantization.fractional_q4 import methods
+
+    if not w4a8.available():
+        pytest.skip(f"kernels not built: {w4a8.last_error()}")
+    torch.manual_seed(11)
+    packed = torch.randint(0, 256, (n, k_full // 2), dtype=torch.uint8, device="cuda")
+    ws = (torch.rand(n, k_full // 256, device="cuda") * 0.08 + 0.004).half()
+    wo = ((torch.rand(n, k_full // 256, device="cuda") * 2 - 1) * 4).half()
+    g0, ng = k0 // 256, w4a8.touched_groups(k0, length)
+    b0, b1 = (0, k_full // 2) if length == k_full else w4a8.shard_blocks(k0, length)
+    layer = _kernel_layer(
+        w4a8.pack_linear_layout(packed)[:, b0:b1].contiguous(),
+        w4a8.pack_scales(ws[:, g0 : g0 + ng], wo[:, g0 : g0 + ng]),
+    )
+    x = (torch.randn(2048, length, device="cuda") * 3).bfloat16()
+    want = methods._kernel_linear(x[:8], layer, None)
+    for m in (16, 32, 64, 65, 79, 128, 256, 512, 1487, 2048):
+        got = methods._kernel_linear(x[:m], layer, None)[:8]
+        assert torch.equal(got.view(torch.uint16), want.view(torch.uint16)), m
 
 
 def test_fuse_columns_joins_two_processed_layers():

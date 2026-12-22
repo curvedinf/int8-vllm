@@ -924,6 +924,9 @@ def reduce_segments(
     SPLIT_WINDOW: tl.constexpr = False,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    # the kernel's segments end at the row's own query block (the q4 FlyDSL kernel):
+    # 1 at the blocks from the chunk's first row, 2 at the absolute eight-token blocks
+    PER_BLOCK: tl.constexpr = 0,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
@@ -951,6 +954,19 @@ def reduce_segments(
         # the segments partition the window: every index was written this call
         # (an empty one with its empty state), none is the sequence arithmetic's
         act_num_segments = NUM_SEGMENTS_PER_SEQ
+    if PER_BLOCK:
+        # as the kernel: the segments partition the range up to the row's own query
+        # block (its last query + 1, the sequence length at most), not the sequence
+        cur_start = tl.load(query_start_len_ptr + seq_idx)
+        query_len = tl.load(query_start_len_ptr + seq_idx + 1) - cur_start
+        q_pos = query_token_idx - cur_start
+        if PER_BLOCK == 2:
+            # the block on the absolute grid over the token positions
+            q_pos -= (seq_len - query_len) % BLOCK_Q
+        block_end = seq_len - query_len + ((q_pos // BLOCK_Q + 1) * BLOCK_Q)
+        max_prefix = tl.minimum(block_end, seq_len)
+        tiles_per_segment = cdiv_fn(max_prefix, num_segments * TILE_SIZE)
+        act_num_segments = cdiv_fn(max_prefix, tiles_per_segment * TILE_SIZE)
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
         [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
     )

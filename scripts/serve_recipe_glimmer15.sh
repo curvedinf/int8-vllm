@@ -88,16 +88,43 @@ serve() {
   # and the call is 9% faster at the verify shape (ledger
   # GLIMMER15_EXCHANGE_ONE_COLLECTIVE_20261220).
   export AITER_UA_2D_STAGES="${AITER_UA_2D_STAGES:-3}"
+  # A batch-shape invariant prefill (ledger
+  # GLIMMER15_PREFILL_SHAPE_INVARIANT_20261222): a prompt continued
+  # differently after a prefix-cache hit because its last partial block (79
+  # of 21,967 tokens) is recomputed as a 79-token batch, and kernels chose
+  # their summation shape from the batch the rows sat in. AITER's 2D kernel
+  # for the 39 sliding-window layers ran 16-row programs under 256 query
+  # tokens and 128-row programs above (the same rows 0.7 BF16 units apart):
+  # AITER_UA_2D_BLOCKM pins the 128-row programs at every prefill batch
+  # size, the verify-step config untouched; unset, AITER's own rule is back.
+  # The others are code: the tile GEMM's split-K is Meta's shape-only split
+  # on both GEMMs (6 at 79-128 rows, 1 at 1487 up before), and the q4 prefill
+  # kernel a fixed 8 K/V segments (8 / 4 / 2 by the batch's query blocks
+  # before).
+  export AITER_UA_2D_BLOCKM="${AITER_UA_2D_BLOCKM:-128}"
   # The 39 sliding-window layers at a decode step (up to 8 query tokens a
   # sequence) take the fork's Triton unified kernel on its 3D split-KV path
   # with the window split over the segments. AITER's 2D kernel gives a
   # sequence's 2048-token window one program, 174 us a layer-call at any
-  # context; the split takes 19-33 us, and an engine step is 6-7 ms shorter
+  # context; the split takes 20-34 us, and an engine step is 6-7 ms shorter
   # from 2k up. Another summation order, within the rounding the un-split
   # kernel carries; 128 greedy tokens identical on 38 requests (ledger
   # GLIMMER15_SW_DECODE_SPLIT_20261221). VLLM_SW_DECODE_3D=0 keeps AITER.
+  # The segments are a fixed 16 at every batch size (ledger
+  # GLIMMER15_PREFILL_SHAPE_INVARIANT_20261222): the adaptive count (64 at
+  # C1-C2, 32 at C4-C5, 16 at C8, 8 from C16) made a sequence's decode
+  # rounding follow its company. 16 costs 8 us a layer-call at C1 and nothing
+  # at C8; 32 is faster at C1-C4 and 50% slower at C16-C32.
   export VLLM_SW_DECODE_3D="${VLLM_SW_DECODE_3D:-1}"
   export VLLM_UA_3D_SPLIT_WINDOW="${VLLM_UA_3D_SPLIT_WINDOW:-1}"
+  # In a batch that mixes decoding requests with another request's prefill
+  # chunk, the decoders' rows (up to 8 query tokens a sequence) keep the
+  # kernel path they take alone: the q4 layers split such a batch at 8 tokens
+  # whatever this switch says, the 39 sliding-window layers behind it (their
+  # rows to the 3D split above, the prefill's to AITER's 2D kernel). Without
+  # it a decoder's attention moved with whatever else was scheduled in its
+  # step. 0 keeps the whole batch on the prefill kernel.
+  export VLLM_UA_MIXED_SPLIT="${VLLM_UA_MIXED_SPLIT:-8}"
   export HIP_VISIBLE_DEVICES="$devices" CUDA_VISIBLE_DEVICES="$devices"
   export VLLM_USE_V2_MODEL_RUNNER=1
   export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=1
@@ -149,6 +176,11 @@ serve() {
     echo "glimmer15 decode q4 attention: the FlyDSL prefill kernel, 128 K/V segments" >&2
   else
     echo "glimmer15 decode q4 attention: the FlyDSL decode kernel" >&2
+  fi
+  if [[ "${AITER_UA_2D_BLOCKM:-0}" == 128 && "${VLLM_UA_MIXED_SPLIT:-0}" == 8 ]]; then
+    echo "glimmer15 prefill: one summation shape at every batch size (GEMM split by shape; q4 prefill 8 K/V segments; window AITER 128-row programs; window decode 16 K/V segments; mixed batches split at 8 tokens)" >&2
+  else
+    echo "glimmer15 prefill: AITER_UA_2D_BLOCKM=${AITER_UA_2D_BLOCKM:-unset} VLLM_UA_MIXED_SPLIT=${VLLM_UA_MIXED_SPLIT:-unset}: a prompt's rows depend on their batch" >&2
   fi
   local mm_limit='{"image":4,"video":0}' spec
   local -a args=(

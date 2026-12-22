@@ -1026,6 +1026,85 @@ shape, the quantizer / RoPE variants by M). NEXT for stability: a per-op
 shape-invariance test (the same tokens computed in a 79-row and a 1487-row
 batch) over those kernels. TRAP: a 'cold' request after a cache reset is not
 cold on this server.
+- Shape dependence FOUND and fixed 2026-12-22 (uncommitted at this note; ledger row to write:
+  GLIMMER15_PREFILL_SHAPE_INVARIANT_20261222). Five kernels gave the same rows different bits by
+  the batch they sat in, each measured alone (shape_invariance_test.py,
+  norm_gemm_invariance_diag.py, q4_prefill_shape_diag.py, win_prefill_kernel_diag.py,
+  ar_rowinv.py): the tile GEMM's split-K by M (6 at 79-128 rows, 1 at 1487 up; 0.1-0.4 units) ->
+  Meta's shape-only split_k on both GEMMs (w4a8.tile_split and VLLM_FRACTIONAL_Q4_TILE_SPLIT
+  gone; a layer's linears +1.7% at 2048 rows, +4.4% at 512, +1.9% at 256, +8.2% at 128); the q4
+  prefill kernel's segments by the batch's query blocks (8/4/2; 1.4 units) -> a fixed 8 at every
+  batch size, all chunk sizes on the FlyDSL kernel (faster at 2048 rows: 8686 -> 8371 us at 22k);
+  AITER's 2D kernel for the 39 window layers, 16-row programs under 256 query tokens and 128-row
+  above (0.73 units) -> AITER_UA_2D_BLOCKM=128 (int8-aiter, uncommitted there), the launcher's
+  default; mixed batches: q4 layers always, plain K/V layers behind VLLM_UA_MIXED_SPLIT=8 (the
+  launcher's default) split at 8 tokens so decoders' rows keep the decode path
+  (tests/v1/attention/test_rocm_q4_mixed_partitions.py); the custom all-reduce's 2-stage kernel
+  rotated the rank order by slice (1-2 of 13.6M values with the message's size; 1-stage and
+  2-stage differed across the 512 KB line) -> upstream's ba2d99fd4a (#57042, ranks in absolute
+  order) cherry-picked; ar_rowinv.py now IDENTICAL at 2048 vs 4096, 79 vs 1487 rows, and 32
+  (1-stage) vs 1487 rows. Invariant already: RMSNorm at every row count (1-7 rows eager = kernel),
+  the quantizers, the FP32 amax exchange. Tests: tests/v1/attention/
+  test_prefill_batch_shape_invariance.py, test_rocm_q4_mixed_partitions.py,
+  tests/quantization/test_fractional_q4_w4a8.py::test_a_row_s_value_does_not_depend_on_the_batch_it_sits_in,
+  tests/test_glimmer15_launcher.py::test_prefill_kernels_keep_one_shape_at_every_batch_size: 17
+  of 30 fail on the base commit 8a70573391 (a worktree with the built .so symlinked), all pass
+  with the fix. Ladder after the rebuild: micro PASS, battery 4/4. TRAPS: a diagnostic that
+  reuses one output buffer compares a tensor with itself (the first window run said 'same'
+  wrongly) -- clone every result; upstream's test for #57042 needs ray, absent from the pinned
+  venv.
+- Served with the five fixes (2026-12-22 evening): alone / tail / cached IDENTICAL at 22k, 110k, 198k
+  (rep_inv_b0.json; before: parts at 5-35). Still differing when decoded beside other requests
+  (rep_invb_b4.json: cold0 at C5 against alone at C1): a SIXTH dependence, found with an eager
+  row-selected layer-hash boot (VLLM_DEBUG_LAYERHASH_ROWS=21888:21967 in muse_glimmer.py, new;
+  shapeinv_lh.sh / shapeinv_lh_cmp.py): the prompt's rows identical at every layer on four ranks
+  beside 32 / 24 / 8 decode rows and alone, while the continuations differed from token 1 -> the
+  decode phase. Kernel-level (decode_company_diag.py): the 39 window layers' 3D split
+  (VLLM_SW_DECODE_3D) took the ADAPTIVE flash-decoding count
+  (_compute_flash_decoding_splits: 64 segments at C1-C2, 32 at C4-C5, 16 at C8, 8 from C16, capped
+  by the batch's longest sequence): a sequence's 8 rows 1.42 BF16 units apart between a 5-sequence
+  and a 1-sequence step. The q4 decode route and AITER's 2D kernel are company-independent at that
+  shape. Fix: _SW_DECODE_SEGMENTS = 16 in rocm_aiter_unified_attn.py (the _sw3d call no longer
+  passes max_flash_decoding_splits; the g8 int8 path keeps the adaptive picker -- another recipe).
+  Cost, us a layer-call at 22k / 110k, C1/C2/C4/C8/C16/C32 (win_decode_nseg_diag.py): adaptive 22 /
+  31 / 41 / 58 / 98 / 192; 16 segments 30 / 34 / 44 / 58 / 118 / 228; 32 segments 24 / 30 / 41 / 74 /
+  146 / 307; 64 segments 22 / 30 / 58 / 117 / 239 / 497. Test:
+  test_prefill_batch_shape_invariance.py::test_window_decode_rows_do_not_depend_on_the_batch.
+  Every other op verified invariant at the mixed shapes 544 / 545 too (mixed_shape_ops_diag.py:
+  six GEMMs incl. lm_head, the boundary norm, RoPE, silu_mul, the quantizer).
+  With the six: within each boot identical (alone / tail / cached; beside / tails / cached), and
+  across boots the 22k prompt identical (512-token chunks beside four decoders, decoded at C5 ==
+  2048-token chunks alone at C1), but 110k / 198k still differed (rep_inv2b_b4 vs rep_inv2_b0, parts
+  at 6). Separating boots: MNBT=512 alone DIFFERS from 2048 alone at every context (rep_inv512_b0);
+  bulk 2048 beside decoders equals alone at 22k and differs at 110k / 198k (rep_invbulk_b4). An eager
+  traced pair (shapeinv_lh2.sh lh2048 / lh512, VLLM_DEBUG_LAYERHASH_ROWS=21888:109759:2048:128: the
+  first 128 rows of every 2048-token segment): identical to the non-eager boots (not the graphs),
+  and EVERY segment first differs after layer 3 -- the first of the 13 global q4 layers; layers 0-2
+  (window) agree.
+- SEVENTH dependence, the one that made chunking matter (kernel level, q4_chunk_end_diag.py): the
+  FlyDSL q4 prefill kernel's 8 K/V segments partition [0, seq_len) and seq_len is the CHUNK's END:
+  the same 79 rows (21000..21078) came out 1.138 BF16 units apart between a chunk ending at them
+  and one ending at 21504 / 22016 / 22080; the direct kernel (1 segment) and Triton are chunk-end
+  invariant. A prefix-cache tail matched its cold serving only because both end at the prompt's end.
+  Fix (int8-aiter gfx908_q4_gs32_prefill.py + vllm reduce_segments): the segments partition the
+  range up to the query block's own end on an ABSOLUTE eight-token grid over the token positions
+  (align=1 for prefill-shaped batches: the first block's rows before the chunk are padding; a decode
+  step keeps align=0, its eight rows end at the sequence length, bit for bit what it was:
+  decode_route_snapshot.py --check, 8 shapes); the Triton reduce gets PER_BLOCK=2 (prefill) / 1
+  (decode route). Timings unchanged (2048 rows at 22k 8250 us against 8371); against Triton 1.09
+  units at 2048 / 1487 rows, 1.29 at 512, 1.36 at 79, 1.56 at 9. Tests:
+  test_prefill_batch_shape_invariance.py (+ chunk_ends: failed on the base code at 21504; the
+  earlier batch test with unaligned starts passes with the absolute grid), 40 pass. TRAP for
+  FlyDSL: a new compile-time constant must be a parameter of _attn as well as of _kernel / attn
+  (free variables do not reach the traced body: NameError at trace time); scf.IfOp and arith.select
+  want an i1 -- a 0/1 Int32 is an op-verify error.
+  Served proof round 3 in progress: shapeinv_boot.sh inv3 0 (+ dp_inv3_* probes), inv3b 4,
+  inv3512 0 MNBT=512 -- all three must agree at 22k / 110k / 198k. Then shapeinv_arm.sh inv_on1 /
+  inv_on2 (= q4fin_arm.sh + the mixed bench); shapeinv_table.py fin_on1 inv_on1,inv_on2 fin_on2
+  (the committed tree's boots are the off side); shapeinv_ledger.py (row
+  GLIMMER15_PREFILL_SHAPE_INVARIANT_20261222; per-call numbers in shapeinv_percall_diag*.py).
+  Then: int8-aiter commit + push (AITER_UA_2D_BLOCKM lever, the kernel's segments), glimmer15.md
+  sections (Numerics paragraph's 'not yet isolated', the levers, the window split paragraph), push.
 - Next for C1-C4 decode, in order of size: the target's weight-streaming GEMM (~10 ms of a C1 step
   at 219-313 GB/s against a copy's 490-1000: find what halves the read rate -- a pure read at the
   kernel's pattern first, as kv_read_bench.py did for K/V); the drafter's W4A16 linears (~2.5 ms at

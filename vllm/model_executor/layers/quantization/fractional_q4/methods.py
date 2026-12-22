@@ -345,7 +345,9 @@ def _kernel_linear(
     x2: torch.Tensor, layer, bias: torch.Tensor | None
 ) -> torch.Tensor | None:
     """Meta's inference kernels on gfx908 (w4a8.py): the weight-streaming GEMM
-    for M <= 64 and the tile GEMM for M > 64, over full rows or a row shard."""
+    for M <= 64 and the tile GEMM for M > 64, over full rows or a row shard,
+    both with Meta's split for the GEMM's shape: a row's value is the same on
+    either kernel, at any M."""
     m, length = x2.shape
     k0 = layer.fq4_k_offset
     # rows per group-sum entry: the streaming kernel's row tile, or M rounded
@@ -365,12 +367,14 @@ def _kernel_linear(
         codes, codes_t, scale, gsum = w4a8.quantize(x2, k0, length, mt)
     if tl:
         _step_timeline.mark(f"q.quant {shape}")
+    # A layer that joined another's columns (_fuse_columns) is served as the
+    # two layers it replaced: a part's split is Meta's, a function of its own
+    # shape (never of M, so a row's value does not depend on the batch it sits
+    # in), and on the tile GEMM two parts that share a split take one launch.
+    parts = getattr(layer, "fq4_stream_parts", None)
+    if parts is None:
+        parts = [(layer.weight_packed, layer.fq4_so)]
     if m <= 64:
-        # Meta's split count depends on N, so a layer that joined another's
-        # columns (_fuse_columns) streams as the two layers it replaced.
-        parts = getattr(layer, "fq4_stream_parts", None)
-        if parts is None:
-            parts = [(layer.weight_packed, layer.fq4_so)]
         ys = [
             w4a8.gemm_stream(
                 codes_t,
@@ -384,39 +388,15 @@ def _kernel_linear(
             )
             for w, so in parts
         ]
-        y = ys[0] if len(ys) == 1 else torch.cat(ys, dim=-1)
     else:
-        # A joined layer (fq4_stream_parts) keeps a column's arithmetic free of
-        # the other columns of its GEMM: one launch with the split count its
-        # parts agree on, else the parts as the separate layers ran.
-        parts = getattr(layer, "fq4_stream_parts", None)
-        splits = (
-            {w4a8.tile_split(m, w.shape[0], length, k0) for w, _ in parts}
-            if parts is not None
-            else set()
-        )
-        if parts is not None and len(splits) != 1:
-            ys = [
-                w4a8.gemm_tile(
-                    codes,
-                    scale,
-                    w,
-                    so_p,
-                    k0,
-                    w4a8.tile_split(m, w.shape[0], length, k0),
-                )
-                for w, so_p in parts
-            ]
-            y = ys[0] if len(ys) == 1 else torch.cat(ys, dim=-1)
-        else:
-            split = (
-                splits.pop()
-                if splits
-                else w4a8.tile_split(m, layer.weight_packed.shape[0], length, k0)
-            )
-            y = w4a8.gemm_tile(
-                codes, scale, layer.weight_packed, layer.fq4_so, k0, split
-            )
+        splits = [w4a8.split_k(so.shape[1], length, k0) for _, so in parts]
+        if len(set(splits)) == 1:
+            parts, splits = [(layer.weight_packed, layer.fq4_so)], splits[:1]
+        ys = [
+            w4a8.gemm_tile(codes, scale, w, so, k0, split)
+            for (w, so), split in zip(parts, splits)
+        ]
+    y = ys[0] if len(ys) == 1 else torch.cat(ys, dim=-1)
     if tl:
         _step_timeline.mark(f"q.gemm {shape}")
     if bias is not None:

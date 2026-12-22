@@ -1040,6 +1040,20 @@ _KERNELS = {"tiled": _attn_q4_gs32_tiled, "v1": _attn_q4_gs32_v1}
 # segment buffers of the FlyDSL prefill kernel, grown as batches need them
 _PREFILL_SEGM = {}
 _PREFILL_ROWS = 64  # query rows a block (eight tokens at GQA 8)
+# _PREFILL_SEGMENTS: the K/V segments of every prefill-shaped q4 batch, one count at
+# every batch size and context. The count was chosen from the batch's query blocks (8
+# segments up to 512 rows, 4 at 1024-2047, 2 at 2048; none under 4k tokens), and
+# segments are a summation order: the same query rows came out differently alone (a
+# prefix-cache tail: 79 tokens, 8 segments) from inside a 2048-token chunk (2 segments)
+# by up to 1.4 BF16 units, which moved every later token of a cached prompt. A fixed
+# count costs nothing: against the old rule, 8 segments is faster at 2048 rows (8686 ->
+# 8371 us at 22k, 46.5 -> 44.2 ms at 110k, 93.7 -> 88.3 at 198k) and the same at 512,
+# 79 and 9 rows. Chunks of 9-64 tokens took the Triton kernel before (1.4 units from
+# this one); they take this one now, so a prompt's rows read the same whatever the
+# chunk they fall in. Decode-shaped rows (up to 8 tokens a sequence) keep the decode
+# path in mixed batches too (rocm_aiter_unified_attn splits those batches by query
+# length).
+_PREFILL_SEGMENTS = 8
 # VLLM_Q4_DECODE_PREFILL=1 (on the FlyDSL decode path's switch VLLM_Q4_ATTN_FLYDSL=1;
 # the glimmer15 launcher's default): a decode-shaped batch (up to 8 query tokens a
 # sequence) of at most _DECODE_PREFILL_ROWS query rows runs the FlyDSL prefill kernel
@@ -1124,28 +1138,19 @@ def _q4_prefill_flydsl(
     head_size,
     block_size,
     num_queries_per_kv,
-    max_k,
     segments=None,
 ):
-    """The FlyDSL prefill kernel for this call, or False on a shape it does not take.
-
-    One K/V segment a block when the context is long enough that the query blocks
-    alone
-    would not fill the cards; the output direct otherwise, unless ``segments`` fixes
-    the count (a decode-shaped call).  ``reduce_segments`` combines the segments.  The
-    buffers are allocated outside graph capture: a capture without them keeps the
-    Triton kernel."""
+    """The FlyDSL prefill kernel for this call, or False on a shape it does not take:
+    ``_PREFILL_SEGMENTS`` K/V segments a sequence (``segments`` overrides them: the
+    decode-shaped route), ``reduce_segments`` combining them.  The buffers are
+    allocated outside graph capture: a capture without them keeps the Triton kernel."""
     if os.environ.get("VLLM_Q4_PREFILL_FLYDSL", "1") != "1":
         return False
     if head_size != 128 or block_size != 128 or num_queries_per_kv not in (2, 4, 8, 16):
         return False
     num_seqs = len(seqused_k)
     block_q = _PREFILL_ROWS // num_queries_per_kv
-    nq = q.shape[0] // block_q + num_seqs
-    nseg = 0 if max_k <= 4096 else max(1, min(8, 1024 // nq))
-    if segments is not None:
-        nseg = segments
-    nseg = 1 << (nseg.bit_length() - 1) if nseg else 0  # a power of two
+    nseg = _PREFILL_SEGMENTS if segments is None else segments
     import torch
 
     heads = q.shape[1]
@@ -1182,6 +1187,9 @@ def _q4_prefill_flydsl(
             out,
             softmax_scale,
             rg=_PREFILL_ROWS // 64,
+            # a prefill chunk's blocks sit on the absolute grid over the token
+            # positions; a decode step's eight rows are one block of their own
+            align=0 if segments is not None else 1,
             **kw,
         )
     except (ImportError, ValueError, RuntimeError):
@@ -1209,6 +1217,7 @@ def _q4_prefill_flydsl(
             BLOCK_Q=block_q,
             NUM_SEGMENTS_PER_SEQ=nseg,
             USE_FP8=False,
+            PER_BLOCK=1 if segments is not None else 2,
         )
     return True
 
@@ -1345,30 +1354,26 @@ def unified_attention_q4_gs32(
                 num_seqs,
             )
         flydsl = False
-    # a prefill-shaped batch (a chunk of many query tokens a sequence): the FlyDSL
-    # prefill kernel, 128 query rows a block over full MFMA tiles, its K/V range split
-    # into segments a CU has enough blocks to fill (VLLM_Q4_PREFILL_FLYDSL=0: Triton)
-    if (
-        not use_3d
-        and max_seqlen_q > 64
-        and _q4_prefill_flydsl(
-            q,
-            k_codes,
-            k_scales,
-            k_offsets,
-            v_codes,
-            v_scales,
-            v_offsets,
-            out,
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_k=seqused_k,
-            softmax_scale=softmax_scale,
-            block_table=block_table,
-            head_size=head_size,
-            block_size=block_size,
-            num_queries_per_kv=num_queries_per_kv,
-            max_k=max_seqlen_k if max_seqlen_k is not None else int(seqused_k.max()),
-        )
+    # a prefill-shaped batch (a chunk of query tokens a sequence, whatever its size):
+    # the FlyDSL prefill kernel, 64 query rows a block over full MFMA tiles, its K/V
+    # range in _PREFILL_SEGMENTS segments at every batch size
+    # (VLLM_Q4_PREFILL_FLYDSL=0: Triton)
+    if not use_3d and _q4_prefill_flydsl(
+        q,
+        k_codes,
+        k_scales,
+        k_offsets,
+        v_codes,
+        v_scales,
+        v_offsets,
+        out,
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_k=seqused_k,
+        softmax_scale=softmax_scale,
+        block_table=block_table,
+        head_size=head_size,
+        block_size=block_size,
+        num_queries_per_kv=num_queries_per_kv,
     ):
         return
     # a decode-shaped batch (VLLM_Q4_DECODE_PREFILL): the prefill kernel, fixed segments
@@ -1396,7 +1401,6 @@ def unified_attention_q4_gs32(
             head_size=head_size,
             block_size=block_size,
             num_queries_per_kv=num_queries_per_kv,
-            max_k=max_seqlen_k,
             segments=segments,
         ):
             if not getattr(unified_attention_q4_gs32, "_decode_prefill_logged", False):

@@ -256,7 +256,8 @@ wavefront an SIMD a block's time is its number of stages times the stage's chain
 as one launch (block z is the split), each block an ordinary run of the kernel over its
 slice (a split that begins the slice keeps a mid-group start, the others start on group
 boundaries) that writes the FP32 partial times the token scale; the streaming GEMM's
-reduction sums the partials in split order, Meta's small-M design. `w4a8.tile_split` takes
+reduction sums the partials in split order, Meta's small-M design. `w4a8.tile_split` (until
+2026-12-22; see the next paragraph) took
 the most splits whose tiles still fit one wave, six at most; a joined layer uses the split
 its parts agree on, else runs its parts, so a column's arithmetic never depends on the
 other columns of its GEMM. Measured at M = 128 on GPU 1 in a graph
@@ -269,7 +270,25 @@ splits, empty splits and the odd-rank shard included); against the unsplit kerne
 0.004-0.011% of outputs move by one BF16 ulp, the rounding Meta's split design carries.
 The reduction itself was 60 us for 8.5 MB (64 blocks of dependent scalar loads: latency,
 not bandwidth); four outputs a thread and as many blocks as the outputs allow made it
-about 15 us. `VLLM_FRACTIONAL_Q4_TILE_SPLIT=0` keeps the tile GEMM unsplit.
+about 15 us.
+
+**The split is a function of shape alone (2026-12-22).** `w4a8.tile_split` chose the count from
+M (six at 79-128 rows, three at 512, one at 1487 up), and a split is a summation order: the
+first eight rows of a batch came out 0.1-0.4 BF16 units apart between 8 and 1487 rows, on every
+layer's narrow GEMM. A prompt served from the prefix cache has only its last partial block
+recomputed (79 of 21,967 tokens), so its rows took the small-M order where the same tokens
+inside the 2048-token chunk took the other, from layer 0 on. The tile GEMM now takes
+`w4a8.split_k`, Meta's rule for the GEMM's shape (the weight-streaming GEMM's split, which
+never depended on M); `VLLM_FRACTIONAL_Q4_TILE_SPLIT` is gone (`VLLM_GLMIMMER_NO_SPLIT_K=1`
+still forces one split on both). The same eight rows are bit for bit the same through either
+kernel at every M from 8 to 2048 (`test_a_row_s_value_does_not_depend_on_the_batch_it_sits_in`,
+4 shapes; qkv and the output gate, 4 and 8, no longer share a launch above M = 64, as at
+M <= 64). The price is paid at the shapes that had a cheaper split: a layer's five linears
+(Meta's split against the old one, a replayed graph on one card,
+`agents/tmp/glimmer15/norm_gemm_invariance_diag.py`) 11767 against 11567 us at 2048 rows
+(+1.7%), 3242 against 3106 at 512 (+4.4%), 1811 against 1778 at 256 (+1.9%) and 1193 against
+1103 at 128 (+8.2%: o_proj and down_proj lose their split of two). Decode at C1-C8 (up to 64
+rows) streams and does not change.
 
 Served (ledger `GLIMMER15_TILE_GEMM_SPLITK_20261220`, on the FlyDSL-attention boot):
 W1 C32 44k 199.2/210.3/222.9 ms a step against 205.2/221.0/229.1 (397.3/379.3/356.5

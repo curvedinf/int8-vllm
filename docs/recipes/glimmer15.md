@@ -160,8 +160,8 @@ reads eight elements a thread.
 
 The 39 sliding-window layers' attention at a decode step (up to 8 query
 tokens a sequence) runs the fork's Triton unified kernel on its 3D split-KV
-path with the window split over the segments (`VLLM_SW_DECODE_3D=1`,
-`VLLM_UA_3D_SPLIT_WINDOW=1`). AITER's 2D kernel gives a sequence's
+path with the window split over a fixed 16 K/V segments at every batch size
+and context (`VLLM_SW_DECODE_3D=1`, `VLLM_UA_3D_SPLIT_WINDOW=1`). AITER's 2D kernel gives a sequence's
 2048-token window one program, 174 µs a layer-call at any context; the split
 takes 19–33 µs, and an engine step is 6–8 ms shorter from 2k up (at NS=7,
 C1: 58.7 / 67.7 / 77.7 → 51.4 / 59.8 / 70.1 ms at 22k / 110k / 198k). It is
@@ -186,8 +186,10 @@ the cards, and the stream gets one decode step a prefill chunk. While a cold
 13.4 after. The launcher's mixed-load policy gives them pure decode steps
 between bounded chunks: `VLLM_GFX908_MIXED_PREFILL_TOKENS=512
 VLLM_GFX908_MIXED_PREFILL_INTERVAL=8`, the default, runs the same streams at
-8.5 tok/s during the prefill (118 ms between tokens) and the prefill takes 136
-s instead of 85. Where the streams finish inside a long prefill the policy wins
+8.5 tok/s during the prefill (118 ms between tokens; about a fifth of
+their uninterrupted 41–47 tok/s a stream at C4/22k on the decode-step bench
+— the 13.7 and 13.4 around the mixed bench's 3 s windows are not a steady
+state) and the prefill takes 136 s instead of 85. Where the streams finish inside a long prefill the policy wins
 on both sides: a 183k prefill 177 → 163 s and the streams 0.7 → 10.1 tok/s,
 since the rest of the prefill then runs in bulk chunks. 1024 every 16 steps is
 within noise of 512 every 8 where the streams outlast the prefill (132 against
@@ -268,16 +270,23 @@ probes at C2–C16); after 22k–198k-token prompts every greedy continuation
 differs from the decode kernel's from its first tokens — another rounding of
 equal distance from the oracle (mean |Δ| 0.07 nats over the shared positions).
 Decode on the same K/V is bit for bit reproducible with either kernel (a cached
-long prompt decoded twice: max |Δ| 0.000). What does move a long prompt's
-continuation from one run to the next is prefill, with either kernel: the
-model's numerics depend on batch shape, and a prompt served from the prefix
-cache has only its last partial block recomputed, in a small batch rather than
-inside a 2048-token chunk (a cache reset does not reach the CPU KV tier). The
-same prompt's uncached and cached servings therefore part after a few tokens —
-with the all-reduce on its fixed-order one-stage kernel, with the q4 prefill
-attention on Triton, with every all-reduce skipped, without the drafter and in
-eager mode alike; which kernel carries the shape dependence is not yet
-isolated. It predates this route and is the next thing to fix.
+long prompt decoded twice: max |Δ| 0.000). A prompt's continuation is the same
+whatever batch the rows were computed in (ledger
+`GLIMMER15_PREFILL_SHAPE_INVARIANT_20261222`): alone in 2048-token chunks,
+alone in 512-token chunks, and beside four decoding streams in 512-token mixed
+chunks give the identical 128 greedy tokens and logprobs at 22k, 110k and 198k
+tokens, as do cold, prefix-cache-tail and cached servings. Seven kernels used
+to pick their summation shape from the batch: the tile GEMM's split (now
+Meta's shape-only split), the FlyDSL q4 prefill kernel's K/V segments (now a
+fixed 8 cut at each query block's own end on an absolute 8-token grid, so the
+chunk's end no longer moves them), AITER's 2D window kernel program rows at
+prefill (`AITER_UA_2D_BLOCKM=128`, the default), the mixed-batch routing
+(`VLLM_UA_MIXED_SPLIT=8`, the default: a batch mixing decode-length queries
+with longer ones is split at 8 tokens so each side keeps its kernel), the
+custom all-reduce's rank order (upstream's absolute order), and the
+sliding-window decode split's segment count (a fixed 16). Each cost was
+measured per kernel and is small (`docs/gfx908_w4a8_gemm_report.md`; the
+ledger row).
 
 Attribution-only switches (wrong outputs, right timing; never for serving):
 `VLLM_TP_AR_NOOP=1` skips every TP all-reduce and row-amax exchange, so the
@@ -288,6 +297,5 @@ impose cost a step; `VLLM_AR_WHY=1` logs one line an all-reduce call signature
 Test-only switches: `VLLM_GLMIMMER_W4A8=0` (fallback GEMM),
 `VLLM_FRACTIONAL_Q4_INFERENCE_ORACLE=1` (Meta's inference numerics in
 float64 torch), `VLLM_FRACTIONAL_Q4_EAGER_CHAIN=1` (eager QAD numerics),
-`VLLM_GLMIMMER_NO_SPLIT_K=1` (unsplit GEMM order),
-`VLLM_FRACTIONAL_Q4_TILE_SPLIT=0` (the tile GEMM without its split-K),
+`VLLM_GLMIMMER_NO_SPLIT_K=1` (one split on both GEMMs),
 `VLLM_FRACTIONAL_Q4_AMAX_ALL_GATHER=1` (the earlier row-amax exchange).

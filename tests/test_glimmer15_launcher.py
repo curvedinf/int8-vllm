@@ -23,6 +23,7 @@ def _launch(tmp_path: Path, **env: str) -> tuple[int, list[str], str]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{}")
     capture = tmp_path / "argv.txt"
+    envcap = tmp_path / "env.txt"
     stub = tmp_path / "python.sh"
     # The spec-config helper runs ``python - <draft> <ns>``; anything else is
     # the server launch, whose argv is what the test reads.
@@ -35,6 +36,10 @@ if [ "$1" = "-" ]; then
   exit 0
 fi
 printf "%s\\0" "$@" > "{capture}"
+printf "%s %s %s %s %s\\n" "${{AITER_UA_2D_BLOCKM:-unset}}" \
+  "${{VLLM_UA_MIXED_SPLIT:-unset}}" "${{VLLM_Q4_DECODE_PREFILL:-unset}}" \
+  "${{VLLM_GFX908_MIXED_PREFILL_TOKENS:-unset}}" \
+  "${{VLLM_GFX908_MIXED_PREFILL_INTERVAL:-unset}}" > "{envcap}"
 """
     )
     stub.chmod(0o755)
@@ -59,6 +64,29 @@ printf "%s\\0" "$@" > "{capture}"
         else []
     )
     return result.returncode, argv, result.stderr
+
+
+def _defaults(tmp_path: Path) -> list[str]:
+    """The environment the launcher hands the server: the batch-shape
+    invariant prefill's two switches, then the decode route and the mixed
+    prefill policy."""
+    return (tmp_path / "env.txt").read_text().split()
+
+
+def test_prefill_kernels_keep_one_shape_at_every_batch_size(tmp_path):
+    """A prompt's tail (a prefix cache's last partial block) must read the
+    same as the same tokens inside a prefill chunk: the sliding-window
+    layers' AITER kernel pins its 128-row programs at every batch size, and a
+    mixed batch is split at 8 tokens so the decoders' rows keep the decode
+    path. An operator's value wins."""
+    code, argv, stderr = _launch(tmp_path)
+    assert code == 0, stderr
+    assert _defaults(tmp_path) == ["128", "8", "1", "512", "8"]
+    code, argv, stderr = _launch(
+        tmp_path, AITER_UA_2D_BLOCKM="16", VLLM_UA_MIXED_SPLIT="0"
+    )
+    assert code == 0, stderr
+    assert _defaults(tmp_path)[:2] == ["16", "0"]
 
 
 def _value(argv: list[str], flag: str) -> str:
