@@ -117,6 +117,17 @@ serve() {
   # bit reproducible. Below about 4k tokens it costs instead (C32 at 300 tokens:
   # 305 -> 831 us a layer-call). VLLM_Q4_DECODE_PREFILL=0 keeps the decode kernel.
   export VLLM_Q4_DECODE_PREFILL="${VLLM_Q4_DECODE_PREFILL:-1}"
+  # Mixed prefill + decode (ledger GLIMMER15_MIXED_PREFILL_POLICY_20261221): a
+  # prefill chunk that shares the cards with decoding requests is bounded to
+  # 512 tokens and goes out every 8th step, so the decoders get pure decode
+  # steps between it. Without it a decoding stream gets one step a prefill
+  # chunk. Decoding streams run 12-13x faster while a cold prefill lands (0.7
+  # -> 8.5-10 tok/s a stream) and the arriving prefill takes about 1.6x longer
+  # (84.6 -> 135.6 s for 110k); where the streams finish inside a long prefill
+  # both sides win (a 183k prefill 177 -> 163 s). Bulk chunks again:
+  # VLLM_GFX908_MIXED_PREFILL_TOKENS=2048 VLLM_GFX908_MIXED_PREFILL_INTERVAL=1
+  export VLLM_GFX908_MIXED_PREFILL_TOKENS="${VLLM_GFX908_MIXED_PREFILL_TOKENS:-512}"
+  export VLLM_GFX908_MIXED_PREFILL_INTERVAL="${VLLM_GFX908_MIXED_PREFILL_INTERVAL:-8}"
   # The skip list takes bare layer kinds, one token each: the published
   # checkpoint keeps its 39 sliding-window layers in BF16 with a 2048 window
   # and quantizes only the 13 global layers. (Quoted as a JSON array the flag

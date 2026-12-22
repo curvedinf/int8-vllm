@@ -940,16 +940,18 @@ mixed runs, not on W2 / 2k prompts. Measured at NS=3 (the NS=7 numbers are above
   for bit in 132 cases, but -5% at 8-32 rows (262 -> 249 us a layer) and -24% at 64 rows (817 ->
   622): the kernel is not issue-bound at C1-C4 row counts; its loads run at half a copy's rate.
   Parked as a small exact item (C8's 64-row path is where it pays).
-- Mixed prefill + decode, MEASURED, the owner's call (row GLIMMER15_MIXED_PREFILL_POLICY_20261221,
-  status measured; the launcher does not set the policy): where the decoders outlast the prefill
-  (C4 at 22k for 2000 tokens, a cold 110k prefill at 3 s) the bulk default gives them 0.7 tok/s a
-  stream (1409 ms between tokens) for the prefill's 84.6 s; 512 every 8 steps 8.5 tok/s (118 ms) for
-  135.6 s; 1024 every 16 steps 8.9 tok/s (113 ms) for 132.0 s; 1664 every 16 steps 7.2 tok/s for
-  130.4 s. Where the decoders finish inside the prefill the policy dominates on both sides (a 183k
-  prefill 177 -> 163 s, the decoders 0.7 -> 10.1 tok/s) because the rest of the prefill then runs in
-  bulk chunks; 512 every step is worse than no policy (2.1 tok/s, 199 s). Recommended 1024 / 16:
-  decode 12-13x faster during a prefill, the prefill 1.55x longer. mixed_run.sh <tag> [VAR=...] and
-  mixed_long_run.sh <tag> [VAR=...] run the two cases; mixed_table.py prints them.
+- Mixed prefill + decode: DONE, the launcher's default 512 every 8 steps (row
+GLIMMER15_MIXED_PREFILL_POLICY_20261221, accepted;
+VLLM_GFX908_MIXED_PREFILL_TOKENS / _INTERVAL, 2048 and 1 restore bulk chunks).
+Where the decoders outlast the prefill (C4 at 22k for 2000 tokens, a cold 110k
+prefill at 3 s) the bulk default gives them 0.7 tok/s a stream (1409 ms between
+tokens) for the prefill's 84.6 s; 512 every 8 steps 8.5 tok/s (118 ms) for
+135.6 s; 1024 every 16 steps 8.9 tok/s (113 ms) for 132.0 s -- within noise of
+512 / 8 there, and clearly worse where the decoders finish inside the prefill
+(180.3 against 163.0 s; 7.6 against 10.1 tok/s), so 512 / 8. 512 every step is
+worse than no policy (2.1 tok/s, 199 s); 256 every 8 ties 512 / 8 on the
+decoders and loses 11% on the prefill. mixed_run.sh, mixed_long_run.sh,
+mixed_table.py.
 - Measuring decode, learned 2026-12-22 (the q4 decode route's A/B): decode_long_bench's
   engine_step_ms is window / steps, and at C2 / C4 the streams finish at different times, so it
   blends batch sizes and moves with the text a run generates. decode_long_steps.py times the step's
