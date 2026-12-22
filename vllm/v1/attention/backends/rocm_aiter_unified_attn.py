@@ -501,6 +501,17 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             self._kv_quant_mode.int8_block_group if self._is_int8_block else None
         )
         self._is_q4_gs32 = self._kv_quant_mode.is_q4_gs32
+        if self._is_q4_gs32:
+            # the decode-shaped route through the prefill kernel (VLLM_Q4_DECODE_PREFILL)
+            from vllm.v1.attention.ops.q4_gs32_zpf16 import (
+                reserve_decode_prefill_segments,
+            )
+
+            reserve_decode_prefill_segments(
+                torch.device("cuda", torch.cuda.current_device()),
+                self.num_heads,
+                self.num_kv_heads,
+            )
         self._q4_views: tuple[torch.Tensor, ...] | None = None
         self._q4_views_ptr: int | None = None
 

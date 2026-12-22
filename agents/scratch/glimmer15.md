@@ -961,3 +961,29 @@ mixed runs, not on W2 / 2k prompts. Measured at NS=3 (the NS=7 numbers are above
   rounding: judge numerics by long probes (decode_long_probe.py, decode_long_probe_cmp.py) and a
   float64 oracle per call (q4_decode_oracle.py), and calibrate against the unchanged code's own
   run-to-run agreement, never by whether two runs' texts agree.
+- The global q4 layers' decode at long context: BUILT AND MEASURED, opt-in, the owner's call (row
+  GLIMMER15_Q4_DECODE_PREFILL_20261222, status measured). VLLM_Q4_DECODE_PREFILL=1 (on the launcher's
+  VLLM_Q4_ATTN_FLYDSL=1) sends decode-shaped batches of up to 256 query rows through the FlyDSL
+  PREFILL kernel, the segments fixed by the query blocks (128 / 64 / 32 / 16 for 1-2 / 3-4 / 5-8 /
+  9+ blocks: about 256 blocks a launch, since a captured graph bakes one launch a batch size); the
+  buffers (41 MB) are reserved in the backend's __init__ (reserve_decode_prefill_segments), the rule
+  in q4_gs32_zpf16._decode_prefill_segments, tests in tests/v1/attention/test_q4_gs32_decode_prefill.py
+  (11 pass; the existing 25 unchanged). Kernels: 1057 -> 637 us a layer-call at 198k C1, 3386 -> 2120
+  at C4; cold L2 at 22k 209 -> 128 (C1), 534 -> 385 (C4). Served (step period, two boots an arm):
+  C4 121.0 -> 103.3 at 198k, C2 86.1 -> 75.6, C1 67.4 -> 64.0; 22k and short prompts within noise.
+  Numerics: both kernels 0.9-1.0 bf16 units from a float64 oracle; <= 2k prompts identical (39/39);
+  after 22k+ prompts every greedy continuation parts within ~14 tokens and the route is less stable
+  boot to boot (18/24) than the reference (24/24) -- the reason it is not the default. The owner
+  decides: VLLM_Q4_DECODE_PREFILL=1 in scripts/serve_recipe_glimmer15.sh.
+- Open measurement questions from that A/B: (a) the first decode two seconds after a cold 22k prefill
+  read +4.4 / +7.0 ms in two on-boots and not in two off-boots (equal after a 20 s idle, on a warmed
+  boot, and at 110k+); during a cold prefill three cards sit at 731 MHz at the cap -- likely the
+  denser kernel holding them there; unproven (clock_sample.py's rocm-smi calls lag under load: its
+  later windows read idle clocks). (b) Whether a step's period depends on the text's acceptance (the
+  drafter's rows grow with the accepted block): the same-text pairs say no at 22k and 110k; compare
+  step times at equal generated text where it matters.
+- Next for C1-C4 decode, in order of size: the target's weight-streaming GEMM (~10 ms of a C1 step
+  at 219-313 GB/s against a copy's 490-1000: find what halves the read rate -- a pure read at the
+  kernel's pattern first, as kv_read_bench.py did for K/V); the drafter's W4A16 linears (~2.5 ms at
+  ~100 GB/s; the split-K Triton prototype agents/tmp/glimmer15/proto/w4a16_split_k.py with its test
+  w4a16_split_k_test.py, written and not run); the lm_head (0.97 ms at 173 GB/s).
