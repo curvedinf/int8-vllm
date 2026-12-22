@@ -179,6 +179,21 @@ The one-kernel RoPE, the eager boundary and the row-amax exchange without its
 `amax` launch took the NS=3 step from 46.3 / 55.8 / 62.0 ms, bit for bit
 (ledger `GLIMMER15_DECODE_C1_C4_ONE_KERNEL_ROPE_20261221`).
 
+Mixed prefill and decode: by default a decoding stream and a cold prefill
+share the cards, and the stream gets one decode step a prefill chunk. While a
+cold 110k prefill runs (84.6 s at the 2048-token chunks), four streams decoding
+at 22k run at 0.7 tok/s each (1.4 s between tokens); they run at 13.7 before
+and 13.4 after. The launcher's mixed-load policy gives them pure decode steps
+between bounded chunks: `VLLM_GFX908_MIXED_PREFILL_TOKENS=1024
+VLLM_GFX908_MIXED_PREFILL_INTERVAL=16` runs the same streams at 8.9 tok/s
+during the prefill (113 ms between tokens), and the prefill takes 132 s instead
+of 85. The launcher does not set it, because which side to favour is a choice;
+ledger `GLIMMER15_MIXED_PREFILL_POLICY_20261221` has the whole curve (512
+tokens every 8 steps: 8.5 tok/s for 136 s; where the decoders finish inside a
+long prefill the policy wins on both sides, a 183k prefill 177 → 163 s and the
+decoders 0.7 → 10.1 tok/s, since the rest of the prefill then runs in bulk
+chunks).
+
 The recipe keeps TP4. `docs/gfx908_tp_layout_report.md` measures what each
 collective costs at this model's shapes and why neither a data-parallel
 attention block nor another split of the weights would make the step
