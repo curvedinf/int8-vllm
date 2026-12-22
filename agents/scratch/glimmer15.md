@@ -987,3 +987,42 @@ mixed runs, not on W2 / 2k prompts. Measured at NS=3 (the NS=7 numbers are above
   kernel's pattern first, as kv_read_bench.py did for K/V); the drafter's W4A16 linears (~2.5 ms at
   ~100 GB/s; the split-K Triton prototype agents/tmp/glimmer15/proto/w4a16_split_k.py with its test
   w4a16_split_k_test.py, written and not run); the lm_head (0.97 ms at 173 GB/s).
+- The weight-streaming GEMM, diagnosed 2026-12-22 (the biggest C1-C4 lever: the five linears of a
+  layer 236-262 us at M 4-16 = 12-13 ms of a ~49 ms step; benchmarks/kernels/mi100_w4a8_qad/
+  stream_gemm_bench.py):
+  - Not the memory pattern. A pure read at the kernel's exact address sequence (benchmarks/kernels/mi100_w4a8_qad/wpattern.hip: 624
+    wavefronts, a lane-group's column's two 64-byte lines a 256-code block, rows wstride apart)
+    reads at 731 GB/s, the same as a contiguous stream (750); more wavefronts read slower (631 at
+    1248, 480 at 2496: the 105 W cap). The kernel gets 247-272 on that sequence.
+  - Not occupancy. The kernel's structure rebuilt around the same loads (wpattern2.hip there) gives 312
+    GB/s as served (4 wavefronts a block, a block barrier an iteration, ring 3), 368 with one
+    wavefront a block and ring 4; 1248-4992 wavefronts give 248-331. More K splits on the real
+    kernel: gate_up and lm_head slower (272 -> 226 at split 8; the separate reduce kernel costs
+    about 10 us a split), down 73.0 -> 55.7 us at split 2 and qkv 20.1 -> 16.0 at split 8 -- Meta's
+    split rule (w4a8.split_k) is part of the numerics, so those are not levers.
+  - The serial chain is the limit: each half-block waits, stages, barriers, then eight MFMAs whose
+    latencies are exposed at 1.3 wavefronts a SIMD (about 1.7 us a KB a wavefront).
+  - THE FIX, measured in a mimic (wpattern3.hip there, batch4): four half-blocks (4 KB) an iteration, one
+    wavefront a block, a four-deep weight ring, one barrier, then 32 MFMAs from two independent
+    groups: 583 GB/s (57 us for gate_up's 33.2 MB; no scratch, 56 VGPR) against 122-134 us served.
+    An iteration outlasts the memory latency, so ring 4 suffices. Eight half-blocks an iteration
+    spilled as written (49 VGPR, scratch traffic: 233 GB/s) -- unresolved whether the budget or the
+    code; the ring-8 variants in that file are ill-formed (stages 4-7 loaded, never consumed).
+  - Bit-exact by construction: the per-group int32 dot is exact under any grouping (the MFMA
+    accumulators are summed as integers), the FP32 group chain and Meta's split order are untouched.
+    TO BUILD: a restructured w4a8_stream.hip for MT 1 / 2 / 4 (one wavefront a block means each
+    thread stages its own code pieces: 2 / 4 / 8 per half-block; the SO and asum loads a group
+    ahead as now), the exactness harness (benchmarks/kernels/mi100_w4a8_qad, tests/quantization/
+    test_fractional_q4*.py), then stream_gemm_bench.py and a served A/B; the three benches and a README are in
+    benchmarks/kernels/mi100_w4a8_qad/. Expected -6 to -7 ms a
+    step at C1-C4, more at C8 (M = 64 reads 55-109 GB/s today).
+  - Mimic pitfalls, each cost an hour: a macro's `const int i = (I)` invoked as STEP(0, i)
+    initialises a variable from itself (the new declaration shadows the loop's) -- undefined, and
+    the optimizer deletes the whole kernel body (it compiles, then traps at run time); a dynamic
+    ring index (`i % 3`) or a member array sends the ring to scratch; `__launch_bounds__(64)`
+    targets sixteen small blocks a CU and starves registers. Check the asm (hipcc -save-temps;
+    .amdhsa_next_free_vgpr, and count buffer_load/buffer_store: scratch) before trusting a timing.
+- The drafter's W4A16 linears: the split-K Triton prototype is 3.5x SLOWER than aiter's
+  gemm_w4_zpf16 (24-31 GB/s against 50-110; agents/tmp/glimmer15/proto/w4a16_split_k_test.py): parallelism is not what they
+  lack. They cost 3.2 ms a step at M=16 (qkv 101, o_proj 31, gate_up 323, down 194 us a layer x 5);
+  the fix is a weight-streaming kernel like the target's (bf16 MFMA, dequantized codes), -2.5 ms.
