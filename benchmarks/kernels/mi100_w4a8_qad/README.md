@@ -23,10 +23,18 @@ PYTHONPATH="$PWD:$PWD/../int8-aiter" HIP_VISIBLE_DEVICES=3 .venv/bin/python \
 So neither the memory pattern nor the occupancy limits the kernel: its serial
 chain does. Each half-block is about 1.7 us a KB a wavefront with 1.3 wavefronts
 a SIMD to hide nothing. Working four half-blocks (4 KB) an iteration overlaps
-the MFMAs' latencies and outlasts the memory latency. The arithmetic is the
-kernel's: the per-group int32 dot is exact under any grouping, so a restructured
-kernel is bit for bit with the served one. `wpattern3.hip` also keeps two
-variants that are not designs (its header says which and why).
+the MFMAs' latencies and outlasts the memory latency.
+
+`stream4/` holds the kernel built on that, `w4a8_stream4.hip`: the committed
+kernel's arithmetic in the four-half-block loop, one wavefront a block. It is
+bit for bit with the committed one (168 cases over the served shapes, both
+nibble parities of a shard start and the split narrow layers) and, at M <= 16,
+a layer's five linears take 235-241 -> 200-202 us at M = 8 and 240-261 ->
+223-235 at M = 16 (five runs); larger M still go to the committed kernel. Its
+code pieces are the rest of the gap: every wavefront reads the whole
+activation tensor, and with them as constants (`STREAM4_NOCODE=1`) the five
+linears take 166 us. `stream4_test.py [bench]` builds it next to the committed
+kernel and runs both.
 
 `stream_split_bench.py` sweeps the K split on the served kernel (more splits slow the wide layers
 and speed `down` and `qkv`; the split is Meta's rule, so it is not a lever). The measurements and

@@ -1026,3 +1026,25 @@ mixed runs, not on W2 / 2k prompts. Measured at NS=3 (the NS=7 numbers are above
   gemm_w4_zpf16 (24-31 GB/s against 50-110; agents/tmp/glimmer15/proto/w4a16_split_k_test.py): parallelism is not what they
   lack. They cost 3.2 ms a step at M=16 (qkv 101, o_proj 31, gate_up 323, down 194 us a layer x 5);
   the fix is a weight-streaming kernel like the target's (bf16 MFMA, dequantized codes), -2.5 ms.
+- The weight-streaming GEMM, BUILT 2026-12-22 as a prototype, bit for bit, NOT YET IN THE SERVED
+  PATH: benchmarks/kernels/mi100_w4a8_qad/stream4/ (w4a8_stream4.hip, stream4_bindings*.cpp,
+  stream4_test.py [bench]; it builds next to the committed kernel through torch cpp_extension into
+  agents/tmp/glimmer15/build_stream4). 168 cases (12 served shapes incl. both nibble parities of a
+  shard start and the split narrow layers, x 14 row counts) ALL IDENTICAL. Timed, five runs: a
+  layer's five linears 235-241 -> 200-202 us at M=8 (-15%, about -1.9 ms a forward: C1 at NS=7) and
+  240-261 -> 223-235 at M=16 (about -1.5 ms: C2). M=32 (MT=2) is slower with it (187 VGPR), so the
+  launcher sends 17-64 rows to the committed kernel: C4 unchanged. What the build taught: (a) the
+  rings need compile-time slots -- the body is a macro expanded for the two possible bases of a
+  split's half-block sequence (a runtime index into the rings sent them to scratch: 4x slower);
+  (b) the two groups of an iteration need separate accumulators (a shared set serialized them: 249
+  GB/s against 304); (c) the weight lines load non-temporal (read once; they were pushing the code
+  pieces out of L1: gate_up 134 -> 109 us at M=16); (d) the code pieces issued bunched after the
+  first group beat issued a half-block ahead (199 against 217 us). What is left: the code pieces --
+  every wavefront reads the whole activation tensor (33-66 MB through L2 for a 33 MB weight read;
+  the committed kernel loads each piece once per four wavefronts); with them as constants
+  (STREAM4_NOCODE=1) the five linears take 166 us (3.3 ms a forward more). Candidates: 32 columns a
+  wavefront (half the wavefronts reading the codes, two MFMAs a k-step over one set of pieces), or
+  code staging shared through L1. TO DO to land it: move the kernel into fractional_q4/kernels/, a
+  launcher switch in w4a8.gemm_stream for mt == 1 (VLLM_FRACTIONAL_Q4_STREAM4, default on after the
+  A/B), the exactness harness (benchmarks/kernels/mi100_w4a8_qad/w4a8_stream.hip, tests/quantization/
+  test_fractional_q4*.py), and a served A/B on short prompts at C1 / C2 (bit-exact: timing only).
