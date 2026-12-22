@@ -954,34 +954,76 @@ mixed runs, not on W2 / 2k prompts. Measured at NS=3 (the NS=7 numbers are above
   engine_step_ms is window / steps, and at C2 / C4 the streams finish at different times, so it
   blends batch sizes and moves with the text a run generates. decode_long_steps.py times the step's
   period while every stream is alive (a stream gets one chunk a step: its arrivals mark the steps).
-  Under the 105 W cap a boot's step rises 3-7 ms after ten minutes of load (C1 on short prompts
-  49.0 -> 52.0 ms) and the first decode after a cold boot reads differently again, so arms compare
+  Under the 105 W cap a boot's step rises 3-7 ms after ten minutes of load (C1
+  on short prompts 49.0 -> 52.0 ms), and a step's period follows the text a run
+  generates: the drafter's work grows with the accepted block (4.8 against 3.8
+  drafts a step is about +5 ms at C1), so compare arms at the same generated
+  text or by the kernels' own times; arms run point by point in one sequence
+  after the same idle gap, the clocks sampled (clock_sample.py).
   point by point in one sequence after the same idle gap, with the clocks sampled (clock_sample.py).
   Greedy continuations part within a few tokens on a 22k+ context between any two kernels of equal
   rounding: judge numerics by long probes (decode_long_probe.py, decode_long_probe_cmp.py) and a
   float64 oracle per call (q4_decode_oracle.py), and calibrate against the unchanged code's own
   run-to-run agreement, never by whether two runs' texts agree.
-- The global q4 layers' decode at long context: BUILT AND MEASURED, opt-in, the owner's call (row
-  GLIMMER15_Q4_DECODE_PREFILL_20261222, status measured). VLLM_Q4_DECODE_PREFILL=1 (on the launcher's
-  VLLM_Q4_ATTN_FLYDSL=1) sends decode-shaped batches of up to 256 query rows through the FlyDSL
-  PREFILL kernel, the segments fixed by the query blocks (128 / 64 / 32 / 16 for 1-2 / 3-4 / 5-8 /
-  9+ blocks: about 256 blocks a launch, since a captured graph bakes one launch a batch size); the
-  buffers (41 MB) are reserved in the backend's __init__ (reserve_decode_prefill_segments), the rule
-  in q4_gs32_zpf16._decode_prefill_segments, tests in tests/v1/attention/test_q4_gs32_decode_prefill.py
-  (11 pass; the existing 25 unchanged). Kernels: 1057 -> 637 us a layer-call at 198k C1, 3386 -> 2120
-  at C4; cold L2 at 22k 209 -> 128 (C1), 534 -> 385 (C4). Served (step period, two boots an arm):
-  C4 121.0 -> 103.3 at 198k, C2 86.1 -> 75.6, C1 67.4 -> 64.0; 22k and short prompts within noise.
-  Numerics: both kernels 0.9-1.0 bf16 units from a float64 oracle; <= 2k prompts identical (39/39);
-  after 22k+ prompts every greedy continuation parts within ~14 tokens and the route is less stable
-  boot to boot (18/24) than the reference (24/24) -- the reason it is not the default. The owner
-  decides: VLLM_Q4_DECODE_PREFILL=1 in scripts/serve_recipe_glimmer15.sh.
-- Open measurement questions from that A/B: (a) the first decode two seconds after a cold 22k prefill
-  read +4.4 / +7.0 ms in two on-boots and not in two off-boots (equal after a 20 s idle, on a warmed
-  boot, and at 110k+); during a cold prefill three cards sit at 731 MHz at the cap -- likely the
-  denser kernel holding them there; unproven (clock_sample.py's rocm-smi calls lag under load: its
-  later windows read idle clocks). (b) Whether a step's period depends on the text's acceptance (the
-  drafter's rows grow with the accepted block): the same-text pairs say no at 22k and 110k; compare
-  step times at equal generated text where it matters.
+- The global q4 layers' decode at long context: DONE, the launcher's default
+(row GLIMMER15_Q4_DECODE_PREFILL_DEFAULT_20261222; the launcher exports
+VLLM_Q4_DECODE_PREFILL=1 on VLLM_Q4_ATTN_FLYDSL=1, 0 keeps the decode kernel):
+a decode-shaped batch of up to 256 query rows takes the FlyDSL PREFILL kernel
+with a FIXED 128 K/V segments at every batch size (a captured graph bakes one
+launch a batch size, so the count cannot follow the context; it does not
+follow the batch either, as the decode kernel's 64 splits never did: a
+sequence gives the same bits alone and among 31 others). The first form set
+the count by the batch's query blocks (128 / 64 / 32 / 16): faster at C8-C32
+on short contexts, but a sequence's rounding would have depended on its
+company -- dropped for that. The 134 MB buffer is reserved in the backend's
+__init__ (reserve_decode_prefill_segments), the route in
+q4_gs32_zpf16.unified_attention_q4_gs32 behind _decode_prefill_route();
+tests/v1/attention/test_q4_gs32_decode_prefill.py (10). Kernels, a layer-call:
+at 198k C1 1057 -> 650 us, C4 3386 -> 2055, C32 26163 -> 16295; cold L2 at 22k
+C1 209 -> 128, C4 534 -> 385; below ~4k tokens it costs (300 tokens: C1 20 ->
+32, C4 32 -> 97, C32 305 -> 831), at most 0.2 ms a stream a step. Served
+(q4fin_arm.sh: on 48.9 / 53.2 / 61.9 at best against off 49.9 / 57.7 / 66.0 at
+22k / 110k / 198k for C1; C2 72.8 / 89.3 -> 61.2-66.6 / 72.1-79.8; C4 101.0 /
+131.6 -> 81.5-90.3 / 101.0-108.9; C8 -5 / -14%, C32 -10% at 22k; short prompts
+C1-C32 inside the boot spread). Numerics: both kernels 0.9-1.0 bf16 units from
+a float64 oracle; <= 2k prompts identical to the committed kernel on 38 / 38
+greedy probes (max |d| 0.58); after 22k+ prompts every continuation differs
+(another rounding, mean |d| 0.07 over shared positions). CORRECTIONS of the
+first row (GLIMMER15_Q4_DECODE_PREFILL_20261222, marked superseded): its 'less
+stable boot to boot (18 of 24 against 24 of 24)' compared concurrent
+four-stream runs whose logprobs differed from their FIRST token -- the
+questions' prefill, how four arrivals get batched -- while at one stream the
+route's 18 identical requests were bit-identical across boots (max |d| 0.000)
+and the committed kernel's drifted up to 0.12; and its 'C1 slower on the first
+decode after a cold 22k prefill' was the text (4.8 against 3.8 drafts a step;
+on the boot where the route made the same text the steps were equal, 49.6
+against 49.3 ms).
+- Stability, found 2026-12-22 while chasing the above: decode is deterministic
+for BOTH kernels -- on the same K/V the same cached long prompt decodes bit
+for bit twice (max |d| 0.000 at 22k / 110k / 198k, seven boots; the kernels
+alone: twenty repeats identical, unchanged by poisoned segment buffers, by
+where the K/V blocks sit, or by NaN in the blocks a sequence does not own --
+q4_route_determinism.py, q4_placement_test.py, win_placement_test.py; both q4
+kernels and the window kernel read the unwritten slots of a half-filled last
+page, exactly masked, NaN-fragile only). What moves a long prompt's
+continuation between runs is PREFILL: the same prompt prefilled again after
+/reset_prefix_cache diverges from its first serving at token 5-35 (mean |d|
+0.05-0.08) with either kernel -- because the reset does not reach the CPU KV
+tier: the second serving is a prefix-cache hit (hit rate 66-83% in the server
+log) and only the last partial block is recomputed, 79 tokens of 21967 in a
+79-token batch instead of inside a 1487-token chunk, and the model's numerics
+depend on batch shape. It stands with the all-reduce forced to its fixed-order
+1-stage kernel, with the q4 prefill attention on Triton, with every all-reduce
+and the row-amax exchange skipped, without the drafter, and eager; with the
+prompt's own logprobs requested three prefills are identical. The first
+differing layer is layer 0 of the 79-token step (VLLM_DEBUG_LAYERHASH=<file
+prefix> in muse_glimmer.py, eager boots; layerhash_cmp.py). NOT YET FOUND:
+which kernel carries the shape dependence (the candidates left: the tile vs
+streaming GEMM by M and their split-K, the window kernel's select_2d_config by
+shape, the quantizer / RoPE variants by M). NEXT for stability: a per-op
+shape-invariance test (the same tokens computed in a 79-row and a 1487-row
+batch) over those kernels. TRAP: a 'cold' request after a cache reset is not
+cold on this server.
 - Next for C1-C4 decode, in order of size: the target's weight-streaming GEMM (~10 ms of a C1 step
   at 219-313 GB/s against a copy's 490-1000: find what halves the read rate -- a pure read at the
   kernel's pattern first, as kv_read_bench.py did for K/V); the drafter's W4A16 linears (~2.5 ms at

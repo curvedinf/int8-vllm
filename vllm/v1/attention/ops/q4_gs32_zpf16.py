@@ -1040,26 +1040,38 @@ _KERNELS = {"tiled": _attn_q4_gs32_tiled, "v1": _attn_q4_gs32_v1}
 # segment buffers of the FlyDSL prefill kernel, grown as batches need them
 _PREFILL_SEGM = {}
 _PREFILL_ROWS = 64  # query rows a block (eight tokens at GQA 8)
-# VLLM_Q4_DECODE_PREFILL=1 (opt-in, on the FlyDSL decode path's switch
-# VLLM_Q4_ATTN_FLYDSL=1): a decode-shaped batch (up to 8 query tokens a sequence) of
-# at most _DECODE_PREFILL_ROWS query rows runs the FlyDSL prefill kernel instead of the
-# decode kernel, with a segment count fixed by the launch's query blocks (a captured
-# graph bakes one launch a batch size, so the count cannot follow the context). The
-# decode kernel gives a sequence 64 segments whatever the context and does its Q.K^T and
-# P.V in 16-row MFMA chains; the prefill kernel, a 64-row block over full tiles, takes
-# 40-45% less a layer-call at 110k-198k tokens at every batch size (a replayed graph,
-# us at 198k: C1 1057 -> 637, C2 1812 -> 1080, C4 3386 -> 2120, C8 6624 -> 4000, C32
-# 26163 -> 15869) and less at 22k too once the K/V is cold as in a served step (a 96 MB
-# copy between calls: C1 209 -> 128 us, C2 314 -> 214, C4 534 -> 385); at 2k and below
-# it is within a few us either way. The measured segment counts: 128 for one or two
-# query blocks, 64 for four, 32 for eight, 16 from sixteen on -- about 256 blocks a
-# launch. More segments cost at short contexts (C4 at 300 tokens: 97 us with 128),
-# fewer at long ones (C2 at 198k: 1212 us with 64). Another summation order, carrying
-# the rounding the decode kernel carries: against a float64 oracle each is 0.9-1.0 BF16
-# units of the output's largest value from it, and they are 0.5-1.7 units apart.
+# VLLM_Q4_DECODE_PREFILL=1 (on the FlyDSL decode path's switch VLLM_Q4_ATTN_FLYDSL=1;
+# the glimmer15 launcher's default): a decode-shaped batch (up to 8 query tokens a
+# sequence) of at most _DECODE_PREFILL_ROWS query rows runs the FlyDSL prefill kernel
+# instead of the decode kernel, with a fixed _DECODE_PREFILL_SEGMENTS segments. A
+# captured graph bakes one launch a batch size, so the count cannot follow the context;
+# it does not follow the batch either: a sequence's output is the same whatever else
+# runs beside it, as with the decode kernel's fixed 64 splits. The decode kernel does
+# its Q.K^T and P.V in 16-row MFMA chains; the prefill kernel, a 64-row block over full
+# tiles, takes 37-46% less a layer-call at 110k-198k tokens at every batch size (a
+# replayed graph, us at 198k: C1 1057 -> 650, C2 1812 -> 1080, C4 3386 -> 2055-2103, C8
+# 6624 -> 4000, C32 26163 -> 16295) and less at 22k too once the K/V is cold as in a
+# served step (a 96 MB copy between calls: C1 209 -> 128, C2 314 -> 214, C4 534 -> 385).
+# Below about 4k tokens it costs instead, most where many segments sit empty: at 300
+# tokens C1 20 -> 32 us, C2 23 -> 51, C4 32 -> 97, C8 54 -> 187, C32 305 -> 831. The
+# segment buffer (134 MB at 256 rows: every sequence of eight tokens the launcher
+# admits) is reserved at the backend's construction so the captured graphs bake the
+# route. Another summation order: against a float64 oracle each kernel is 0.9-1.0 BF16
+# units of the output's largest value from it, and they are 0.5-1.7 units apart. Decode
+# on the same K/V is bit for bit reproducible (two cached runs of a long prompt: max |d|
+# 0.000), as with the decode kernel.
+
 _DECODE_PREFILL_ROWS = 256  # query rows: 32 sequences of eight tokens (C32 at NS=7)
-_DECODE_PREFILL_SEGMENTS = 128  # the most segments a sequence gets
-_DECODE_PREFILL_BLOCKS = 256  # query blocks x segments a launch aims at
+_DECODE_PREFILL_SEGMENTS = 128  # K/V segments a sequence, at every batch size
+
+
+def _decode_prefill_route() -> bool:
+    """The decode-shaped route's switch: ``VLLM_Q4_DECODE_PREFILL=1``, on the FlyDSL
+    decode path's own switch (``VLLM_Q4_ATTN_FLYDSL=1``)."""
+    return (
+        os.environ.get("VLLM_Q4_ATTN_FLYDSL", "0") == "1"
+        and os.environ.get("VLLM_Q4_DECODE_PREFILL", "0") == "1"
+    )
 
 
 def _q4_prefill_segments(device, rows, heads, nseg):
@@ -1080,41 +1092,19 @@ def _q4_prefill_segments(device, rows, heads, nseg):
     return have[0][:rows], have[1][:rows], have[2][:rows]
 
 
-def _decode_prefill_segments(query_blocks: int) -> int:
-    """A sequence's segments in a decode-shaped launch of ``query_blocks`` query
-    blocks: about ``_DECODE_PREFILL_BLOCKS`` blocks a launch, a power of two from
-    16 up to ``_DECODE_PREFILL_SEGMENTS``."""
-    n = _DECODE_PREFILL_BLOCKS // query_blocks
-    return max(16, min(_DECODE_PREFILL_SEGMENTS, 1 << (n.bit_length() - 1)))
-
-
-def _decode_prefill_route() -> bool:
-    """The decode-shaped route's switch: ``VLLM_Q4_DECODE_PREFILL=1`` opts in, on the
-    FlyDSL decode path's own switch (``VLLM_Q4_ATTN_FLYDSL=1``)."""
-    return (
-        os.environ.get("VLLM_Q4_ATTN_FLYDSL", "0") == "1"
-        and os.environ.get("VLLM_Q4_DECODE_PREFILL", "0") == "1"
-    )
-
-
 def reserve_decode_prefill_segments(
     device, num_query_heads: int, num_kv_heads: int
 ) -> None:
-    """Allocate the segment buffers of every decode-shaped launch of up to
-    ``_DECODE_PREFILL_ROWS`` query rows before any graph is captured (a capture
-    without the buffer would keep the decode kernel)."""
+    """Allocate the decode-shaped route's segment buffer (every launch of up to
+    ``_DECODE_PREFILL_ROWS`` query rows shares it) before any graph is captured: a
+    capture without the buffer would keep the decode kernel."""
     if not _decode_prefill_route():
         return
-    qpk = num_query_heads // num_kv_heads
-    if qpk not in (2, 4, 8, 16):
+    if num_query_heads // num_kv_heads not in (2, 4, 8, 16):
         return
-    block_q = _PREFILL_ROWS // qpk
-    rows: dict[int, int] = {}
-    for query_blocks in range(1, -(-_DECODE_PREFILL_ROWS // block_q) + 1):
-        nseg = _decode_prefill_segments(query_blocks)
-        rows[nseg] = max(rows.get(nseg, 0), query_blocks * block_q)
-    for nseg, have in rows.items():
-        _q4_prefill_segments(device, have, num_query_heads, nseg)
+    _q4_prefill_segments(
+        device, _DECODE_PREFILL_ROWS, num_query_heads, _DECODE_PREFILL_SEGMENTS
+    )
 
 
 def _q4_prefill_flydsl(
@@ -1389,9 +1379,7 @@ def unified_attention_q4_gs32(
         and q.shape[0] <= _DECODE_PREFILL_ROWS
         and num_queries_per_kv in (2, 4, 8, 16)
     ):
-        segments = _decode_prefill_segments(
-            -(-q.shape[0] // (_PREFILL_ROWS // num_queries_per_kv))
-        )
+        segments = _DECODE_PREFILL_SEGMENTS
         if _q4_prefill_flydsl(
             q,
             k_codes,

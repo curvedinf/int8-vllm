@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A decode-shaped q4_gs32 attention (up to 8 query tokens a sequence) can take the
-FlyDSL prefill kernel with a segment count fixed by its query blocks
-(VLLM_Q4_DECODE_PREFILL=1, opt-in on VLLM_Q4_ATTN_FLYDSL=1): its output stays within a
-few BF16 units of the decode kernel's at every batch size, short contexts and long
-ones; the route is taken only for the shapes it is meant for and only when opted in;
-the reserved buffers cover every launch the route takes."""
+"""A decode-shaped q4_gs32 attention (up to 8 query tokens a sequence) takes the
+FlyDSL prefill kernel with a fixed segment count (VLLM_Q4_DECODE_PREFILL=1, on
+VLLM_Q4_ATTN_FLYDSL=1): its output stays within a few BF16 units of the decode
+kernel's at every batch size, short contexts and long ones; it does not depend on
+how many sequences share the batch; the route is taken only for the shapes it is
+meant for and only when switched on; the reserved buffer covers every launch."""
 
 import pytest
 import torch
@@ -109,7 +109,7 @@ def test_decode_through_the_prefill_kernel_is_the_decode_kernel_within_units(
 def test_decode_route_needs_the_short_query_and_the_row_budget(monkeypatch):
     """A prefill-shaped batch (more than 8 query tokens a sequence) never takes
     the route, nor a decode-shaped batch of more rows than the budget; the
-    segments follow the query blocks (eight rows at GQA 8:1)."""
+    segment count is the same at every batch size."""
     monkeypatch.setenv("VLLM_Q4_ATTN_FLYDSL", "1")
     monkeypatch.setenv("VLLM_Q4_DECODE_PREFILL", "1")
     calls = []
@@ -130,28 +130,25 @@ def test_decode_route_needs_the_short_query_and_the_row_budget(monkeypatch):
     _run(t, 8, 1280)
     assert calls == [], calls
     calls.clear()
-    # 32 sequences of 8 tokens (C32 at NS=7): 256 rows, 32 query blocks, 16 segments
+    # 32 sequences of 8 tokens (C32 at NS=7): 256 rows, the same 128 segments
     t = _case(32, 1280, 8, seed=5)
     _run(t, 8, 1280)
-    assert calls == [(16, 256, True)], calls
+    assert calls == [(128, 256, True)], calls
 
 
-def test_segments_follow_the_query_blocks():
-    """About 256 blocks a launch, a power of two from 16 to 128 segments."""
-    assert [
-        Q._decode_prefill_segments(b) for b in (1, 2, 3, 4, 5, 8, 9, 16, 17, 32)
-    ] == [
-        128,
-        128,
-        64,
-        64,
-        32,
-        32,
-        16,
-        16,
-        16,
-        16,
-    ]
+@needs_gpu
+def test_a_sequence_does_not_depend_on_the_batch(monkeypatch):
+    """Eight query tokens of one sequence over a context give the same bits alone
+    and as the first of 32 sequences: the segment count does not follow the batch."""
+    monkeypatch.setenv("VLLM_Q4_ATTN_FLYDSL", "1")
+    monkeypatch.setenv("VLLM_Q4_DECODE_PREFILL", "1")
+    q, views, cu, seqused, table = _case(1, 1280, 8, seed=7)
+    alone = _run((q, views, cu, seqused, table), 8, 1280)
+    cq, cviews, ccu, cseqused, ctable = _case(32, 1280, 8, seed=8)
+    for crowd_view, alone_view in zip(cviews, views):  # the same K/V bytes
+        crowd_view[: views[0].shape[0]].copy_(alone_view)
+    crowd = _run((q, cviews, ccu, cseqused, ctable), 8, 1280)[:8]
+    assert torch.equal(alone.view(torch.int16), crowd.view(torch.int16))
 
 
 def test_the_route_is_opt_in(monkeypatch):
@@ -166,22 +163,20 @@ def test_the_route_is_opt_in(monkeypatch):
     assert Q._decode_prefill_route()
 
 
-def test_the_reserved_buffers_cover_every_launch_up_to_the_budget(monkeypatch):
+def test_the_reserved_buffer_covers_every_launch_up_to_the_budget(monkeypatch):
     monkeypatch.setenv("VLLM_Q4_ATTN_FLYDSL", "1")
     monkeypatch.setenv("VLLM_Q4_DECODE_PREFILL", "1")
     device = torch.device("cpu")
     try:
         Q.reserve_decode_prefill_segments(device, QH, KVH)
-        for rows in range(1, Q._DECODE_PREFILL_ROWS + 1):
-            query_blocks = -(-rows // (Q._PREFILL_ROWS // (QH // KVH)))
-            nseg = Q._decode_prefill_segments(query_blocks)
-            assert Q._PREFILL_SEGM[("cpu", QH, nseg)][0].shape[0] >= rows, (rows, nseg)
-        total = sum(
-            sum(t.numel() * 4 for t in bufs)
-            for key, bufs in Q._PREFILL_SEGM.items()
-            if key[0] == "cpu"
+        out, mx, _ = Q._PREFILL_SEGM[("cpu", QH, Q._DECODE_PREFILL_SEGMENTS)]
+        assert out.shape == (
+            Q._DECODE_PREFILL_ROWS,
+            QH,
+            Q._DECODE_PREFILL_SEGMENTS,
+            HEAD,
         )
-        assert total < 64 * 2**20, total
+        assert mx.shape == (Q._DECODE_PREFILL_ROWS, QH, Q._DECODE_PREFILL_SEGMENTS)
     finally:
         for key in [k for k in Q._PREFILL_SEGM if k[0] == "cpu"]:
             del Q._PREFILL_SEGM[key]

@@ -108,6 +108,15 @@ serve() {
   # (ledger GLIMMER15_Q4_ATTN_FLYDSL_20261220). The launcher falls back to
   # Triton for other shapes; VLLM_Q4_ATTN_FLYDSL=0 keeps Triton everywhere.
   export VLLM_Q4_ATTN_FLYDSL="${VLLM_Q4_ATTN_FLYDSL:-1}"
+  # The decode step over those layers takes the same FlyDSL prefill kernel too,
+  # with a fixed 128 K/V segments (ledger
+  # GLIMMER15_Q4_DECODE_PREFILL_DEFAULT_20261222): the decode kernel does its
+  # Q.K^T and P.V in 16-row MFMA chains and reads 37-46% longer a layer-call at
+  # 110k-198k tokens at every concurrency. Another summation order (both kernels
+  # 0.9-1.0 BF16 units from a float64 oracle); decode on the same K/V is bit for
+  # bit reproducible. Below about 4k tokens it costs instead (C32 at 300 tokens:
+  # 305 -> 831 us a layer-call). VLLM_Q4_DECODE_PREFILL=0 keeps the decode kernel.
+  export VLLM_Q4_DECODE_PREFILL="${VLLM_Q4_DECODE_PREFILL:-1}"
   # The skip list takes bare layer kinds, one token each: the published
   # checkpoint keeps its 39 sliding-window layers in BF16 with a 2048 window
   # and quantizes only the 13 global layers. (Quoted as a JSON array the flag
@@ -125,6 +134,11 @@ serve() {
   export VLLM_API_KEY
   echo "glimmer15 numeric contract: fractional_q4_w4a8 target (packed uint4 + FP16 scale/offset, per-token INT8 activation fake quant, BF16 GEMM); fractional_q4 W4A16 draft; KV q4_gs32_zpf16 on the 13 global layers and BF16 on the 39 sliding-window layers and the draft; packed Q4_1/Q8_0 vision; no gfx908 INT8 lever; TP=$tp DP=$dps PP=$pp XGMI=${MI100_XGMI:-on}" >&2
   source "$root/scripts/mi100-cpu-map.sh"
+  if [[ "${VLLM_Q4_DECODE_PREFILL:-0}" == 1 && "${VLLM_Q4_ATTN_FLYDSL:-0}" == 1 ]]; then
+    echo "glimmer15 decode q4 attention: the FlyDSL prefill kernel, 128 K/V segments" >&2
+  else
+    echo "glimmer15 decode q4 attention: the FlyDSL decode kernel" >&2
+  fi
   local mm_limit='{"image":4,"video":0}' spec
   local -a args=(
     -m vllm.entrypoints.openai.api_server --model "$model" --served-model-name "$served_name" default

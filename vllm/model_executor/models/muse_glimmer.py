@@ -131,6 +131,11 @@ _ROPE_ONE_KERNEL = os.environ.get("VLLM_ROPE_BF16_CHAIN", "1") == "1"
 # against the eager steps' 23.5 at 8 to 128 rows), their equal at 256 and 1.54x
 # at 2048. A decode step has 4 to 128 rows.
 _BOUNDARY_ONE_KERNEL = os.environ.get("VLLM_SANDBICH_ONE_KERNEL", "1") == "1"
+# VLLM_DEBUG_LAYERHASH: the prefix of the per-rank files MuseGlimmerModel.forward
+# appends its layer checksums to (see the loop); unset, nothing is recorded.  With
+# EAGER=1: it synchronizes, which a compiled or captured forward does not take.
+_LAYERHASH = os.environ.get("VLLM_DEBUG_LAYERHASH", "")
+_LAYERHASH_STEPS = [0]
 _BOUNDARY_MIN_ROWS = 256
 
 
@@ -1690,6 +1695,11 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             [], self.start_layer, hidden_states, None
         )
         prenormed = False
+        # VLLM_DEBUG_LAYERHASH=<file prefix>: a checksum of the residual stream after
+        # every layer, one line a forward (the rank's file), to find where two runs of
+        # the same input first differ.  Diagnostic only: it synchronizes once a step.
+        _lh = _LAYERHASH and not torch.cuda.is_current_stream_capturing()
+        _lh_sums = []
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
@@ -1709,6 +1719,11 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
                 prenormed=prenormed,
                 next_in_norm=next_in_norm,
             )
+            if _lh:
+                stream = residual if prenormed else hidden_states
+                _lh_sums.append(
+                    stream.view(torch.int16).to(torch.int32).sum(dtype=torch.int64)
+                )
             # the auxiliary hidden states are the residual stream
             self._maybe_add_hidden_state(
                 aux_hidden_states,
@@ -1716,6 +1731,17 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
                 residual if prenormed else hidden_states,
                 None,
             )
+        if _lh:
+            from vllm.distributed import get_tp_group
+
+            _LAYERHASH_STEPS[0] += 1
+            rank = get_tp_group().rank_in_group
+            with open(f"{_LAYERHASH}.{rank}", "a") as f:
+                f.write(
+                    f"{_LAYERHASH_STEPS[0]} {hidden_states.shape[0]} "
+                    + " ".join(str(int(v)) for v in torch.stack(_lh_sums).cpu())
+                    + "\n"
+                )
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}

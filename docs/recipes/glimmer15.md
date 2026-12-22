@@ -238,26 +238,44 @@ against a float64 oracle it has the same maximum error as the Triton kernel.
 It is 1.6x faster a layer-call at every context; a 40k prompt prefills 4.6%
 faster (the attention is 12% of a chunk there, 4% at 10k).
 
-A decode step over those layers can take the same prefill kernel
-(`VLLM_Q4_DECODE_PREFILL=1`, opt-in on `VLLM_Q4_ATTN_FLYDSL=1`). A batch of up
-to 256 query rows (32 sequences of 8 tokens) runs it with a segment count
-fixed by the batch's query blocks — 128 for one or two blocks (C1–C2 at
-NS=7), 64 for four, 32 for eight, 16 from sixteen on — because a captured
-graph bakes one launch per batch size. The decode kernel gives a sequence 64
-segments at every context; the prefill kernel takes 40–45% less a layer-call
-at 110k–198k tokens at every batch size (198k: 1057 → 637 µs at C1, 3386 →
-2120 at C4) and 25–40% at 22k with the K/V cold. Greedy at NS=7, with the
-engine step timed while all streams are alive (the medians of two boots
-each), off → on: C2 67.6 / 86.1 → 63.9 / 75.6 ms and C4 96.6 / 121.0 → 86.3 /
-103.3 at 110k / 198k; C1 58.4 / 67.4 → 55.5 / 64.0. At 22k and on short
-prompts it is within the boot-to-boot spread, except in the first seconds of
-decode after a cold 22k prefill, where it read 4–7 ms slower a step. Both
-kernels sit 0.9–1.0 BF16 units from a float64 oracle (RMS 0.2), and prompts
-of 2k tokens or less decode identically; but after 22k–198k-token prompts
-every greedy continuation changes from its first tokens, and the route's are
-less stable boot to boot (18 of 24 identical between two boots, against 24 of
-24 for the decode kernel). That is why it is opt-in rather than the default
-(ledger `GLIMMER15_Q4_DECODE_PREFILL_20261222`).
+A decode step over those layers takes the same prefill kernel
+(`VLLM_Q4_DECODE_PREFILL=1`, the default; `VLLM_Q4_DECODE_PREFILL=0` keeps the
+decode kernel). A batch of up to 256 query rows (32 sequences of 8 tokens) runs
+it with a fixed 128 K/V segments: a captured graph bakes one launch per batch
+size, so the count cannot follow the context, and it does not follow the batch
+either — a sequence's attention output is the same whatever else runs beside
+it, as with the decode kernel's fixed 64 splits. The decode kernel does its
+Q.K^T and P.V in 16-row MFMA chains; the prefill kernel takes 37–46% less a
+layer-call at 110k–198k tokens at every batch size (198k: 1057 → 650 µs at C1,
+3386 → 2055 at C4, 26163 → 16295 at C32) and 25–40% at 22k with the K/V cold.
+Below about 4k tokens it costs instead, most at the highest concurrency (300
+tokens: C1 20 → 32 µs, C4 32 → 97, C32 305 → 831), which is at most 0.2 ms a
+stream a step: on short prompts the measured steps at C1–C32 stay inside the
+boot-to-boot spread. Greedy at NS=7, the engine step timed while all streams
+are alive (two on-boots against the off-boots): C1 57.7–61.5 → 53.2–57.3 ms at
+110k and 66.0–72.7 → 61.9–67.0 at 198k (the kernels' own difference, 3 and 5 ms
+a step, is the gap between the sides' best boots; the spread is as large); C2
+72.8 / 89.3 → 61.2–66.6 / 72.1–79.8; C4 101.0 / 131.6 → 81.5–90.3 /
+101.0–108.9; C8 145.1 / 188.6 → 128.7–138.4 / 152.5–162.4 at 22k / 110k; C32 at
+22k 355.3 → 310.9–319.0 (ledger
+`GLIMMER15_Q4_DECODE_PREFILL_DEFAULT_20261222`).
+
+Numerics: both kernels sit 0.9–1.0 BF16 units from a float64 oracle (RMS 0.2).
+Prompts of 2k tokens or less decode token for token the same (38 of 38 greedy
+probes at C2–C16); after 22k–198k-token prompts every greedy continuation
+differs from the decode kernel's from its first tokens — another rounding of
+equal distance from the oracle (mean |Δ| 0.07 nats over the shared positions).
+Decode on the same K/V is bit for bit reproducible with either kernel (a cached
+long prompt decoded twice: max |Δ| 0.000). What does move a long prompt's
+continuation from one run to the next is prefill, with either kernel: the
+model's numerics depend on batch shape, and a prompt served from the prefix
+cache has only its last partial block recomputed, in a small batch rather than
+inside a 2048-token chunk (a cache reset does not reach the CPU KV tier). The
+same prompt's uncached and cached servings therefore part after a few tokens —
+with the all-reduce on its fixed-order one-stage kernel, with the q4 prefill
+attention on Triton, with every all-reduce skipped, without the drafter and in
+eager mode alike; which kernel carries the shape dependence is not yet
+isolated. It predates this route and is the next thing to fix.
 
 Attribution-only switches (wrong outputs, right timing; never for serving):
 `VLLM_TP_AR_NOOP=1` skips every TP all-reduce and row-amax exchange, so the
